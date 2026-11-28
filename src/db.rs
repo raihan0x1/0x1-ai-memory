@@ -366,16 +366,48 @@ impl MemoryDb {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
 
-        let existing: Option<(String, String, String)> = conn
+        struct ExistingProject {
+            id: String,
+            remote_url: Option<String>,
+            paths_json: String,
+            privacy_mode: String,
+            created_at: String,
+        }
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ExistingProject> {
+            Ok(ExistingProject {
+                id: r.get(0)?,
+                remote_url: r.get(1)?,
+                paths_json: r.get(2)?,
+                privacy_mode: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        };
+
+        let existing_by_id = conn
             .query_row(
-                "SELECT root_paths_json, privacy_mode, created_at FROM projects WHERE id = ?1",
+                "SELECT id, remote_url, root_paths_json, privacy_mode, created_at FROM projects WHERE id = ?1",
                 params![ident.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                map_row,
             )
             .optional()?;
+        let existing = match existing_by_id {
+            Some(found) => Some(found),
+            None => conn
+                .query_row(
+                    "SELECT id, remote_url, root_paths_json, privacy_mode, created_at FROM projects
+                     WHERE EXISTS (
+                         SELECT 1 FROM json_each(CASE WHEN json_valid(root_paths_json) THEN root_paths_json END)
+                         WHERE type = 'text' AND value = ?1
+                     )
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![ident.root_path],
+                    map_row,
+                )
+                .optional()?,
+        };
 
-        if let Some((paths_json, privacy_mode, created_at)) = existing {
-            let mut paths: Vec<String> = serde_json::from_str(&paths_json).unwrap_or_default();
+        if let Some(proj) = existing {
+            let mut paths: Vec<String> = serde_json::from_str(&proj.paths_json).unwrap_or_default();
             if !paths.iter().any(|p| p == &ident.root_path) {
                 paths.push(ident.root_path.clone());
             }
@@ -383,15 +415,15 @@ impl MemoryDb {
             conn.execute(
                 "UPDATE projects SET name = ?2, remote_url = COALESCE(?3, remote_url),
                  root_paths_json = ?4, updated_at = ?5 WHERE id = ?1",
-                params![ident.id, ident.name, ident.remote_url, updated_json, now],
+                params![proj.id, ident.name, ident.remote_url, updated_json, now],
             )?;
             Ok(Project {
-                id: ident.id.clone(),
+                id: proj.id,
                 name: ident.name.clone(),
-                remote_url: ident.remote_url.clone(),
+                remote_url: ident.remote_url.clone().or(proj.remote_url),
                 root_paths: paths,
-                privacy_mode,
-                created_at,
+                privacy_mode: proj.privacy_mode,
+                created_at: proj.created_at,
                 updated_at: now,
             })
         } else {
@@ -2355,6 +2387,29 @@ fn normalize_legacy_clients(conn: &Connection) -> Result<()> {
             )?;
         }
     }
+    let recall_rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT memory_id, clients_json FROM memory_recall_stats")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (memory_id, clients_json) in recall_rows {
+        let parsed: Vec<String> = serde_json::from_str(&clients_json).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut normalized = Vec::with_capacity(parsed.len());
+        for client in parsed {
+            let norm = normalize_client(Some(&client));
+            if seen.insert(norm.clone()) {
+                normalized.push(norm);
+            }
+        }
+        let updated_json = serde_json::to_string(&normalized)?;
+        if updated_json != clients_json {
+            conn.execute(
+                "UPDATE memory_recall_stats SET clients_json = ?2 WHERE memory_id = ?1",
+                params![memory_id, updated_json],
+            )?;
+        }
+    }
     conn.execute_batch(
         "DELETE FROM client_connections WHERE client_id NOT IN ('claude-code', 'codex', 'antigravity');
          DELETE FROM settings WHERE key IN ('t3_watcher_enabled', '_meta:t3_watermark');",
@@ -3339,5 +3394,78 @@ mod tests {
         assert_eq!(included, vec![m2.id.clone()]);
         assert!(!preview.sections.is_empty());
         assert!(preview.archive_approx_tokens > preview.approx_tokens);
+    }
+
+    #[test]
+    fn upsert_project_reuses_existing_id_when_remote_url_changes() {
+        let db = MemoryDb::open_in_memory().unwrap();
+        let p1 = db
+            .upsert_project(&ProjectIdentity {
+                id: "proj_old_remote".into(),
+                name: "nahiarhdlog".into(),
+                remote_url: Some("github.com/nahiarhd/nahiarhdlog".into()),
+                root_path: "/tmp/0x1log".into(),
+                branch: Some("main".into()),
+            })
+            .unwrap();
+        let p2 = db
+            .upsert_project(&ProjectIdentity {
+                id: "proj_new_remote".into(),
+                name: "0x1-log".into(),
+                remote_url: Some("github.com/raihan0x1/0x1-log".into()),
+                root_path: "/tmp/0x1log".into(),
+                branch: Some("main".into()),
+            })
+            .unwrap();
+
+        assert_eq!(p2.id, p1.id);
+        assert_eq!(p2.name, "0x1-log");
+        assert_eq!(
+            p2.remote_url.as_deref(),
+            Some("github.com/raihan0x1/0x1-log")
+        );
+        assert_eq!(db.list_projects().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn normalize_legacy_clients_cleans_memory_recall_stats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_recall.db");
+        let mem_id = {
+            let db = MemoryDb::open(&db_path).unwrap();
+            let m = db
+                .create_memory(
+                    NewMemoryInput {
+                        scope: Some("global".into()),
+                        project_id: None,
+                        session_id: None,
+                        source_client: Some("antigravity".into()),
+                        memory_type: "preference".into(),
+                        title: "Legacy recall test".into(),
+                        summary: "Checks recall client cleanup".into(),
+                        content: "Detail".into(),
+                        files: None,
+                        tags: None,
+                        status: None,
+                        supersedes_id: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute(
+                "INSERT INTO memory_recall_stats(memory_id, recall_count, last_recalled_at, clients_json)
+                 VALUES (?1, 3, '2026-11-28T00:00:00Z', '[\"go-http-client/1.1\", \"antigravity\", \"Go-http-client/1.1\"]')",
+                params![m.id],
+            )
+            .unwrap();
+            m.id
+        };
+
+        let reopened = MemoryDb::open(&db_path).unwrap();
+        let loaded = reopened.get_memories_by_ids(&[mem_id]).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].recall_count, 3);
+        assert_eq!(loaded[0].last_recalled_clients, vec!["mcp", "antigravity"]);
     }
 }

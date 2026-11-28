@@ -505,7 +505,9 @@ impl ConnectorManager {
             ("UserPromptSubmit", None),
             (
                 "PostToolUse",
-                Some("shell|exec_command|apply_patch|write_file|edit_file"),
+                Some(
+                    "Bash|Shell|local_shell|shell|shell_command|exec_command|apply_patch|Edit|Write|write_file|edit_file",
+                ),
             ),
             ("PreCompact", None),
             ("Stop", None),
@@ -857,6 +859,20 @@ mod tests {
         assert!(toml_raw.contains("[mcp_servers.0x1_memory]"));
         let codex_hooks_raw = std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
         assert!(codex_hooks_raw.contains("\"timeoutSec\": 10"));
+        for tool in [
+            "Bash",
+            "local_shell",
+            "shell_command",
+            "exec_command",
+            "apply_patch",
+            "Edit",
+            "Write",
+        ] {
+            assert!(
+                codex_hooks_raw.contains(tool),
+                "missing {tool} in Codex PostToolUse matcher"
+            );
+        }
 
         // Connect Antigravity (atomic plugin)
         let agy = mgr.connect("antigravity", &db).unwrap();

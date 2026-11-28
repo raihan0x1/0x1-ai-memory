@@ -496,13 +496,17 @@ fn build_distill_prompts(
     existing_recent: &[MemoryHit],
 ) -> (String, String) {
     let system = r#"You are 0x1-ai-memory's stateless per-turn memory distiller.
-Extract ONLY durable, high-signal engineering knowledge from this completed coding turn so other AI agents (Claude Code, Codex, Antigravity) working on the same project stay aligned.
+Most coding turns produce NO durable memories and should return {"memories":[]}.
+Extract ONLY non-obvious tacit knowledge that a future AI agent (Claude Code, Codex, Antigravity) cannot easily discover by reading the codebase or `git log`:
+- Architectural or design decisions AND their rationale / rejected alternatives
+- Non-obvious bug root causes, subtle runtime gotchas, or environment/infra/prod traps
+- Explicit user preferences or workflow rules
 
 Rules:
-1. Ignore routine exploration noise (mere file reads, trivial ls/grep, typos). If nothing durable was learned or decided, return {"memories":[]}.
-2. Return at most 3 concise memories per turn.
+1. Return {"memories":[]} for routine work: ordinary code edits, refactors, test additions, file moves/CSS splits, README/badge/asset updates, PR/merge play-by-play, exploration noise (ls/grep/reads), or anything already listed under Existing memories below.
+2. Return at most 2 concise memories per turn (0 or 1 is strongly preferred).
 3. Valid memory types: "decision", "bugfix", "architecture", "preference", "pattern", "session_summary".
-4. Use scope "global" ONLY for cross-project user preferences (language, coding style, tooling preference); otherwise use "project".
+4. Use scope "global" ONLY for `type: "preference"` that applies across ALL unrelated repositories (coding style, language, personal tool rules). Never put repo-specific branches (e.g. `dev`), env vars, services, or project conventions in "global" — use "project".
 5. If a new decision replaces an existing memory listed below, set "supersedes_id" to that memory's exact id.
 6. Never include secrets, tokens, or credentials.
 
@@ -510,17 +514,17 @@ Respond ONLY with valid JSON matching:
 {"memories":[{"scope":"project","type":"decision","title":"<=80 chars","summary":"1-2 concise sentences","content":"Key details, rationale, gotchas","files":["path/to/file"],"tags":["tag"],"supersedes_id":null}]}"#.to_string();
 
     let mut existing_block = String::new();
-    for m in existing_recent.iter().take(6) {
+    for m in existing_recent.iter().take(20) {
         existing_block.push_str(&format!(
-            "- {} [{}]: {} — {}\n",
-            m.id, m.memory_type, m.title, m.summary
+            "- {} [{}|{}]: {} — {}\n",
+            m.id, m.scope, m.memory_type, m.title, m.summary
         ));
     }
 
     let (events_block, _) = distill_events_block(events);
 
     let user = format!(
-        "Project: {project_name}\nSource AI client: {source_client}\n\nExisting recent memories (avoid duplicates; set supersedes_id if replaced):\n{}\nTurn events:\n{}",
+        "Project: {project_name}\nSource AI client: {source_client}\n\nExisting memories (avoid duplicates; set supersedes_id only if replaced):\n{}\nTurn events:\n{}",
         if existing_block.is_empty() {
             "(none)\n"
         } else {
@@ -602,5 +606,50 @@ mod tests {
         assert!(
             estimate_cost_usd("openrouter", "google/gemini-2.5-flash-lite", 10_000, 1_000) > 0.0
         );
+    }
+
+    #[test]
+    fn build_distill_prompts_renders_up_to_20_scoped_existing_memories_and_strict_rules() {
+        let mut existing: Vec<MemoryHit> = (0..22)
+            .map(|i| MemoryHit {
+                id: format!("mem_{i}"),
+                scope: if i == 0 { "global" } else { "project" }.into(),
+                project_id: if i == 0 { None } else { Some("p1".into()) },
+                project_name: None,
+                session_id: None,
+                source_client: "antigravity".into(),
+                memory_type: if i == 0 { "preference" } else { "decision" }.into(),
+                title: format!("Title {i}"),
+                summary: format!("Summary {i}"),
+                status: "active".into(),
+                files: Vec::new(),
+                tags: Vec::new(),
+                superseded_by: None,
+                recall_count: 0,
+                last_recalled_at: None,
+                last_recalled_clients: Vec::new(),
+                updated_at: "2026-11-28T00:00:00Z".into(),
+                score: 1.0,
+            })
+            .collect();
+        let events = vec![RawEvent {
+            id: "ev_1".into(),
+            session_id: "s1".into(),
+            project_id: "p1".into(),
+            source_client: "codex".into(),
+            event_type: "prompt".into(),
+            tool_name: None,
+            payload_json: "{\"prompt\":\"hi\"}".into(),
+            distilled: false,
+            created_at: "2026-11-28T00:00:00Z".into(),
+        }];
+
+        let (sys, user) = build_distill_prompts("demo", "codex", &events, &existing);
+        assert!(sys.contains("at most 2 concise memories"));
+        assert!(sys.contains("tacit knowledge"));
+        assert!(user.contains("- mem_0 [global|preference]: Title 0"));
+        assert!(user.contains("- mem_19 [project|decision]: Title 19"));
+        assert!(!user.contains("mem_20"));
+        existing.clear();
     }
 }

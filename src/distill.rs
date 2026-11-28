@@ -1,10 +1,14 @@
 use crate::db::MemoryDb;
 use crate::embed::Embedder;
 use crate::llm::{MemoryLlmClient, distill_events_block};
-use crate::models::{NewMemoryInput, RawEvent, SearchFilter, StreamEvent};
+use crate::models::{
+    MemoryHit, NewMemoryInput, RawEvent, SearchFilter, StreamEvent, normalize_memory_type,
+    normalize_scope,
+};
 use crate::scrub::redact_secrets;
 use chrono::Utc;
 use serde_json::json;
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
@@ -130,16 +134,36 @@ pub async fn distill_session_once(
     let sent = distill_events_block(&events).1;
     let (events, event_ids) = (&events[..sent], &event_ids[..sent]);
 
-    let existing_recent = db
+    let mut existing_recent = db
         .search_memories(
             &SearchFilter {
                 project_id: Some(project_id.clone()),
-                limit: Some(6),
+                scope: Some("project".into()),
+                limit: Some(12),
                 ..Default::default()
             },
             None,
         )
         .unwrap_or_default();
+    let global_recent = db
+        .search_memories(
+            &SearchFilter {
+                scope: Some("global".into()),
+                limit: Some(8),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap_or_default();
+    let mut seen_ids: HashSet<String> = existing_recent.iter().map(|m| m.id.clone()).collect();
+    for m in global_recent {
+        if existing_recent.len() >= 20 {
+            break;
+        }
+        if seen_ids.insert(m.id.clone()) {
+            existing_recent.push(m);
+        }
+    }
 
     let (memories, input_tokens, output_tokens, cost_usd) = match llm
         .distill_turn(
@@ -175,8 +199,31 @@ pub async fn distill_session_once(
             let _ = db.mark_events_distilled(event_ids);
 
             let mut created = 0;
-            for item in memories.into_iter().take(3) {
+            let mut accepted_in_turn: Vec<MemoryHit> = Vec::new();
+            for item in memories.into_iter().take(2) {
                 if item.title.trim().is_empty() || item.summary.trim().is_empty() {
+                    continue;
+                }
+                let norm_type = normalize_memory_type(&item.memory_type);
+                let eff_scope =
+                    effective_distill_scope(item.scope.as_deref(), norm_type, &project_id);
+                let no_supersede = item
+                    .supersedes_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
+                if no_supersede
+                    && (is_near_duplicate_memory(
+                        eff_scope,
+                        &item.title,
+                        &item.summary,
+                        &existing_recent,
+                    ) || is_near_duplicate_memory(
+                        eff_scope,
+                        &item.title,
+                        &item.summary,
+                        &accepted_in_turn,
+                    ))
+                {
                     continue;
                 }
                 let embed_input = format!("{}\n{}\n{}", item.title, item.summary, item.content);
@@ -189,11 +236,11 @@ pub async fn distill_session_once(
                     )
                     .await;
                 let input = NewMemoryInput {
-                    scope: item.scope,
+                    scope: Some(eff_scope.into()),
                     project_id: Some(project_id.clone()),
                     session_id: Some(session_id.to_string()),
                     source_client: Some(source_client.clone()),
-                    memory_type: item.memory_type,
+                    memory_type: norm_type.into(),
                     title: item.title,
                     summary: item.summary,
                     content: item.content,
@@ -204,6 +251,26 @@ pub async fn distill_session_once(
                 };
                 if let Ok(mem) = db.create_memory(input, vec.as_deref()) {
                     created += 1;
+                    accepted_in_turn.push(MemoryHit {
+                        id: mem.id.clone(),
+                        scope: mem.scope.clone(),
+                        project_id: mem.project_id.clone(),
+                        project_name: mem.project_name.clone(),
+                        session_id: mem.session_id.clone(),
+                        source_client: mem.source_client.clone(),
+                        memory_type: mem.memory_type.clone(),
+                        title: mem.title.clone(),
+                        summary: mem.summary.clone(),
+                        status: mem.status.clone(),
+                        files: mem.files.clone(),
+                        tags: mem.tags.clone(),
+                        superseded_by: mem.superseded_by.clone(),
+                        recall_count: mem.recall_count,
+                        last_recalled_at: mem.last_recalled_at.clone(),
+                        last_recalled_clients: mem.last_recalled_clients.clone(),
+                        updated_at: mem.updated_at.clone(),
+                        score: 1.0,
+                    });
                     let _ = events_tx.send(StreamEvent {
                         kind: "memory_created".into(),
                         timestamp: Utc::now().to_rfc3339(),
@@ -320,4 +387,138 @@ async fn run_periodic_maintenance(
 
     // 3. Retention pruning for old raw_events
     let _ = db.prune_old_raw_events(settings.raw_event_retention_days);
+}
+
+fn effective_distill_scope(
+    raw_scope: Option<&str>,
+    memory_type: &str,
+    project_id: &str,
+) -> &'static str {
+    let scope = normalize_scope(raw_scope, Some(project_id));
+    if scope == "global" && normalize_memory_type(memory_type) != "preference" {
+        "project"
+    } else {
+        scope
+    }
+}
+
+fn token_set(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 3)
+        .collect()
+}
+
+pub(crate) fn is_near_duplicate_memory(
+    scope: &str,
+    title: &str,
+    summary: &str,
+    existing: &[MemoryHit],
+) -> bool {
+    let norm_title = title.trim().to_ascii_lowercase();
+    let candidate_tokens = token_set(&format!("{title} {summary}"));
+    for m in existing {
+        if m.scope != scope {
+            continue;
+        }
+        if m.title.trim().to_ascii_lowercase() == norm_title {
+            return true;
+        }
+        if candidate_tokens.len() >= 4 {
+            let existing_tokens = token_set(&format!("{} {}", m.title, m.summary));
+            if existing_tokens.len() >= 4 {
+                let intersection = candidate_tokens.intersection(&existing_tokens).count();
+                let union = candidate_tokens.len() + existing_tokens.len() - intersection;
+                if union > 0 && (intersection as f64 / union as f64) >= 0.75 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hit(scope: &str, title: &str, summary: &str) -> MemoryHit {
+        MemoryHit {
+            id: "mem_existing".into(),
+            scope: scope.into(),
+            project_id: Some("proj_1".into()),
+            project_name: Some("demo".into()),
+            session_id: None,
+            source_client: "antigravity".into(),
+            memory_type: "decision".into(),
+            title: title.into(),
+            summary: summary.into(),
+            status: "active".into(),
+            files: Vec::new(),
+            tags: Vec::new(),
+            superseded_by: None,
+            recall_count: 0,
+            last_recalled_at: None,
+            last_recalled_clients: Vec::new(),
+            updated_at: "2026-11-28T00:00:00Z".into(),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn non_preference_global_memory_clamps_to_project() {
+        assert_eq!(
+            effective_distill_scope(Some("global"), "decision", "proj_1"),
+            "project"
+        );
+        assert_eq!(
+            effective_distill_scope(Some("global"), "pattern", "proj_1"),
+            "project"
+        );
+        assert_eq!(
+            effective_distill_scope(Some("global"), "preference", "proj_1"),
+            "global"
+        );
+    }
+
+    #[test]
+    fn detects_exact_and_near_duplicates_in_same_scope_only() {
+        let existing = vec![sample_hit(
+            "project",
+            "API_KEYS parse failure in Phase export",
+            "Store API_KEYS as unquoted CSV name key pairs for Docker Compose",
+        )];
+
+        // Exact title match (case-insensitive)
+        assert!(is_near_duplicate_memory(
+            "project",
+            "  api_keys parse failure in phase export ",
+            "Different summary",
+            &existing,
+        ));
+
+        // Near-duplicate token overlap (>= 0.75 Jaccard)
+        assert!(is_near_duplicate_memory(
+            "project",
+            "API_KEYS parse failure Phase export",
+            "Store API_KEYS unquoted CSV name key pairs Docker Compose",
+            &existing,
+        ));
+
+        // Different scope is allowed
+        assert!(!is_near_duplicate_memory(
+            "global",
+            "API_KEYS parse failure in Phase export",
+            "Store API_KEYS as unquoted CSV name key pairs for Docker Compose",
+            &existing,
+        ));
+
+        // Distinct topic in same scope is allowed
+        assert!(!is_near_duplicate_memory(
+            "project",
+            "Qdrant collection uses org namespace",
+            "Intelligence service isolates vectors per organization id",
+            &existing,
+        ));
+    }
 }
