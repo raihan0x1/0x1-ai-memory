@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, DEFAULT_DAEMON_PORT, formatLocalTime, formatUtcTime } from '../api';
+import { IconCopy } from '../components/Icons';
 import { ModalDialog } from '../components/ModalDialog';
 import type { ClientConnection, ConnectionPreview, UniversalMcpSnippets } from '../types';
 
@@ -17,8 +18,9 @@ export function ConnectionsPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ConnectionPreview | null>(null);
+  const [disconnectTarget, setDisconnectTarget] = useState<ClientConnection | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'danger'; text: string } | null>(null);
   const [snippetTab, setSnippetTab] = useState<'http' | 'toml' | 'stdio'>('http');
 
   const load = useCallback(async () => {
@@ -41,8 +43,15 @@ export function ConnectionsPage({
 
   async function openPreview(clientId: string) {
     setFeedback(null);
-    const data = await api.previewConnect(clientId);
-    setPreview(data);
+    try {
+      const data = await api.previewConnect(clientId);
+      setPreview(data);
+    } catch (e) {
+      setFeedback({
+        kind: 'danger',
+        text: `Failed to load config preview: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
   }
 
   async function confirmConnect() {
@@ -51,26 +60,40 @@ export function ConnectionsPage({
     try {
       const { connection } = await api.connectClient(preview.client_id);
       setPreview(null);
-      setFeedback(
-        `Connected ${connection.display_name}. ${connection.manual_step_hint ?? 'Ready to share memory.'}`,
-      );
+      setFeedback({
+        kind: 'ok',
+        text: `Connected ${connection.display_name}. ${connection.manual_step_hint ?? 'Ready to share memory.'}`,
+      });
       await load();
     } catch (e) {
-      setFeedback(`Connect failed: ${String(e)}`);
+      setFeedback({
+        kind: 'danger',
+        text: `Connect failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
     } finally {
       setBusyId(null);
     }
   }
 
-  async function handleDisconnect(clientId: string) {
-    setBusyId(clientId);
+  async function confirmDisconnect() {
+    if (!disconnectTarget) return;
+    const target = disconnectTarget;
+    setBusyId(target.client_id);
     setFeedback(null);
     try {
-      const { connection } = await api.disconnectClient(clientId);
-      setFeedback(
-        `Disconnected ${connection.display_name}. Config backup kept in ~/.0x1-memory/backups.`,
-      );
+      const { connection } = await api.disconnectClient(target.client_id);
+      setDisconnectTarget(null);
+      setFeedback({
+        kind: 'ok',
+        text: `Disconnected ${connection.display_name}. Config backup kept in ~/.0x1-memory/backups.`,
+      });
       await load();
+    } catch (e) {
+      setDisconnectTarget(null);
+      setFeedback({
+        kind: 'danger',
+        text: `Disconnect failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
     } finally {
       setBusyId(null);
     }
@@ -78,22 +101,36 @@ export function ConnectionsPage({
 
   async function handlePing(clientId: string) {
     setBusyId(clientId);
+    setFeedback(null);
     try {
       const res = await api.pingClient(clientId);
-      setFeedback(
-        res.ok
+      setFeedback({
+        kind: res.ok ? 'ok' : 'danger',
+        text: res.ok
           ? `MCP ping OK at ${res.mcp_url} and ${clientId} config is active.`
           : `MCP ping: ${res.mcp_ok ? 'OK' : 'failed'}, ${clientId} config: ${res.config_connected ? 'active' : 'not connected'}.`,
-      );
+      });
       await load();
+    } catch (e) {
+      setFeedback({
+        kind: 'danger',
+        text: `Ping failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
     } finally {
       setBusyId(null);
     }
   }
 
   async function copyText(text: string) {
-    await navigator.clipboard.writeText(text);
-    setFeedback('Copied MCP config snippet to clipboard.');
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback({ kind: 'ok', text: 'Copied MCP config snippet to clipboard.' });
+    } catch (e) {
+      setFeedback({
+        kind: 'danger',
+        text: `Could not copy to clipboard: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    }
   }
 
   const activeSnippet =
@@ -126,7 +163,7 @@ export function ConnectionsPage({
       </div>
 
       {error ? (
-        <div className="callout danger">
+        <div className="callout danger" role="alert">
           <span>Client scan error: {error}</span>
           <button type="button" className="btn btn-danger" onClick={() => void load()}>
             Retry
@@ -134,11 +171,18 @@ export function ConnectionsPage({
         </div>
       ) : null}
 
-      {feedback ? <div className="callout ok">{feedback}</div> : null}
+      {feedback ? (
+        <div
+          className={`callout ${feedback.kind}`}
+          role={feedback.kind === 'danger' ? 'alert' : 'status'}
+        >
+          {feedback.text}
+        </div>
+      ) : null}
 
       {loading ? (
-        <div className="grid-2" aria-busy="true">
-          {[0, 1, 2, 3].map((i) => (
+        <div className="connections-grid" aria-busy="true">
+          {[0, 1, 2].map((i) => (
             <div key={i} className="panel">
               <div className="skeleton-row">
                 <div className="skeleton-bar skeleton-bar--short" />
@@ -148,7 +192,7 @@ export function ConnectionsPage({
           ))}
         </div>
       ) : (
-        <div className="grid-2 connections-grid">
+        <div className="connections-grid">
           {connections.map((c) => (
             <section key={c.client_id} className="panel">
               <div className="panel-header">
@@ -201,7 +245,7 @@ export function ConnectionsPage({
                   </span>
                 </div>
 
-                <div className="head-actions card-actions">
+                <div className="head-actions card-actions" style={{ width: '100%' }}>
                   {!c.connected ? (
                     <button
                       type="button"
@@ -235,8 +279,9 @@ export function ConnectionsPage({
                       <button
                         type="button"
                         className="btn btn-danger"
+                        style={{ marginLeft: 'auto' }}
                         disabled={busyId === c.client_id}
-                        onClick={() => void handleDisconnect(c.client_id)}
+                        onClick={() => setDisconnectTarget(c)}
                       >
                         Disconnect
                       </button>
@@ -249,7 +294,7 @@ export function ConnectionsPage({
         </div>
       )}
 
-      <section className="panel ticks">
+      <section className="panel">
         <div className="panel-header">
           <div>
             <h2 className="panel-title">Universal MCP (any other AI or IDE)</h2>
@@ -259,29 +304,34 @@ export function ConnectionsPage({
             </p>
           </div>
           <div className="head-actions">
-            <button
-              type="button"
-              className={`btn ${snippetTab === 'http' ? 'btn-primary' : ''}`}
-              onClick={() => setSnippetTab('http')}
-            >
-              HTTP JSON
-            </button>
-            <button
-              type="button"
-              className={`btn ${snippetTab === 'toml' ? 'btn-primary' : ''}`}
-              onClick={() => setSnippetTab('toml')}
-            >
-              TOML
-            </button>
-            <button
-              type="button"
-              className={`btn ${snippetTab === 'stdio' ? 'btn-primary' : ''}`}
-              onClick={() => setSnippetTab('stdio')}
-            >
-              Stdio fallback
-            </button>
+            <fieldset className="seg-group" aria-label="Snippet format">
+              <button
+                type="button"
+                className="seg-btn"
+                aria-pressed={snippetTab === 'http'}
+                onClick={() => setSnippetTab('http')}
+              >
+                HTTP JSON
+              </button>
+              <button
+                type="button"
+                className="seg-btn"
+                aria-pressed={snippetTab === 'toml'}
+                onClick={() => setSnippetTab('toml')}
+              >
+                TOML
+              </button>
+              <button
+                type="button"
+                className="seg-btn"
+                aria-pressed={snippetTab === 'stdio'}
+                onClick={() => setSnippetTab('stdio')}
+              >
+                Stdio fallback
+              </button>
+            </fieldset>
             <button type="button" className="btn" onClick={() => void copyText(activeSnippet)}>
-              Copy
+              <IconCopy size={13} /> Copy
             </button>
           </div>
         </div>
@@ -322,6 +372,50 @@ export function ConnectionsPage({
             </div>
             {preview.manual_step_hint ? (
               <div className="callout warn">{preview.manual_step_hint}</div>
+            ) : null}
+          </div>
+        ) : null}
+      </ModalDialog>
+
+      <ModalDialog
+        open={Boolean(disconnectTarget)}
+        title={disconnectTarget ? `Disconnect ${disconnectTarget.display_name}?` : 'Disconnect client'}
+        onClose={() => {
+          if (!busyId) setDisconnectTarget(null);
+        }}
+        preventClose={Boolean(busyId)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              disabled={Boolean(busyId)}
+              onClick={() => setDisconnectTarget(null)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={Boolean(busyId)}
+              aria-busy={Boolean(busyId)}
+              onClick={() => void confirmDisconnect()}
+            >
+              {busyId ? 'Disconnecting...' : 'Disconnect client'}
+            </button>
+          </>
+        }
+      >
+        {disconnectTarget ? (
+          <div className="stack-sm">
+            <p>
+              This removes the 0x1-memory MCP server and lifecycle hook entries from{' '}
+              <strong>{disconnectTarget.display_name}</strong>. Your existing memories remain intact,
+              and a timestamped config backup is kept in{' '}
+              <code className="measure">~/.0x1-memory/backups/</code>.
+            </p>
+            {disconnectTarget.config_paths.length > 0 ? (
+              <pre className="code-block">{disconnectTarget.config_paths.join('\n')}</pre>
             ) : null}
           </div>
         ) : null}

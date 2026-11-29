@@ -239,7 +239,7 @@ export function BriefingPreviewModal({
         </div>
       ) : null}
 
-      <div className="panel-sunk ticks" style={{ position: 'relative' }}>
+      <div className="panel-sunk" style={{ position: 'relative' }}>
         <pre className="code-block">
           {preview?.briefing ||
             '(Empty: save or distill memories to populate the SessionStart briefing.)'}

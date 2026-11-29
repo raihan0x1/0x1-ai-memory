@@ -3,7 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var m = document.querySelector('meta[name="color-scheme"]');
+        var s = localStorage.getItem('color-scheme');
+        if (m && (s === 'light' || s === 'dark')) m.content = s;
+      } catch {}
+    </script>
     <meta
       name="description"
       content="Local-first cross-agent memory console for Claude Code, Codex and Antigravity."

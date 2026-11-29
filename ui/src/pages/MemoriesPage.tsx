@@ -139,6 +139,15 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [selectedMemoryId, setSelectedMemoryId] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [actionNotice, setActionNotice] = useState<{ kind: 'ok' | 'danger'; text: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (actionNotice?.kind !== 'ok') return;
+    const t = window.setTimeout(() => setActionNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [actionNotice]);
 
   const projectOptions = [
     { value: '', label: 'All projects' },
@@ -222,8 +231,21 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   }
 
   async function togglePin(hit: MemoryHit) {
-    await api.updateMemory(hit.id, { status: hit.status === 'pinned' ? 'active' : 'pinned' });
-    await refreshAll();
+    const nextStatus = hit.status === 'pinned' ? 'active' : 'pinned';
+    setActionNotice(null);
+    try {
+      await api.updateMemory(hit.id, { status: nextStatus });
+      await refreshAll();
+      setActionNotice({
+        kind: 'ok',
+        text: `${nextStatus === 'pinned' ? 'Pinned' : 'Unpinned'} "${hit.title}".`,
+      });
+    } catch (err) {
+      setActionNotice({
+        kind: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to update pin state',
+      });
+    }
   }
 
   const topTags = useMemo(() => {
@@ -299,7 +321,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
       sortMode ||
       includeInactive,
   );
-  const filterCount = [scope, memType, sourceClient, sortMode, includeInactive, tagFilter, fileFilter]
+  const filterCount = [scope, memType, sourceClient, includeInactive, tagFilter, fileFilter]
     .filter(Boolean).length;
 
   function clearFilters() {
@@ -320,7 +342,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
         <div>
           <h1 className="page-title">Memories &amp; knowledge map</h1>
           <p className="page-subtitle">
-            Hybrid FTS5 + sqlite-vec retrieval, multi-axis grouping, and zero-LLM connection graph.
+            Search shared memories, inspect lineage, or explore the connection graph.
           </p>
         </div>
 
@@ -370,6 +392,13 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
           onChange={setProjectId}
         />
 
+        <RimSelect
+          ariaLabel="Sort memories"
+          value={sortMode}
+          options={SORT_OPTIONS}
+          onChange={setSortMode}
+        />
+
         <button
           type="button"
           className="btn memories-filter-toggle"
@@ -403,13 +432,6 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
             onChange={setSourceClient}
           />
 
-          <RimSelect
-            ariaLabel="Sort memories"
-            value={sortMode}
-            options={SORT_OPTIONS}
-            onChange={setSortMode}
-          />
-
           {viewMode === 'list' ? (
             <RimSelect
               ariaLabel="Group memories by"
@@ -430,6 +452,19 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
           </label>
         </div>
       </div>
+
+      {actionNotice ? (
+        <div
+          className={`callout ${actionNotice.kind}`}
+          role={actionNotice.kind === 'danger' ? 'alert' : 'status'}
+          style={{ marginBottom: 'var(--space-md)' }}
+        >
+          <span>{actionNotice.text}</span>
+          <button type="button" className="btn-subtle" onClick={() => setActionNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       {hasFilters || topTags.length > 0 ? (
         <div className="facet-bar memories-facets" data-active-facet={Boolean(tagFilter || fileFilter)}>
@@ -590,24 +625,22 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
                                   </h3>
                                   <p className="ledger-desc">{m.summary}</p>
                                   <div className="tag-row">
-                                    <span
-                                      className={`tag ${
-                                        m.status === 'pinned'
-                                          ? 'accent'
-                                          : m.status === 'superseded'
-                                            ? 'warn'
-                                            : ''
-                                      }`}
-                                    >
-                                      {m.status}
-                                    </span>
-                                    {m.project_name ? (
-                                      <span className="tag">{m.project_name}</span>
-                                    ) : (
-                                      <span className="tag">global</span>
-                                    )}
+                                    {m.status !== 'active' ? (
+                                      <span
+                                        className={`tag ${
+                                          m.status === 'pinned'
+                                            ? 'accent'
+                                            : m.status === 'superseded'
+                                              ? 'warn'
+                                              : ''
+                                        }`}
+                                      >
+                                        {m.status}
+                                      </span>
+                                    ) : null}
+                                    <span className="meta-item">{m.project_name ?? 'global'}</span>
                                     {m.recall_count > 0 ? (
-                                      <span className="tag ok measure">
+                                      <span className="meta-item meta-item--ok measure">
                                         recalled {m.recall_count}x
                                       </span>
                                     ) : null}
@@ -665,23 +698,14 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
                                   >
                                     {formatLocalTime(m.updated_at)}
                                   </time>
-                                  <div className="tag-row">
-                                    <button
-                                      type="button"
-                                      className="btn-subtle"
-                                      onClick={() => setSelectedMemoryId(m.id)}
-                                    >
-                                      Inspect
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn-subtle"
-                                      onClick={() => void togglePin(m)}
-                                    >
-                                      <IconPin size={11} />
-                                      {m.status === 'pinned' ? 'Unpin' : 'Pin'}
-                                    </button>
-                                  </div>
+                                  <button
+                                    type="button"
+                                    className="btn-subtle"
+                                    onClick={() => void togglePin(m)}
+                                  >
+                                    <IconPin size={11} />
+                                    {m.status === 'pinned' ? 'Unpin' : 'Pin'}
+                                  </button>
                                 </div>
                               </div>
                             </li>

@@ -40,6 +40,10 @@ export function PaginationBar({
   if (total <= 0) return null;
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const minOption = pageSizeOptions?.[0];
+  if (totalPages <= 1 && (minOption === undefined || total <= minOption)) {
+    return null;
+  }
   const safePage = Math.min(Math.max(1, page), totalPages);
   const startItem = (safePage - 1) * pageSize + 1;
   const endItem = Math.min(total, safePage * pageSize);

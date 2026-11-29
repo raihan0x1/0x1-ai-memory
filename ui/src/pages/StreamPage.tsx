@@ -39,7 +39,6 @@ interface StreamPageProps {
   sseSessionTick: number;
   sseTailTick: number;
   loading: boolean;
-  sseConnected: boolean;
   onRefresh: () => Promise<void>;
   onNavigate: (tab: Tab, queryParams?: Record<string, string>) => void;
 }
@@ -57,7 +56,7 @@ function takeOver(ref: { current: AbortController | null }): AbortController {
 }
 
 type StreamGroupMode = 'day' | 'session' | 'flat';
-type TailFilter = 'signal' | 'all' | 'tools' | 'turn_end' | 'distill' | 'recall';
+type TailFilter = 'signal' | 'distill' | 'recall' | 'all';
 
 const EVENT_LABELS: Record<string, string> = {
   prompt: 'Prompt',
@@ -150,7 +149,6 @@ export function StreamPage({
   sseSessionTick,
   sseTailTick,
   loading,
-  sseConnected,
   onRefresh,
   onNavigate,
 }: StreamPageProps) {
@@ -453,7 +451,6 @@ export function StreamPage({
   };
   const projectTargetOptions = projects.map((p) => ({ value: p.id, label: p.name }));
   const totalRecalls = summary?.total_recalls ?? 0;
-  const activeSessionsCount = summary?.active_sessions ?? 0;
   const hasAnyPending =
     (summary?.pending_raw_events ?? 0) > 0 || sessions.some((s) => s.pending_events > 0);
   const isZeroLlm = !summary || summary.active_provider === 'none';
@@ -600,13 +597,19 @@ export function StreamPage({
         </div>
       </div>
 
-      <section className="metrics-strip ticks" aria-label="Live telemetry and budget meter">
-        <div className="metric-cell">
+      <section className="metrics-strip" aria-label="Live telemetry and budget meter">
+        <button type="button" className="metric-cell" onClick={() => onNavigate('engine')}>
           <div className="metric-head">
             <span className="metric-label">Daily spend</span>
             <div className="metric-value">
-              ${(summary?.today_cost_usd ?? 0).toFixed(4)}
-              <span className="metric-unit">USD</span>
+              {loading && !summary ? (
+                '—'
+              ) : (
+                <>
+                  ${(summary?.today_cost_usd ?? 0).toFixed(4)}
+                  <span className="metric-unit">USD</span>
+                </>
+              )}
             </div>
           </div>
           <div>
@@ -622,7 +625,11 @@ export function StreamPage({
                     ? `$${summary.daily_cost_cap_usd.toLocaleString('en-US', { maximumSignificantDigits: 8 })}`
                     : 'Unlimited'}
                 </>
-              ) : 'Daily limits unavailable'}
+              ) : loading ? (
+                'Loading telemetry…'
+              ) : (
+                'Daily limits unavailable'
+              )}
             </span>
             {hasDailyLimit ? <div className="meter-row">
               <div
@@ -638,48 +645,41 @@ export function StreamPage({
               <span className="meter-pct measure">{budgetPct}%</span>
             </div> : null}
           </div>
-        </div>
+        </button>
 
-        <div className="metric-cell">
+        <button type="button" className="metric-cell" onClick={() => onNavigate('engine')}>
           <div className="metric-head">
             <span className="metric-label">Memory engine</span>
             <div className={`metric-value${isZeroLlm ? ' metric-value--muted' : ''}`}>
-              {summary?.active_provider ?? 'none'}
+              {loading && !summary ? '—' : (summary?.active_provider ?? 'none')}
             </div>
           </div>
           <span className="metric-sub">
-            {isZeroLlm
-              ? 'Zero-LLM safe mode ($0)'
-              : `${summary?.active_model} (zero silent fallback)`}
+            {loading && !summary
+              ? 'Loading engine…'
+              : isZeroLlm
+                ? 'Zero-LLM safe mode ($0)'
+                : `${summary?.active_model} (zero silent fallback)`}
           </span>
-        </div>
+        </button>
 
-        <div className="metric-cell">
+        <button type="button" className="metric-cell" onClick={() => onNavigate('memories')}>
           <div className="metric-head">
             <span className="metric-label">Active memories</span>
-            <div className="metric-value">{summary?.total_memories ?? 0}</div>
-          </div>
-          <span className="metric-sub measure">
-            {summary?.total_projects ?? 0} projects · {totalRecalls} agent recalls ·{' '}
-            {summary?.pending_raw_events ?? 0} queued
-          </span>
-        </div>
-
-        <div className="metric-cell">
-          <div className="metric-head">
-            <span className="metric-label">Stream and vectors</span>
-            <div className="metric-value metric-value--signal">
-              {sseConnected ? 'Live' : 'Offline'}
+            <div className="metric-value">
+              {loading && !summary ? '—' : (summary?.total_memories ?? 0)}
             </div>
           </div>
           <span className="metric-sub measure">
-            {summary?.embedding_status ?? 'fts5'} · {activeSessionsCount} active sessions
+            {loading && !summary
+              ? 'Loading counts…'
+              : `${summary?.total_projects ?? 0} projects · ${totalRecalls} agent recalls · ${summary?.pending_raw_events ?? 0} queued`}
           </span>
-        </div>
+        </button>
       </section>
 
       {summary?.budget_exhausted ? (
-        <div className="callout danger" style={{ marginBottom: 'var(--space-md)' }}>
+        <div className="callout danger" role="alert" style={{ marginBottom: 'var(--space-md)' }}>
           <span>
             Daily budget cap reached ({summary.today_blocked} distillation calls blocked, zero
             silent fallback to coding subscriptions).
@@ -738,6 +738,12 @@ export function StreamPage({
           </div>
         ) : null}
 
+        {hasStreamFilter ? (
+          <button type="button" className="btn" onClick={clearStreamFilters}>
+            Clear filters
+          </button>
+        ) : null}
+
         <button
           type="button"
           className="btn"
@@ -783,7 +789,7 @@ export function StreamPage({
           />
 
           {memError ? (
-            <div className="callout danger" style={{ margin: 'var(--space-sm)' }}>
+            <div className="callout danger" role="alert" style={{ margin: 'var(--space-sm)' }}>
               <span>{memError}</span>
               <button type="button" className="btn btn-danger" onClick={() => void loadMemories()}>
                 Retry
@@ -889,13 +895,13 @@ export function StreamPage({
                                   {m.status === 'pinned' ? (
                                     <span className="tag accent">pinned</span>
                                   ) : null}
-                                  {m.scope === 'global' ? (
-                                    <span className="tag">global</span>
-                                  ) : m.project_name ? (
-                                    <span className="tag">{m.project_name}</span>
-                                  ) : null}
+                                  <span className="meta-item">
+                                    {m.scope === 'global'
+                                      ? 'global'
+                                      : (m.project_name ?? m.source_client)}
+                                  </span>
                                   {m.recall_count > 0 ? (
-                                    <span className="tag ok measure">
+                                    <span className="meta-item meta-item--ok measure">
                                       recalled {m.recall_count}x
                                     </span>
                                   ) : null}
@@ -909,7 +915,7 @@ export function StreamPage({
                                       }}
                                     >
                                       <IconTag size={10} />
-                                      {t}
+                                      <span className="chip-label">{t}</span>
                                     </button>
                                   ))}
                                   {m.tags.length > 3 ? (
@@ -927,7 +933,7 @@ export function StreamPage({
                                       }}
                                     >
                                       <IconFile size={10} />
-                                      {f}
+                                      <span className="chip-label">{f}</span>
                                     </button>
                                   ))}
                                   {m.files.length > 2 ? (
@@ -946,23 +952,14 @@ export function StreamPage({
                                 >
                                   {formatLocalTime(m.updated_at)}
                                 </time>
-                                <div className="tag-row">
-                                  <button
-                                    type="button"
-                                    className="btn-subtle"
-                                    onClick={() => setSelectedMemoryId(m.id)}
-                                  >
-                                    Inspect
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn-subtle"
-                                    onClick={() => void handleTogglePin(m)}
-                                  >
-                                    <IconPin size={11} />
-                                    {m.status === 'pinned' ? 'Unpin' : 'Pin'}
-                                  </button>
-                                </div>
+                                <button
+                                  type="button"
+                                  className="btn-subtle"
+                                  onClick={() => void handleTogglePin(m)}
+                                >
+                                  <IconPin size={11} />
+                                  {m.status === 'pinned' ? 'Unpin' : 'Pin'}
+                                </button>
                               </div>
                             </div>
                           </li>
@@ -1157,11 +1154,9 @@ export function StreamPage({
                   {(
                     [
                       ['signal', 'Signal'],
-                      ['all', 'All'],
-                      ['tools', 'Tools'],
-                      ['turn_end', 'Turn End'],
                       ['distill', 'Distill'],
                       ['recall', 'Recall'],
+                      ['all', 'All'],
                     ] as const
                   ).map(([kind, label]) => (
                     <button

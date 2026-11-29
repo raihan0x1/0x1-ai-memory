@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   forceCenter,
   forceCollide,
@@ -38,32 +38,75 @@ interface SimLink extends SimulationLinkDatum<SimNode> {
 
 type ColorBy = 'type' | 'client';
 
-const TYPE_COLORS: Record<string, string> = {
-  decision: '#ff8b3e',
-  architecture: '#6fa8ff',
-  bugfix: '#f27474',
-  preference: '#d79cff',
-  pattern: '#5fd39a',
-  session_summary: '#e8c468',
-};
+interface GraphPalette {
+  accent: string;
+  accent2: string;
+  error: string;
+  purple: string;
+  success: string;
+  warn: string;
+  muted: string;
+  ink: string;
+  ink2: string;
+  paper: string;
+  paper2: string;
+  paper3: string;
+  rule: string;
+  gridDot: string;
+}
 
-const CLIENT_COLORS: Record<string, string> = {
-  'claude-code': '#ff8b3e',
-  codex: '#5fd39a',
-  antigravity: '#6fa8ff',
-  mcp: '#e8c468',
-  ui: '#b8b2a8',
-};
+interface RectBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+function readGraphPalette(el: HTMLElement): GraphPalette {
+  const probe = document.createElement('span');
+  probe.style.position = 'fixed';
+  probe.style.visibility = 'hidden';
+  probe.style.pointerEvents = 'none';
+  el.appendChild(probe);
+
+  const read = (name: string, fallback: string) => {
+    probe.style.color = '';
+    probe.style.color = `var(${name})`;
+    const resolved = getComputedStyle(probe).color.trim();
+    return resolved || fallback;
+  };
+
+  try {
+    return {
+      accent: read('--color-accent', 'oklch(72% 0.17 45)'),
+      accent2: read('--color-accent-2', 'oklch(74% 0.12 250)'),
+      error: read('--color-error', 'oklch(72% 0.15 27)'),
+      purple: read('--color-purple', 'oklch(76% 0.14 305)'),
+      success: read('--color-success', 'oklch(76% 0.13 150)'),
+      warn: read('--color-warn', 'oklch(78% 0.14 75)'),
+      muted: read('--color-muted', 'oklch(70% 0.012 80)'),
+      ink: read('--color-ink', 'oklch(93% 0.010 80)'),
+      ink2: read('--color-ink-2', 'oklch(82% 0.011 80)'),
+      paper: read('--color-paper', 'oklch(14% 0.008 75)'),
+      paper2: read('--color-paper-2', 'oklch(18.5% 0.009 75)'),
+      paper3: read('--color-paper-3', 'oklch(11% 0.007 75)'),
+      rule: read('--color-rule', 'oklch(29% 0.010 78)'),
+      gridDot: read('--color-grid-dot', 'oklch(68% 0.010 78 / 16%)'),
+    };
+  } finally {
+    probe.remove();
+  }
+}
 
 const EDGE_STYLES: Record<
   GraphEdgeKind,
-  { label: string; color: string; dashed?: number[]; arrow?: boolean }
+  { label: string; cssVar: string; paletteKey: keyof GraphPalette; dashed?: number[]; arrow?: boolean }
 > = {
-  supersedes: { label: 'Supersedes', color: '#ff8b3e', arrow: true },
-  same_file: { label: 'Shared files', color: '#6fa8ff' },
-  same_session: { label: 'Same session', color: '#e8c468' },
-  semantic_similar: { label: 'Semantic >=72%', color: '#5fd39a', dashed: [5, 4] },
-  shared_tag: { label: 'Shared tags', color: '#8c877f', dashed: [2, 3] },
+  supersedes: { label: 'Supersedes', cssVar: 'var(--color-accent)', paletteKey: 'accent', arrow: true },
+  same_file: { label: 'Shared files', cssVar: 'var(--color-accent-2)', paletteKey: 'accent2' },
+  same_session: { label: 'Same session', cssVar: 'var(--color-warn)', paletteKey: 'warn' },
+  semantic_similar: { label: 'Semantic >=72%', cssVar: 'var(--color-success)', paletteKey: 'success', dashed: [5, 4] },
+  shared_tag: { label: 'Shared tags', cssVar: 'var(--color-muted)', paletteKey: 'muted', dashed: [2, 3] },
 };
 
 const ALL_EDGE_KINDS: GraphEdgeKind[] = [
@@ -74,15 +117,83 @@ const ALL_EDGE_KINDS: GraphEdgeKind[] = [
   'shared_tag',
 ];
 
-function nodeColor(node: GraphNode, colorBy: ColorBy): string {
+function nodeColor(node: GraphNode, colorBy: ColorBy, palette: GraphPalette): string {
   if (colorBy === 'client') {
-    return CLIENT_COLORS[node.source_client] ?? '#98938b';
+    switch (node.source_client) {
+      case 'claude-code':
+        return palette.accent;
+      case 'codex':
+        return palette.success;
+      case 'antigravity':
+        return palette.accent2;
+      case 'mcp':
+        return palette.warn;
+      case 'ui':
+        return palette.ink2;
+      default:
+        return palette.muted;
+    }
   }
-  return TYPE_COLORS[node.memory_type] ?? '#98938b';
+  switch (node.memory_type) {
+    case 'decision':
+      return palette.accent;
+    case 'architecture':
+      return palette.accent2;
+    case 'bugfix':
+      return palette.error;
+    case 'preference':
+      return palette.purple;
+    case 'pattern':
+      return palette.success;
+    case 'session_summary':
+      return palette.warn;
+    default:
+      return palette.muted;
+  }
 }
 
 function nodeRadius(node: GraphNode): number {
   return 6 + Math.min(node.degree, 8) * 1.1;
+}
+
+function boxesOverlap(a: RectBox, b: RectBox, pad = 4): boolean {
+  return !(
+    a.x2 + pad < b.x1 ||
+    a.x1 - pad > b.x2 ||
+    a.y2 + pad < b.y1 ||
+    a.y1 - pad > b.y2
+  );
+}
+
+function computeFitTransform(
+  nodes: SimNode[],
+  width: number,
+  height: number,
+): { x: number; y: number; k: number } {
+  if (nodes.length === 0) {
+    return { x: width / 2, y: height / 2, k: 1 };
+  }
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    const r = nodeRadius(n) + 18;
+    if (n.x - r < minX) minX = n.x - r;
+    if (n.x + r > maxX) maxX = n.x + r;
+    if (n.y - r < minY) minY = n.y - r;
+    if (n.y + r > maxY) maxY = n.y + r;
+  }
+  const spanX = Math.max(120, maxX - minX);
+  const spanY = Math.max(120, maxY - minY);
+  const k = Math.max(0.35, Math.min(1.25, Math.min((width - 72) / spanX, (height - 72) / spanY)));
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+  return {
+    x: width / 2 - midX * k,
+    y: height / 2 - midY * k,
+    k,
+  };
 }
 
 export function MemoryGraphCanvas({
@@ -106,12 +217,14 @@ export function MemoryGraphCanvas({
   });
   const [showOrphans, setShowOrphans] = useState(true);
   const [hoveredNode, setHoveredNode] = useState<GraphNode | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const simRef = useRef<Simulation<SimNode, SimLink> | null>(null);
   const nodesRef = useRef<SimNode[]>([]);
   const linksRef = useRef<SimLink[]>([]);
   const transformRef = useRef<{ x: number; y: number; k: number }>({ x: 0, y: 0, k: 1 });
+  const paletteRef = useRef<GraphPalette | null>(null);
   const dragStateRef = useRef<{
     mode: 'none' | 'pan' | 'node';
     node: SimNode | null;
@@ -130,6 +243,7 @@ export function MemoryGraphCanvas({
     moved: false,
   });
   const hoveredIdRef = useRef<string | null>(null);
+  const focusedIdRef = useRef<string | null>(null);
   const selectedIdRef = useRef<string | null>(selectedId);
   const colorByRef = useRef<ColorBy>(colorBy);
   const drawRef = useRef<() => void>(() => {});
@@ -177,21 +291,37 @@ export function MemoryGraphCanvas({
     return { nodes: simNodes, links: simLinks };
   }, [graph, enabledEdges, showOrphans]);
 
+  const keyboardOrder = useMemo(
+    () => [...filteredData.nodes].sort((a, b) => b.degree - a.degree || a.title.localeCompare(b.title)),
+    [filteredData.nodes],
+  );
+
+  const focusedNode = useMemo(
+    () => filteredData.nodes.find((n) => n.id === focusedNodeId) ?? null,
+    [filteredData.nodes, focusedNodeId],
+  );
+
   useEffect(() => {
     selectedIdRef.current = selectedId;
     colorByRef.current = colorBy;
+    focusedIdRef.current = focusedNodeId;
     drawRef.current();
-  }, [selectedId, colorBy]);
+  }, [selectedId, colorBy, focusedNodeId]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const stage = stageRef.current;
     if (!canvas || !stage) return;
 
+    const refreshPalette = () => {
+      paletteRef.current = readGraphPalette(stage);
+      drawRef.current();
+    };
+    paletteRef.current = readGraphPalette(stage);
+
     const rect = stage.getBoundingClientRect();
     const width = Math.max(320, rect.width);
     const height = Math.max(360, rect.height);
-    transformRef.current = { x: width / 2, y: height / 2, k: 1 };
 
     nodesRef.current = filteredData.nodes;
     linksRef.current = filteredData.links;
@@ -202,6 +332,7 @@ export function MemoryGraphCanvas({
       const ctx = c.getContext('2d');
       if (!ctx) return;
 
+      const palette = paletteRef.current ?? readGraphPalette(stage);
       const dpr = window.devicePixelRatio || 1;
       const cssW = c.clientWidth || width;
       const cssH = c.clientHeight || height;
@@ -219,7 +350,7 @@ export function MemoryGraphCanvas({
       // Subtle architectural dot grid
       const gridStep = 28 * t.k;
       if (gridStep >= 10) {
-        ctx.fillStyle = 'rgba(152, 147, 139, 0.14)';
+        ctx.fillStyle = palette.gridDot;
         const offX = ((t.x % gridStep) + gridStep) % gridStep;
         const offY = ((t.y % gridStep) + gridStep) % gridStep;
         for (let gx = offX; gx < cssW; gx += gridStep) {
@@ -229,12 +360,13 @@ export function MemoryGraphCanvas({
         }
       }
 
+      ctx.save();
       ctx.translate(t.x, t.y);
       ctx.scale(t.k, t.k);
 
       const activeSelectedId = selectedIdRef.current;
       const activeColorBy = colorByRef.current;
-      const focalId = hoveredIdRef.current ?? activeSelectedId;
+      const focalId = hoveredIdRef.current ?? focusedIdRef.current ?? activeSelectedId;
       const neighborSet = new Set<string>();
       if (focalId) {
         neighborSet.add(focalId);
@@ -246,19 +378,18 @@ export function MemoryGraphCanvas({
         }
       }
 
-      // Draw edges
+      // Pass 1: edges
       for (const l of linksRef.current) {
         const src = l.source as SimNode;
         const dst = l.target as SimNode;
         if (src.x == null || dst.x == null) continue;
-        const sId = src.id;
-        const tId = dst.id;
-        const touchingFocal = focalId ? sId === focalId || tId === focalId : true;
+        const touchingFocal = focalId ? src.id === focalId || dst.id === focalId : true;
         const style = EDGE_STYLES[l.kind];
+        const edgeColor = palette[style.paletteKey];
 
         ctx.save();
         ctx.globalAlpha = focalId ? (touchingFocal ? 0.9 : 0.14) : 0.62;
-        ctx.strokeStyle = style.color;
+        ctx.strokeStyle = edgeColor;
         ctx.lineWidth = (l.kind === 'supersedes' ? 1.8 : 1.15) / Math.max(0.7, t.k * 0.85);
         if (style.dashed) {
           ctx.setLineDash(style.dashed);
@@ -278,7 +409,7 @@ export function MemoryGraphCanvas({
             const ay = dst.y - (dy / len) * rad;
             const ang = Math.atan2(dy, dx);
             ctx.setLineDash([]);
-            ctx.fillStyle = style.color;
+            ctx.fillStyle = edgeColor;
             ctx.beginPath();
             ctx.moveTo(ax, ay);
             ctx.lineTo(ax - 7 * Math.cos(ang - 0.45), ay - 7 * Math.sin(ang - 0.45));
@@ -290,22 +421,21 @@ export function MemoryGraphCanvas({
         ctx.restore();
       }
 
-      // Draw nodes
-      const showAllLabels = nodesRef.current.length <= 28 || t.k >= 1.15;
+      // Pass 2: node bodies & focus rings
       for (const n of nodesRef.current) {
         const r = nodeRadius(n);
-        const col = nodeColor(n, activeColorBy);
+        const col = nodeColor(n, activeColorBy, palette);
         const isSelected = n.id === activeSelectedId;
         const isHovered = n.id === hoveredIdRef.current;
+        const isKeyFocused = n.id === focusedIdRef.current;
         const inFocus = focalId ? neighborSet.has(n.id) : true;
         const isMutedStatus = n.status === 'superseded' || n.status === 'archived';
 
         ctx.save();
-        ctx.globalAlpha = inFocus ? (isMutedStatus ? 0.65 : 1) : 0.2;
+        ctx.globalAlpha = inFocus ? (isMutedStatus ? 0.72 : 1) : 0.22;
 
-        // Pinned outer square ring
         if (n.status === 'pinned') {
-          ctx.strokeStyle = '#ff8b3e';
+          ctx.strokeStyle = palette.accent;
           ctx.lineWidth = 1.4;
           ctx.strokeRect(n.x - r - 3.5, n.y - r - 3.5, (r + 3.5) * 2, (r + 3.5) * 2);
         }
@@ -313,7 +443,7 @@ export function MemoryGraphCanvas({
         ctx.beginPath();
         ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
         if (isMutedStatus) {
-          ctx.fillStyle = '#141311';
+          ctx.fillStyle = palette.paper2;
           ctx.fill();
           ctx.strokeStyle = col;
           ctx.lineWidth = 1.6;
@@ -323,21 +453,91 @@ export function MemoryGraphCanvas({
           ctx.fill();
         }
 
-        if (isSelected || isHovered) {
-          ctx.strokeStyle = '#f5f2eb';
+        if (isSelected || isHovered || isKeyFocused) {
+          ctx.strokeStyle = palette.ink;
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.arc(n.x, n.y, r + 2.5, 0, Math.PI * 2);
           ctx.stroke();
         }
+        ctx.restore();
+      }
 
-        if (isSelected || isHovered || (inFocus && (showAllLabels || n.degree >= 3))) {
-          const label = n.title.length > 28 ? `${n.title.slice(0, 27)}...` : n.title;
-          ctx.font = '11px "Switzer", ui-sans-serif, system-ui, sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillStyle = isSelected || isHovered ? '#f5f2eb' : '#ccc6bc';
-          ctx.fillText(label, n.x, n.y + r + 13);
+      ctx.restore(); // back to CSS pixel space for crisp, collision-culled labels
+
+      // Pass 3: screen-space label placement sorted by priority (zero collisions)
+      ctx.font = '11px "Switzer", ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      const ordered = [...nodesRef.current].sort((a, b) => {
+        const aTop =
+          a.id === hoveredIdRef.current || a.id === focusedIdRef.current || a.id === activeSelectedId
+            ? 1
+            : 0;
+        const bTop =
+          b.id === hoveredIdRef.current || b.id === focusedIdRef.current || b.id === activeSelectedId
+            ? 1
+            : 0;
+        if (aTop !== bTop) return bTop - aTop;
+        const aFocus = focalId && neighborSet.has(a.id) ? 1 : 0;
+        const bFocus = focalId && neighborSet.has(b.id) ? 1 : 0;
+        if (aFocus !== bFocus) return bFocus - aFocus;
+        return b.degree - a.degree;
+      });
+
+      const placedBoxes: RectBox[] = [];
+      const zoomedOutCrowded = nodesRef.current.length > 35 && t.k < 0.65;
+
+      for (const n of ordered) {
+        const isSelected = n.id === activeSelectedId;
+        const isHovered = n.id === hoveredIdRef.current;
+        const isKeyFocused = n.id === focusedIdRef.current;
+        const highlighted = isSelected || isHovered || isKeyFocused;
+        const inFocus = focalId ? neighborSet.has(n.id) : true;
+        if (!highlighted && !inFocus) continue;
+        if (!highlighted && zoomedOutCrowded && n.degree < 2) continue;
+
+        const sx = n.x * t.k + t.x;
+        const sy = n.y * t.k + t.y;
+        const sr = nodeRadius(n) * t.k;
+        const label =
+          highlighted && n.title.length > 42
+            ? `${n.title.slice(0, 41)}...`
+            : n.title.length > 28
+              ? `${n.title.slice(0, 27)}...`
+              : n.title;
+        const textW = ctx.measureText(label).width;
+        const padX = 5;
+        const boxH = 18;
+        const top = sy + sr + 5;
+        const box: RectBox = {
+          x1: sx - textW / 2 - padX,
+          y1: top,
+          x2: sx + textW / 2 + padX,
+          y2: top + boxH,
+        };
+
+        if (!highlighted) {
+          if (box.x1 < 6 || box.x2 > cssW - 6 || box.y1 < 6 || box.y2 > cssH - 36) {
+            continue;
+          }
+          if (placedBoxes.some((other) => boxesOverlap(box, other, 6))) {
+            continue;
+          }
         }
+        placedBoxes.push(box);
+
+        ctx.save();
+        ctx.globalAlpha = highlighted ? 0.98 : 0.92;
+        ctx.fillStyle = palette.paper2;
+        ctx.fillRect(box.x1, box.y1, box.x2 - box.x1, boxH);
+        ctx.strokeStyle = highlighted ? palette.ink : palette.rule;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(box.x1, box.y1, box.x2 - box.x1, boxH);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = highlighted ? palette.ink : palette.ink2;
+        ctx.fillText(label, sx, top + boxH / 2 + 0.5);
         ctx.restore();
       }
 
@@ -352,13 +552,13 @@ export function MemoryGraphCanvas({
         'link',
         forceLink<SimNode, SimLink>(filteredData.links)
           .id((d) => d.id)
-          .distance((l) => (l.kind === 'supersedes' ? 78 : l.kind === 'same_file' ? 92 : 118))
+          .distance((l) => (l.kind === 'supersedes' ? 84 : l.kind === 'same_file' ? 98 : 124))
           .strength((l) => Math.min(0.85, l.weight * 0.65)),
       )
-      .force('charge', forceManyBody().strength(-210).distanceMax(420))
+      .force('charge', forceManyBody().strength(-230).distanceMax(440))
       .force(
         'collide',
-        forceCollide<SimNode>((d) => nodeRadius(d) + 16),
+        forceCollide<SimNode>((d) => nodeRadius(d) + 20),
       )
       .force('x', forceX(0).strength(0.06))
       .force('y', forceY(0).strength(0.06))
@@ -366,6 +566,7 @@ export function MemoryGraphCanvas({
 
     sim.stop();
     sim.tick(120);
+    transformRef.current = computeFitTransform(filteredData.nodes, width, height);
     sim.on('tick', draw);
     simRef.current = sim;
     draw();
@@ -373,9 +574,22 @@ export function MemoryGraphCanvas({
     const ro = new ResizeObserver(() => draw());
     ro.observe(stage);
 
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    const mo = meta ? new MutationObserver(refreshPalette) : null;
+    if (meta && mo) {
+      mo.observe(meta, { attributes: true, attributeFilter: ['content'] });
+    }
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    mq?.addEventListener('change', refreshPalette);
+
     return () => {
       sim.stop();
       ro.disconnect();
+      mo?.disconnect();
+      mq?.removeEventListener('change', refreshPalette);
     };
   }, [filteredData]);
 
@@ -421,32 +635,72 @@ export function MemoryGraphCanvas({
     const stage = stageRef.current;
     if (!stage) return;
     const rect = stage.getBoundingClientRect();
-    transformRef.current = { x: rect.width / 2, y: rect.height / 2, k: 1 };
+    transformRef.current = computeFitTransform(nodesRef.current, rect.width, rect.height);
     drawRef.current();
   }
 
-  const legendEntries =
+  function handleCanvasKeyDown(e: KeyboardEvent<HTMLCanvasElement>) {
+    if (keyboardOrder.length === 0) return;
+    const currentIdx = focusedNodeId
+      ? keyboardOrder.findIndex((n) => n.id === focusedNodeId)
+      : -1;
+
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = keyboardOrder[(currentIdx + 1) % keyboardOrder.length];
+      setFocusedNodeId(next.id);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prevIdx = currentIdx <= 0 ? keyboardOrder.length - 1 : currentIdx - 1;
+      setFocusedNodeId(keyboardOrder[prevIdx].id);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setFocusedNodeId(keyboardOrder[0].id);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setFocusedNodeId(keyboardOrder[keyboardOrder.length - 1].id);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      if (focusedNodeId) {
+        e.preventDefault();
+        onSelectNode(focusedNodeId);
+      }
+    } else if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      zoomBy(1.22);
+    } else if (e.key === '-') {
+      e.preventDefault();
+      zoomBy(0.82);
+    } else if (e.key === '0') {
+      e.preventDefault();
+      resetView();
+    }
+  }
+
+  const legendEntries: Array<[string, string]> =
     colorBy === 'client'
       ? [
-          ['claude-code', CLIENT_COLORS['claude-code']],
-          ['codex', CLIENT_COLORS.codex],
-          ['antigravity', CLIENT_COLORS.antigravity],
+          ['claude-code', 'var(--color-accent)'],
+          ['codex', 'var(--color-success)'],
+          ['antigravity', 'var(--color-accent-2)'],
+          ['mcp', 'var(--color-warn)'],
+          ['ui', 'var(--color-ink-2)'],
         ]
       : [
-          ['decision', TYPE_COLORS.decision],
-          ['architecture', TYPE_COLORS.architecture],
-          ['bugfix', TYPE_COLORS.bugfix],
-          ['pattern', TYPE_COLORS.pattern],
-          ['preference', TYPE_COLORS.preference],
-          ['session_summary', TYPE_COLORS.session_summary],
+          ['decision', 'var(--color-accent)'],
+          ['architecture', 'var(--color-accent-2)'],
+          ['bugfix', 'var(--color-error)'],
+          ['pattern', 'var(--color-success)'],
+          ['preference', 'var(--color-purple)'],
+          ['session_summary', 'var(--color-warn)'],
         ];
 
   const total = graph?.total ?? graph?.nodes.length ?? 0;
   const nodeCount = filteredData.nodes.length;
   const edgeCount = filteredData.links.length;
+  const activeTooltipNode = hoveredNode ?? focusedNode;
 
   return (
-    <section className="panel ticks" aria-label="Memory knowledge graph">
+    <section className="panel" aria-label="Memory knowledge graph">
       <div className="panel-header">
         <div className="head-actions">
           <fieldset className="seg-group" aria-label="Color nodes by">
@@ -487,21 +741,28 @@ export function MemoryGraphCanvas({
           </span>
           <button
             type="button"
-            className="btn-subtle"
+            className="btn-subtle graph-ctrl-btn"
             onClick={() => zoomBy(1.22)}
             aria-label="Zoom in graph"
+            title="Zoom in (+)"
           >
             <IconZoomIn size={13} />
           </button>
           <button
             type="button"
-            className="btn-subtle"
+            className="btn-subtle graph-ctrl-btn"
             onClick={() => zoomBy(0.82)}
             aria-label="Zoom out graph"
+            title="Zoom out (-)"
           >
             <IconZoomOut size={13} />
           </button>
-          <button type="button" className="btn-subtle" onClick={resetView}>
+          <button
+            type="button"
+            className="btn-subtle graph-ctrl-btn"
+            onClick={resetView}
+            title="Reset zoom and center (0)"
+          >
             <IconReset size={12} /> Reset
           </button>
         </div>
@@ -529,7 +790,7 @@ export function MemoryGraphCanvas({
                   }))
                 }
               >
-                <span className="graph-swatch" style={{ background: st.color }} />
+                <span className="graph-swatch" style={{ background: st.cssVar }} />
                 {st.label} ({edgeCounts[kind]})
               </button>
             );
@@ -565,7 +826,12 @@ export function MemoryGraphCanvas({
         <div ref={stageRef} className="graph-stage">
           <canvas
             ref={canvasRef}
+            tabIndex={0}
+            role="img"
+            aria-label={`Memory connection graph showing ${nodeCount} nodes and ${edgeCount} edges. Use arrow keys to cycle nodes, Enter to inspect, plus or minus to zoom, 0 to reset.`}
             className={`graph-canvas${isDragging ? ' graph-canvas--dragging' : ''}`}
+            onKeyDown={handleCanvasKeyDown}
+            onBlur={() => setFocusedNodeId(null)}
             onWheel={(e) => {
               e.preventDefault();
               zoomBy(e.deltaY < 0 ? 1.12 : 0.89, e.clientX, e.clientY);
@@ -663,6 +929,12 @@ export function MemoryGraphCanvas({
             }}
           />
 
+          <div className="visually-hidden" role="status">
+            {focusedNode
+              ? `${focusedNode.title}, ${focusedNode.source_client}, ${focusedNode.memory_type}, ${focusedNode.degree} connections. Press Enter to inspect.`
+              : ''}
+          </div>
+
           <div className="graph-legend" aria-hidden="true">
             {legendEntries.map(([name, color]) => (
               <span key={name} className="graph-legend-item">
@@ -670,21 +942,29 @@ export function MemoryGraphCanvas({
                 {name}
               </span>
             ))}
+            <span className="graph-legend-item">
+              <span className="graph-swatch graph-swatch--pinned" />
+              pinned
+            </span>
+            <span className="graph-legend-item">
+              <span className="graph-swatch graph-swatch--superseded" />
+              superseded
+            </span>
           </div>
 
-          {hoveredNode ? (
+          {activeTooltipNode ? (
             <div className="graph-tooltip">
               <div className="tag-row">
-                <span className={`tag ${hoveredNode.source_client}`}>
-                  {hoveredNode.source_client}
+                <span className={`tag ${activeTooltipNode.source_client}`}>
+                  {activeTooltipNode.source_client}
                 </span>
-                <span className="field-hint">{hoveredNode.memory_type}</span>
-                {hoveredNode.recall_count > 0 ? (
-                  <span className="field-hint measure">{hoveredNode.recall_count}x recalled</span>
+                <span className="field-hint">{activeTooltipNode.memory_type}</span>
+                {activeTooltipNode.recall_count > 0 ? (
+                  <span className="field-hint measure">{activeTooltipNode.recall_count}x recalled</span>
                 ) : null}
               </div>
-              <strong style={{ fontSize: 'var(--text-sm)' }}>{hoveredNode.title}</strong>
-              <span className="field-hint">{hoveredNode.summary}</span>
+              <strong style={{ fontSize: 'var(--text-sm)' }}>{activeTooltipNode.title}</strong>
+              <span className="field-hint">{activeTooltipNode.summary}</span>
             </div>
           ) : null}
         </div>

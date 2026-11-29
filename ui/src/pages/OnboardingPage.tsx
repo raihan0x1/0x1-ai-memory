@@ -364,7 +364,7 @@ export function OnboardingPage({
       </nav>
 
       {step === 0 ? (
-        <section className="panel ticks">
+        <section className="panel">
           <div className="panel-body stack">
             <div>
               <h1 ref={headingRef} tabIndex={-1} className="page-title">
@@ -376,7 +376,7 @@ export function OnboardingPage({
               </p>
             </div>
 
-            <div className="metrics-strip" style={{ marginBottom: 0 }}>
+            <div className="metrics-strip metrics-strip--4" style={{ marginBottom: 0 }}>
               <div className="metric-cell">
                 <span className="metric-label">Background Daemon</span>
                 <span className="metric-value metric-value--signal">:{activePort}</span>
@@ -427,7 +427,7 @@ export function OnboardingPage({
       ) : null}
 
       {step === 1 ? (
-        <section className="panel ticks">
+        <section className="panel">
           <div className="panel-body stack">
             <div className="page-head" style={{ marginBottom: 0 }}>
               <div>
@@ -599,7 +599,7 @@ export function OnboardingPage({
       ) : null}
 
       {step === 2 ? (
-        <section className="panel ticks">
+        <section className="panel">
           <form
             className="panel-body stack"
             onSubmit={(e) => {
@@ -789,7 +789,7 @@ export function OnboardingPage({
       ) : null}
 
       {step === 3 ? (
-        <section className="panel ticks">
+        <section className="panel">
           <div className="panel-body stack">
             <div>
               <h1 ref={headingRef} tabIndex={-1} className="page-title">
@@ -801,7 +801,7 @@ export function OnboardingPage({
               </p>
             </div>
 
-            <div className="metrics-strip" style={{ marginBottom: 0 }}>
+            <div className="metrics-strip metrics-strip--4" style={{ marginBottom: 0 }}>
               <div className="metric-cell">
                 <span className="metric-label">Daemon endpoint</span>
                 <span className="metric-value metric-value--signal">:{activePort}</span>

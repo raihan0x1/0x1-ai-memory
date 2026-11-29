@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { api, formatLocalTime, formatUtcTime } from '../api';
 import {
   IconClose,
@@ -31,12 +31,14 @@ const EDGE_KIND_LABELS: Record<string, string> = {
   semantic_similar: 'Semantic',
 };
 
+const INSPECTOR_TABS: InspectorTab[] = ['details', 'timeline', 'connections'];
+
 const EDGE_COLORS: Record<string, string> = {
-  supersedes: '#ff8b3e',
-  same_file: '#6fa8ff',
-  same_session: '#e8c468',
-  semantic_similar: '#5fd39a',
-  shared_tag: '#8c877f',
+  supersedes: 'var(--color-accent)',
+  same_file: 'var(--color-accent-2)',
+  same_session: 'var(--color-warn)',
+  semantic_similar: 'var(--color-success)',
+  shared_tag: 'var(--color-muted)',
 };
 
 function parseCsvList(raw: string): string[] {
@@ -78,20 +80,20 @@ function LocalNeighborSvg({
   neighbors: NeighborLink[];
   onSelectMemory: (id: string) => void;
 }) {
-  const shown = neighbors.slice(0, 12);
-  const w = 480;
-  const h = 250;
+  const shown = neighbors.slice(0, 8);
+  const w = 520;
+  const h = 280;
   const cx = w / 2;
   const cy = h / 2;
-  const rx = 165;
-  const ry = 92;
+  const rx = 175;
+  const ry = 102;
 
   return (
     <div className="neighbor-svg-box">
       <svg
         viewBox={`0 0 ${w} ${h}`}
         width="100%"
-        height="220"
+        height="245"
         role="img"
         aria-label="1-hop local memory neighborhood graph"
       >
@@ -105,7 +107,7 @@ function LocalNeighborSvg({
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="#ff8b3e" />
+            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--color-accent)" />
           </marker>
         </defs>
 
@@ -113,7 +115,7 @@ function LocalNeighborSvg({
           const angle = (idx / Math.max(1, shown.length)) * Math.PI * 2 - Math.PI / 2;
           const nx = cx + Math.cos(angle) * rx;
           const ny = cy + Math.sin(angle) * ry;
-          const stroke = EDGE_COLORS[link.edge_kind] ?? '#5e5b55';
+          const stroke = EDGE_COLORS[link.edge_kind] ?? 'var(--color-muted)';
           const isSup = link.edge_kind === 'supersedes';
           const rawX1 = link.direction === 'incoming' ? nx : cx;
           const rawY1 = link.direction === 'incoming' ? ny : cy;
@@ -121,12 +123,12 @@ function LocalNeighborSvg({
           const rawY2 = link.direction === 'incoming' ? cy : ny;
           const [x1, y1] =
             link.direction === 'incoming'
-              ? clipToBox(cx, cy, nx, ny, 59, 13)
+              ? clipToBox(cx, cy, nx, ny, 58, 12)
               : clipToBox(nx, ny, cx, cy, 68, 16);
           const [x2, y2] =
             link.direction === 'incoming'
               ? clipToBox(nx, ny, cx, cy, 70, 18)
-              : clipToBox(cx, cy, nx, ny, 61, 15);
+              : clipToBox(cx, cy, nx, ny, 60, 14);
           return (
             <g key={`${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}>
               <line
@@ -152,7 +154,7 @@ function LocalNeighborSvg({
             link.memory.title.length > 16
               ? `${link.memory.title.slice(0, 14)}..`
               : link.memory.title;
-          const stroke = EDGE_COLORS[link.edge_kind] ?? '#5e5b55';
+          const stroke = EDGE_COLORS[link.edge_kind] ?? 'var(--color-muted)';
           return (
             <a
               key={`node-${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}
@@ -165,11 +167,11 @@ function LocalNeighborSvg({
             >
               <title>{`${link.memory.title} (${EDGE_KIND_LABELS[link.edge_kind] ?? link.edge_kind}: ${link.label})`}</title>
               <rect
-                x={nx - 59}
-                y={ny - 13}
-                width={118}
-                height={26}
-                fill="#181715"
+                x={nx - 58}
+                y={ny - 12}
+                width={116}
+                height={24}
+                fill="var(--color-paper-2)"
                 stroke={stroke}
                 strokeWidth={1}
               />
@@ -177,7 +179,7 @@ function LocalNeighborSvg({
                 x={nx}
                 y={ny + 3.5}
                 textAnchor="middle"
-                fill="#e8e4dd"
+                fill="var(--color-ink)"
                 fontSize="10"
                 fontFamily="var(--font-outlier)"
               >
@@ -193,15 +195,15 @@ function LocalNeighborSvg({
             y={cy - 16}
             width={136}
             height={32}
-            fill="#ff8b3e"
-            stroke="#ff8b3e"
+            fill="var(--color-accent)"
+            stroke="var(--color-accent)"
             strokeWidth={1}
           />
           <text
             x={cx}
             y={cy + 4}
             textAnchor="middle"
-            fill="#14110f"
+            fill="var(--color-accent-ink)"
             fontSize="11"
             fontWeight="600"
             fontFamily="var(--font-body)"
@@ -210,6 +212,12 @@ function LocalNeighborSvg({
           </text>
         </g>
       </svg>
+      {neighbors.length > shown.length ? (
+        <p className="field-hint" style={{ marginTop: 'var(--space-2xs)' }}>
+          Showing top {shown.length} of {neighbors.length} links in preview — all {neighbors.length}{' '}
+          listed below.
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -245,6 +253,26 @@ export function MemoryInspectorDrawer({
   const [supersedeOpen, setSupersedeOpen] = useState(false);
   const [supersedeCandidates, setSupersedeCandidates] = useState<MemoryHit[]>([]);
   const [supersedeTarget, setSupersedeTarget] = useState('');
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<
+    { type: 'close' } | { type: 'select'; id: string } | null
+  >(null);
+  const tabRefs = useRef<Record<InspectorTab, HTMLButtonElement | null>>({
+    details: null,
+    timeline: null,
+    connections: null,
+  });
+
+  const mem = ctx?.memory;
+  const isDirty = Boolean(
+    mem &&
+      (editTitle !== mem.title ||
+        editSummary !== mem.summary ||
+        editContent !== mem.content ||
+        editTags !== mem.tags.join(', ') ||
+        editFiles !== mem.files.join(', ')),
+  );
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
 
   useEffect(() => {
     if (!memoryId) return;
@@ -255,6 +283,7 @@ export function MemoryInspectorDrawer({
     setConfirmDelete(false);
     setSupersedeOpen(false);
     setSupersedeTarget('');
+    setPendingDiscardAction(null);
 
     api
       .memoryContext(memoryId)
@@ -295,10 +324,17 @@ export function MemoryInspectorDrawer({
     const dialog = dialogRef.current;
     if (!dialog) return;
 
+    const handleCancel = (e: Event) => {
+      if (isDirtyRef.current) {
+        e.preventDefault();
+        setPendingDiscardAction({ type: 'close' });
+      }
+    };
     const handleClose = () => {
       dialog.returnValue = '';
       if (isOpenRef.current) onCloseRef.current();
     };
+    dialog.addEventListener('cancel', handleCancel);
     dialog.addEventListener('close', handleClose);
 
     // Fallback light-dismiss when native `closedby="any"` is unsupported (Safari)
@@ -320,7 +356,11 @@ export function MemoryInspectorDrawer({
       };
       const onUp = (e: PointerEvent) => {
         if (pressedOutside && outside(e)) {
-          dialog.close();
+          if (isDirtyRef.current) {
+            setPendingDiscardAction({ type: 'close' });
+          } else {
+            dialog.close();
+          }
         }
       };
       dialog.addEventListener('pointerdown', onDown);
@@ -332,12 +372,44 @@ export function MemoryInspectorDrawer({
     }
 
     return () => {
+      dialog.removeEventListener('cancel', handleCancel);
       dialog.removeEventListener('close', handleClose);
       cleanupFallback();
     };
   }, []);
 
-  const mem = ctx?.memory;
+  function requestAction(action: { type: 'close' } | { type: 'select'; id: string }) {
+    if (isDirty) {
+      setPendingDiscardAction(action);
+      return;
+    }
+    if (action.type === 'close') onClose();
+    else onSelectMemory(action.id);
+  }
+
+  function confirmDiscard() {
+    const action = pendingDiscardAction;
+    setPendingDiscardAction(null);
+    if (!action || action.type === 'close') {
+      onClose();
+    } else {
+      onSelectMemory(action.id);
+    }
+  }
+
+  function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, current: InspectorTab) {
+    const idx = INSPECTOR_TABS.indexOf(current);
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % INSPECTOR_TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = INSPECTOR_TABS.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    const nextTab = INSPECTOR_TABS[nextIdx];
+    setTab(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  }
 
   async function reloadContext() {
     if (!memoryId) return;
@@ -429,7 +501,7 @@ export function MemoryInspectorDrawer({
       ref={dialogRef}
       className="inspector-drawer"
       aria-label="Memory inspector"
-      {...({ closedby: 'any' } as Record<string, string>)}
+      {...({ closedby: isDirty ? 'closerequest' : 'any' } as Record<string, string>)}
     >
       {memoryId ? (
         <>
@@ -459,6 +531,7 @@ export function MemoryInspectorDrawer({
             </div>
 
             <div className="head-actions">
+              {isDirty ? <span className="tag warn">Unsaved</span> : null}
               {mem ? (
                 <button
                   type="button"
@@ -473,7 +546,7 @@ export function MemoryInspectorDrawer({
               <button
                 type="button"
                 className="btn-subtle"
-                onClick={onClose}
+                onClick={() => requestAction({ type: 'close' })}
                 aria-label="Close inspector"
               >
                 <IconClose size={12} />
@@ -503,30 +576,51 @@ export function MemoryInspectorDrawer({
 
         <div className="inspector-tabs" role="tablist" aria-label="Inspector sections">
           <button
+            ref={(el) => {
+              tabRefs.current.details = el;
+            }}
+            id="insp-tab-details"
             type="button"
             role="tab"
-            className="inspector-tab"
+            tabIndex={tab === 'details' ? 0 : -1}
             aria-selected={tab === 'details'}
+            aria-controls="insp-panel-details"
+            className="inspector-tab"
             onClick={() => setTab('details')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'details')}
           >
             <IconLink size={13} /> Details &amp; Edit
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current.timeline = el;
+            }}
+            id="insp-tab-timeline"
             type="button"
             role="tab"
-            className="inspector-tab"
+            tabIndex={tab === 'timeline' ? 0 : -1}
             aria-selected={tab === 'timeline'}
+            aria-controls="insp-panel-timeline"
+            className="inspector-tab"
             onClick={() => setTab('timeline')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'timeline')}
           >
             <IconTimeline size={13} /> Timeline &amp; Lineage
             {ctx && ctx.lineage.length > 1 ? ` (${ctx.lineage.length})` : ''}
           </button>
           <button
+            ref={(el) => {
+              tabRefs.current.connections = el;
+            }}
+            id="insp-tab-connections"
             type="button"
             role="tab"
-            className="inspector-tab"
+            tabIndex={tab === 'connections' ? 0 : -1}
             aria-selected={tab === 'connections'}
+            aria-controls="insp-panel-connections"
+            className="inspector-tab"
             onClick={() => setTab('connections')}
+            onKeyDown={(e) => handleTabKeyDown(e, 'connections')}
           >
             <IconGraph size={13} /> Connections
             {ctx ? ` (${ctx.neighbors.length})` : ''}
@@ -534,8 +628,29 @@ export function MemoryInspectorDrawer({
         </div>
 
         <div className="inspector-body">
-          {error ? <div className="callout danger">{error}</div> : null}
-          {saveNotice ? <div className="callout ok">{saveNotice}</div> : null}
+          {pendingDiscardAction ? (
+            <div className="callout warn" role="alert">
+              <span>You have unsaved edits. Discard them?</span>
+              <div className="head-actions">
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  onClick={() => setPendingDiscardAction(null)}
+                >
+                  Keep editing
+                </button>
+                <button
+                  type="button"
+                  className="btn-subtle btn-danger"
+                  onClick={confirmDiscard}
+                >
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {error ? <div className="callout danger" role="alert">{error}</div> : null}
+          {saveNotice ? <div className="callout ok" role="status">{saveNotice}</div> : null}
 
           {loading ? (
             <div className="stack-sm" aria-busy="true">
@@ -546,7 +661,12 @@ export function MemoryInspectorDrawer({
           ) : mem ? (
             <>
               {tab === 'details' ? (
-                <div className="stack">
+                <div
+                  id="insp-panel-details"
+                  role="tabpanel"
+                  aria-labelledby="insp-tab-details"
+                  className="stack"
+                >
                   <div className="field">
                     <label htmlFor="insp-title">Title</label>
                     <input
@@ -558,7 +678,7 @@ export function MemoryInspectorDrawer({
                   </div>
 
                   <div className="field">
-                    <label htmlFor="insp-summary">Summary (used in SessionStart briefing)</label>
+                    <label htmlFor="insp-summary">Summary (included in Briefing)</label>
                     <textarea
                       id="insp-summary"
                       className="textarea"
@@ -570,7 +690,7 @@ export function MemoryInspectorDrawer({
                   </div>
 
                   <div className="field">
-                    <label htmlFor="insp-content">Full content (loaded via memory_get)</label>
+                    <label htmlFor="insp-content">Full content (loaded on demand)</label>
                     <textarea
                       id="insp-content"
                       className="textarea"
@@ -646,7 +766,12 @@ export function MemoryInspectorDrawer({
               ) : null}
 
               {tab === 'timeline' ? (
-                <div className="stack">
+                <div
+                  id="insp-panel-timeline"
+                  role="tabpanel"
+                  aria-labelledby="insp-tab-timeline"
+                  className="stack"
+                >
                   <section className="stack-sm">
                     <h3 className="panel-title">Supersession lineage</h3>
                     {ctx && ctx.lineage.length > 1 ? (
@@ -656,7 +781,7 @@ export function MemoryInspectorDrawer({
                             key={item.id}
                             type="button"
                             className={`lineage-step${item.id === mem.id ? ' lineage-step--current' : ''}`}
-                            onClick={() => onSelectMemory(item.id)}
+                            onClick={() => requestAction({ type: 'select', id: item.id })}
                           >
                             <div style={{ minWidth: 0 }}>
                               <div className="tag-row">
@@ -708,7 +833,7 @@ export function MemoryInspectorDrawer({
                             key={item.id}
                             type="button"
                             className={`lineage-step${item.id === mem.id ? ' lineage-step--current' : ''}`}
-                            onClick={() => onSelectMemory(item.id)}
+                            onClick={() => requestAction({ type: 'select', id: item.id })}
                           >
                             <div style={{ minWidth: 0 }}>
                               <div className="tag-row">
@@ -735,13 +860,18 @@ export function MemoryInspectorDrawer({
               ) : null}
 
               {tab === 'connections' ? (
-                <div className="stack">
+                <div
+                  id="insp-panel-connections"
+                  role="tabpanel"
+                  aria-labelledby="insp-tab-connections"
+                  className="stack"
+                >
                   {ctx && ctx.neighbors.length > 0 ? (
                     <>
                       <LocalNeighborSvg
                         centerTitle={mem.title}
                         neighbors={ctx.neighbors}
-                        onSelectMemory={onSelectMemory}
+                        onSelectMemory={(id) => requestAction({ type: 'select', id })}
                       />
 
                       <div className="lineage-chain">
@@ -750,7 +880,7 @@ export function MemoryInspectorDrawer({
                             key={`${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}
                             type="button"
                             className="lineage-step"
-                            onClick={() => onSelectMemory(link.memory.id)}
+                            onClick={() => requestAction({ type: 'select', id: link.memory.id })}
                           >
                             <div style={{ minWidth: 0 }}>
                               <div className="tag-row">
@@ -848,7 +978,7 @@ export function MemoryInspectorDrawer({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={saving}
+                  disabled={!isDirty || saving}
                   aria-busy={saving}
                   onClick={() => void handleSave()}
                 >

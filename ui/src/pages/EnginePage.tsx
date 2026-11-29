@@ -112,7 +112,6 @@ interface EnginePageProps {
   onOpenWhatsNew: () => void;
   onSaved: () => Promise<void>;
   onDaemonStopped: () => void;
-  onRunOnboarding: () => void;
 }
 
 export function EnginePage({
@@ -126,7 +125,6 @@ export function EnginePage({
   onOpenWhatsNew,
   onSaved,
   onDaemonStopped,
-  onRunOnboarding,
 }: EnginePageProps) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   const [usage, setUsage] = useState<UsageEntry[]>([]);
@@ -144,6 +142,7 @@ export function EnginePage({
   const [model, setModel] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showKey, setShowKey] = useState(false);
   const [dailyTokenCap, setDailyTokenCap] = useState('250000');
   const [dailyCostCap, setDailyCostCap] = useState('0.5');
   const [sessionBudget, setSessionBudget] = useState('450');
@@ -373,7 +372,7 @@ export function EnginePage({
       setDaemonNotice({
         kind: 'ok',
         text: updated.auto_update_check
-          ? 'Automatic 6-hour update checks enabled.'
+          ? 'Automatic 30-minute update checks enabled.'
           : 'Automatic update checks disabled (manual checks still work).',
       });
       await onSaved();
@@ -487,18 +486,6 @@ export function EnginePage({
                 Discard changes
               </button>
             ) : null}
-            {provider !== 'none' ? (
-              <button
-                type="button"
-                className="btn"
-                disabled={testing || connectionBusy}
-                aria-busy={testing}
-                aria-describedby="eng-test-hint"
-                onClick={() => void handleTest()}
-              >
-                {testing ? 'Testing…' : 'Test distillation'}
-              </button>
-            ) : null}
             <button
               type="submit"
               className="btn btn-primary"
@@ -589,35 +576,57 @@ export function EnginePage({
                         value={baseUrl}
                         onChange={(e) => {
                           setBaseUrl(e.target.value);
-                          setApiKeyInput('');
                           clearConnectionResult();
                         }}
                       />
                     </div>
                     <div className="field">
                       <label htmlFor="eng-key">API key</label>
-                      <input
-                        id="eng-key"
-                        name="api_key"
-                        type="password"
-                        className="input input--mono"
-                        autoComplete="off"
-                        aria-describedby="eng-key-hint"
-                        value={apiKeyInput}
-                        onChange={(e) => {
-                          setApiKeyInput(e.target.value);
-                          clearConnectionResult();
-                        }}
-                      />
+                      <div className="password-row">
+                        <input
+                          id="eng-key"
+                          name="api_key"
+                          type={showKey ? 'text' : 'password'}
+                          className="input input--mono"
+                          autoComplete="off"
+                          aria-describedby="eng-key-hint"
+                          value={apiKeyInput}
+                          onChange={(e) => {
+                            setApiKeyInput(e.target.value);
+                            clearConnectionResult();
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn"
+                          aria-pressed={showKey}
+                          aria-controls="eng-key"
+                          onClick={() => setShowKey((prev) => !prev)}
+                        >
+                          {showKey ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
                       <span className="field-hint" id="eng-key-hint">{keyHint}</span>
                     </div>
                   </div>
                 ) : null}
                 {provider !== 'none' ? (
-                  <p id="eng-test-hint" className="field-hint">
-                    Uses the draft provider, saved daily limits, and a small sample that can use
-                    provider credits.
-                  </p>
+                  <div className="head-actions" style={{ alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={testing || connectionBusy}
+                      aria-busy={testing}
+                      aria-describedby="eng-test-hint"
+                      onClick={() => void handleTest()}
+                    >
+                      {testing ? 'Testing…' : 'Test distillation'}
+                    </button>
+                    <p id="eng-test-hint" className="field-hint">
+                      Uses the draft provider, saved daily limits, and a small sample that can use
+                      provider credits.
+                    </p>
+                  </div>
                 ) : null}
               </fieldset>
 
@@ -660,6 +669,15 @@ export function EnginePage({
                     <span className="field-hint" id="eng-cost-hint">0 = Unlimited. Provider limits still apply.</span>
                   </div>
                 </div>
+                {(dailyTokenCap.trim() !== '' && Number(dailyTokenCap) === 0) ||
+                (dailyCostCap.trim() !== '' && Number(dailyCostCap) === 0) ? (
+                  <div className="callout warn" role="status">
+                    <span>
+                      A limit of 0 removes the daemon-side cap. Provider billing and rate limits
+                      still apply.
+                    </span>
+                  </div>
+                ) : null}
                 <p className="field-hint">
                   A reached limit blocks new calls. A call already in progress can exceed the limit.
                 </p>
@@ -864,19 +882,10 @@ export function EnginePage({
           <div>
             <h2 className="panel-title">Local Daemon and Auto-Start</h2>
             <p className="field-hint">
-              Manage background lifecycle, login Auto-Start, or re-run Onboarding.
+              Manage background lifecycle, login Auto-Start, and update checks.
             </p>
           </div>
           <div className="head-actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={dirty || saving}
-              title={dirty ? 'Save or discard your Engine settings first' : undefined}
-              onClick={onRunOnboarding}
-            >
-              Run onboarding
-            </button>
             <button
               type="button"
               className="btn btn-danger"

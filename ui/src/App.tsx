@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, DEFAULT_DAEMON_PORT } from './api';
-import { IconClose, IconEngine, IconMemory, IconPlug, IconStream } from './components/Icons';
+import {
+  IconClose,
+  IconEngine,
+  IconMemory,
+  IconMoon,
+  IconPlug,
+  IconStream,
+  IconSun,
+} from './components/Icons';
 import { UpdateModal, WhatsNewModal } from './components/UpdateModals';
 import { ConnectionsPage } from './pages/ConnectionsPage';
 import { EnginePage } from './pages/EnginePage';
@@ -19,6 +27,76 @@ import type {
 export type Tab = 'stream' | 'memories' | 'connections' | 'engine' | 'onboarding';
 
 const UPDATE_PROMPTED_STORAGE_KEY = 'ox1_update_prompted_version';
+const COLOR_SCHEME_STORAGE_KEY = 'color-scheme';
+
+type ColorSchemeMode = 'light' | 'dark';
+
+function readStoredColorScheme(): ColorSchemeMode | null {
+  try {
+    const v = window.localStorage.getItem(COLOR_SCHEME_STORAGE_KEY);
+    return v === 'light' || v === 'dark' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyColorSchemeMeta(stored: ColorSchemeMode | null) {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) {
+    meta.setAttribute('content', stored ?? 'light dark');
+  }
+}
+
+function useColorScheme() {
+  const [stored, setStored] = useState<ColorSchemeMode | null>(readStoredColorScheme);
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true,
+  );
+
+  useEffect(() => {
+    applyColorSchemeMeta(stored);
+  }, [stored]);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSystemChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === COLOR_SCHEME_STORAGE_KEY) {
+        setStored(readStoredColorScheme());
+      }
+    };
+    mq.addEventListener('change', onSystemChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      mq.removeEventListener('change', onSystemChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const effective: ColorSchemeMode = stored ?? (systemDark ? 'dark' : 'light');
+
+  const toggle = useCallback(() => {
+    const systemMode: ColorSchemeMode = systemDark ? 'dark' : 'light';
+    const target: ColorSchemeMode = effective === 'dark' ? 'light' : 'dark';
+    const nextStored: ColorSchemeMode | null = target === systemMode ? null : target;
+    try {
+      if (nextStored === null) {
+        window.localStorage.removeItem(COLOR_SCHEME_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(COLOR_SCHEME_STORAGE_KEY, nextStored);
+      }
+    } catch {
+      // Still update meta/state when storage is restricted
+    }
+    setStored(nextStored);
+    applyColorSchemeMeta(nextStored);
+  }, [effective, systemDark]);
+
+  return { effective, toggle };
+}
 
 const TAB_TITLES: Record<Tab, string> = {
   stream: 'Live Stream | AI Memory',
@@ -39,6 +117,7 @@ function readTabFromUrl(): Tab {
 }
 
 export function App() {
+  const { effective: colorScheme, toggle: toggleColorScheme } = useColorScheme();
   const [tab, setTabState] = useState<Tab>(readTabFromUrl);
   const [engineVisited, setEngineVisited] = useState(tab === 'engine');
   const [summary, setSummary] = useState<UsageSummary | null>(null);
@@ -320,9 +399,25 @@ export function App() {
       updateStatus.dismissed_version !== updateStatus.latest_release.version,
   );
 
+  const themeToggleButton = (
+    <button
+      type="button"
+      className="theme-toggle"
+      aria-label={colorScheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      title={colorScheme === 'dark' ? 'Switch to Rim Day (light)' : 'Switch to Rim Night (dark)'}
+      onClick={toggleColorScheme}
+    >
+      {colorScheme === 'dark' ? <IconSun size={13} /> : <IconMoon size={13} />}
+      <span>{colorScheme === 'dark' ? 'Light' : 'Dark'}</span>
+    </button>
+  );
+
   if (daemonStopped) {
     return (
       <div className="shell">
+        <a href="#main-content" className="skip-link visually-hidden">
+          Skip to main content
+        </a>
         <header className="topbar">
           <div className="topbar-inner">
             <span className="brand">
@@ -334,12 +429,14 @@ export function App() {
                 <span className="signal-square signal-square--offline" aria-hidden="true" />
                 <span>Daemon stopped</span>
               </span>
+              <span className="topbar-sep" aria-hidden="true" />
+              {themeToggleButton}
             </div>
           </div>
         </header>
 
-        <main className="main">
-          <section className="panel ticks stopped-panel">
+        <main id="main-content" tabIndex={-1} className="main">
+          <section className="panel stopped-panel">
             <div className="panel-body stack">
               <div>
                 <h1 className="page-title">Daemon stopped</h1>
@@ -369,6 +466,9 @@ export function App() {
   if (tab === 'onboarding') {
     return (
       <div className="shell">
+        <a href="#main-content" className="skip-link visually-hidden">
+          Skip to main content
+        </a>
         <header className="topbar">
           <div className="topbar-inner">
             <span className="brand">
@@ -378,6 +478,8 @@ export function App() {
 
             <div className="topbar-meta">
               <span className="measure">:{daemon?.port ?? DEFAULT_DAEMON_PORT}</span>
+              <span className="topbar-sep" aria-hidden="true" />
+              {themeToggleButton}
               <span className="topbar-sep" aria-hidden="true" />
               <button
                 type="button"
@@ -390,9 +492,9 @@ export function App() {
           </div>
         </header>
 
-        <main className="onboarding-main">
+        <main id="main-content" tabIndex={-1} className="onboarding-main">
           {error ? (
-            <div className="callout danger" style={{ marginBottom: 'var(--space-md)' }}>
+            <div className="callout danger" role="alert" style={{ marginBottom: 'var(--space-md)' }}>
               <span>Daemon unreachable: {error}</span>
               <button type="button" className="btn btn-danger" onClick={() => void refresh()}>
                 Retry
@@ -414,6 +516,9 @@ export function App() {
 
   return (
     <div className="shell">
+      <a href="#main-content" className="skip-link visually-hidden">
+        Skip to main content
+      </a>
       <header className="topbar">
         <div className="topbar-inner">
           <a
@@ -505,13 +610,15 @@ export function App() {
                 {sseConnected ? 'SSE live' : 'SSE offline'}
               </span>
             </span>
+            <span className="topbar-sep" aria-hidden="true" />
+            {themeToggleButton}
           </div>
         </div>
       </header>
 
-      <main className="main">
+      <main id="main-content" tabIndex={-1} className="main">
         {error ? (
-          <div className="callout danger" style={{ marginBottom: 'var(--space-md)' }}>
+          <div className="callout danger" role="alert" style={{ marginBottom: 'var(--space-md)' }}>
             <span>Daemon unreachable: {error}</span>
             <button type="button" className="btn btn-danger" onClick={() => void refresh()}>
               Retry
@@ -540,7 +647,6 @@ export function App() {
             sseSessionTick={sseSessionTick}
             sseTailTick={sseTailTick}
             loading={loading}
-            sseConnected={sseConnected}
             onRefresh={refresh}
             onNavigate={(next, params) => setTab(next, false, params)}
           />
@@ -574,7 +680,6 @@ export function App() {
                 setSseConnected(false);
                 setError(null);
               }}
-              onRunOnboarding={() => setTab('onboarding')}
             />
           </div>
         ) : null}
