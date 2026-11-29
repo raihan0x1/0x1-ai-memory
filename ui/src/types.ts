@@ -124,6 +124,15 @@ export interface UsageSummary {
   today_cost_usd: number;
   today_calls: number;
   today_blocked: number;
+  last_30d_total_tokens?: number;
+  last_30d_cost_usd?: number;
+  last_30d_calls?: number;
+  all_time_input_tokens?: number;
+  all_time_output_tokens?: number;
+  all_time_total_tokens?: number;
+  all_time_cost_usd?: number;
+  all_time_calls?: number;
+  first_usage_at?: string | null;
   total_memories: number;
   total_projects: number;
   pending_raw_events: number;
@@ -135,6 +144,26 @@ export interface UsageSummary {
   active_provider: string;
   active_model: string;
   embedding_status: string;
+}
+
+export interface ProviderBalanceView {
+  provider: string;
+  supported: boolean;
+  source: string | null;
+  currency: string;
+  key_usage_total_usd: number | null;
+  key_usage_daily_usd: number | null;
+  key_usage_weekly_usd: number | null;
+  key_usage_monthly_usd: number | null;
+  limit_usd: number | null;
+  limit_remaining_usd: number | null;
+  limit_reset: string | null;
+  account_balance: number | null;
+  granted_balance: number | null;
+  topped_up_balance: number | null;
+  is_available: boolean | null;
+  note: string | null;
+  fetched_at: string;
 }
 
 export interface UsageEntry {

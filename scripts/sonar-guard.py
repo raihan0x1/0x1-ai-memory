@@ -19,6 +19,7 @@ BLOCKING_IN_ASYNC_RE = re.compile(
 )
 WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}\b")
+PERMISSIONS_RE = re.compile(r"(?m)^\s*permissions\s*:")
 
 
 def line_number(src: str, pos: int) -> int:
@@ -213,14 +214,20 @@ def check_rust_async_blocking(path: pathlib.Path, clean: str) -> list[str]:
     return errors
 
 
-def check_workflows() -> list[str]:
-    """Check third-party action SHA pinning and cargo --locked in GitHub workflows."""
+def check_workflows(wf_dir: pathlib.Path | None = None) -> list[str]:
+    """Check third-party action SHA pinning, permissions, and cargo --locked in GitHub workflows."""
     errors: list[str] = []
-    wf_dir = pathlib.Path(".github/workflows")
-    if not wf_dir.is_dir():
+    target_dir = pathlib.Path(".github/workflows") if wf_dir is None else wf_dir
+    if not target_dir.is_dir():
         return errors
-    for path in sorted(wf_dir.glob("*.yml")):
-        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    paths = sorted(list(target_dir.glob("*.yml")) + list(target_dir.glob("*.yaml")))
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        if not PERMISSIONS_RE.search(text):
+            errors.append(
+                f"{path}:1: workflow must declare explicit top-level or job-level `permissions:`"
+            )
+        for idx, line in enumerate(text.splitlines(), start=1):
             stripped = line.lstrip()
             if stripped.startswith("#"):
                 continue
@@ -238,10 +245,10 @@ def check_workflows() -> list[str]:
     return errors
 
 
-def check_installer() -> list[str]:
+def check_installer(installer_path: pathlib.Path | None = None) -> list[str]:
     """Enforce HTTPS/TLS 1.2 flags on curl invocations in install.sh."""
     errors: list[str] = []
-    installer = pathlib.Path("install.sh")
+    installer = pathlib.Path("install.sh") if installer_path is None else installer_path
     if not installer.is_file():
         return errors
     for idx, line in enumerate(installer.read_text(encoding="utf-8").splitlines(), start=1):

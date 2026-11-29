@@ -26,11 +26,16 @@ export function ModalDialog({
 }: ModalDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     if (open && !dialog.open) {
+      prevFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       dialog.showModal();
     } else if (!open && dialog.open) {
       dialog.close();
@@ -43,7 +48,12 @@ export function ModalDialog({
 
     const handleClose = () => {
       dialog.returnValue = '';
-      onClose();
+      onCloseRef.current();
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev?.isConnected) {
+        window.requestAnimationFrame(() => prev.focus());
+      }
     };
     const handleCancel = (e: Event) => {
       if (preventClose) {
@@ -82,7 +92,7 @@ export function ModalDialog({
       dialog.removeEventListener('cancel', handleCancel);
       cleanupFallback();
     };
-  }, [onClose, preventClose]);
+  }, [preventClose]);
 
   return (
     <dialog

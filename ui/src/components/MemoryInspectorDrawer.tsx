@@ -275,7 +275,20 @@ export function MemoryInspectorDrawer({
   isDirtyRef.current = isDirty;
 
   useEffect(() => {
-    if (!memoryId) return;
+    if (!memoryId) {
+      setCtx(null);
+      setEditTitle('');
+      setEditSummary('');
+      setEditContent('');
+      setEditTags('');
+      setEditFiles('');
+      setError(null);
+      setSaveNotice(null);
+      setConfirmDelete(false);
+      setSupersedeOpen(false);
+      setPendingDiscardAction(null);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -413,6 +426,7 @@ export function MemoryInspectorDrawer({
 
   async function reloadContext() {
     if (!memoryId) return;
+    setError(null);
     const res = await api.memoryContext(memoryId);
     setCtx(res);
     setEditTitle(res.memory.title);
@@ -425,6 +439,7 @@ export function MemoryInspectorDrawer({
   async function handleSave() {
     if (!mem) return;
     setSaving(true);
+    setError(null);
     setSaveNotice(null);
     try {
       await api.updateMemory(mem.id, {

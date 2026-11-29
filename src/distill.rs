@@ -1,4 +1,4 @@
-use crate::db::MemoryDb;
+use crate::db::{MemoryDb, memory_to_hit};
 use crate::embed::Embedder;
 use crate::llm::{MemoryLlmClient, distill_events_block};
 use crate::models::{
@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 #[derive(Clone)]
 pub struct DistillHandle {
@@ -29,12 +29,32 @@ pub fn spawn_distill_worker(
     llm: MemoryLlmClient,
     events_tx: broadcast::Sender<StreamEvent>,
 ) -> DistillHandle {
+    let (_tx, rx) = watch::channel(false);
+    spawn_distill_worker_with_shutdown(db, embedder, llm, events_tx, rx).0
+}
+
+pub fn spawn_distill_worker_with_shutdown(
+    db: MemoryDb,
+    embedder: Embedder,
+    llm: MemoryLlmClient,
+    events_tx: broadcast::Sender<StreamEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> (DistillHandle, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let mut sweep_interval = tokio::time::interval(Duration::from_secs(30));
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
                 Some(session_id) = rx.recv() => {
                     distill_session_once(&db, &embedder, &llm, &events_tx, &session_id).await;
                 }
@@ -45,7 +65,7 @@ pub fn spawn_distill_worker(
         }
     });
 
-    DistillHandle { tx }
+    (DistillHandle { tx }, handle)
 }
 
 pub async fn distill_session_once(
@@ -55,11 +75,26 @@ pub async fn distill_session_once(
     events_tx: &broadcast::Sender<StreamEvent>,
     session_id: &str,
 ) {
+    // Drain up to 4 bounded passes per turn when backlog exceeds one 7.5 KB prompt window.
+    for _pass in 0..4 {
+        if !distill_session_pass(db, embedder, llm, events_tx, session_id).await {
+            break;
+        }
+    }
+}
+
+async fn distill_session_pass(
+    db: &MemoryDb,
+    embedder: &Embedder,
+    llm: &MemoryLlmClient,
+    events_tx: &broadcast::Sender<StreamEvent>,
+    session_id: &str,
+) -> bool {
     let Ok(events) = db.pending_events_for_session(session_id, 40) else {
-        return;
+        return false;
     };
     if events.is_empty() {
-        return;
+        return false;
     }
 
     let project_id = events[0].project_id.clone();
@@ -67,7 +102,7 @@ pub async fn distill_session_once(
     let event_ids: Vec<String> = events.iter().map(|e| e.id.clone()).collect();
 
     let Ok(settings) = db.get_settings() else {
-        return;
+        return false;
     };
 
     // Respect per-project privacy mode before touching any external LLM API
@@ -76,19 +111,19 @@ pub async fn distill_session_once(
             session_id,
             "Distillation postponed because project privacy could not be read"
         );
-        return;
+        return false;
     };
     let privacy_mode = project.privacy_mode.as_str();
 
     if privacy_mode == "paused" {
         let _ = db.mark_events_distilled(&event_ids);
-        return;
+        return false;
     }
 
     if settings.provider == "none" {
         // Zero-LLM safe mode: keep capture overhead at 0 tokens; user uses memory_save or enables a provider later.
         let _ = db.mark_events_distilled(&event_ids);
-        return;
+        return false;
     }
 
     if privacy_mode == "local_only" && settings.is_external_destination() {
@@ -98,7 +133,7 @@ pub async fn distill_session_once(
             "Skipping off-machine LLM distillation for local_only project"
         );
         let _ = db.mark_events_distilled(&event_ids);
-        return;
+        return false;
     }
 
     let emb_status = embedder.status_label(&settings);
@@ -106,7 +141,7 @@ pub async fn distill_session_once(
         Ok(summary) => summary,
         Err(error) => {
             tracing::warn!(session_id, %error, "Distillation postponed because usage could not be read");
-            return;
+            return false;
         }
     };
     if summary.budget_exhausted {
@@ -127,10 +162,11 @@ pub async fn distill_session_once(
             timestamp: Utc::now().to_rfc3339(),
             payload: json!({ "status": "budget_blocked", "session_id": session_id }),
         });
-        return;
+        return false;
     }
 
     // Send only what fits one prompt; the rest stays pending for the next pass.
+    let total_fetched = events.len();
     let sent = distill_events_block(&events).1;
     let (events, event_ids) = (&events[..sent], &event_ids[..sent]);
 
@@ -251,26 +287,7 @@ pub async fn distill_session_once(
                 };
                 if let Ok(mem) = db.create_memory(input, vec.as_deref()) {
                     created += 1;
-                    accepted_in_turn.push(MemoryHit {
-                        id: mem.id.clone(),
-                        scope: mem.scope.clone(),
-                        project_id: mem.project_id.clone(),
-                        project_name: mem.project_name.clone(),
-                        session_id: mem.session_id.clone(),
-                        source_client: mem.source_client.clone(),
-                        memory_type: mem.memory_type.clone(),
-                        title: mem.title.clone(),
-                        summary: mem.summary.clone(),
-                        status: mem.status.clone(),
-                        files: mem.files.clone(),
-                        tags: mem.tags.clone(),
-                        superseded_by: mem.superseded_by.clone(),
-                        recall_count: mem.recall_count,
-                        last_recalled_at: mem.last_recalled_at.clone(),
-                        last_recalled_clients: mem.last_recalled_clients.clone(),
-                        updated_at: mem.updated_at.clone(),
-                        score: 1.0,
-                    });
+                    accepted_in_turn.push(memory_to_hit(&mem, 1.0));
                     let _ = events_tx.send(StreamEvent {
                         kind: "memory_created".into(),
                         timestamp: Utc::now().to_rfc3339(),
@@ -295,6 +312,7 @@ pub async fn distill_session_once(
                     "cost_usd": cost_usd,
                 }),
             });
+            sent < total_fetched || total_fetched == 40
         }
         Err(msg) => {
             // Strict zero-silent-fallback: record error and mark events so we don't spin-loop burn.
@@ -328,6 +346,7 @@ pub async fn distill_session_once(
                     "error_message": msg,
                 }),
             });
+            false
         }
     }
 }
@@ -368,19 +387,27 @@ async fn run_periodic_maintenance(
         }
     }
 
-    // 2. Backfill embeddings once lazy ONNX embedder becomes ready (respecting local_only)
-    if settings.embedding_mode != "fts_only"
-        && let Ok(missing) = db.memories_missing_embeddings(10)
-    {
-        for (mem_id, proj_id, text) in missing {
-            let allow_ext = !db.is_project_local_only(proj_id.as_deref());
-            if let Some(vec) = embedder
-                .embed_text(&text, &settings, Some(db), allow_ext)
-                .await
-            {
-                let _ = db.set_memory_embedding(&mem_id, &vec);
-            } else if settings.embedding_mode == "local_onnx" {
-                break;
+    // 2. Backfill missing vectors (skip local_only rows when external API is enabled, avoid retry storms).
+    if settings.embedding_mode != "fts_only" {
+        let exclude_local_only = settings.embedding_mode == "api" && !settings.is_local_base_url();
+        let budget_blocked = settings.embedding_mode == "api"
+            && db
+                .usage_summary(&settings, embedder.status_label(&settings))
+                .map(|s| s.budget_exhausted)
+                .unwrap_or(false);
+        if !budget_blocked
+            && let Ok(missing) = db.memories_missing_embeddings(10, exclude_local_only)
+        {
+            for (mem_id, proj_id, text) in missing {
+                let allow_ext = !db.is_project_local_only(proj_id.as_deref());
+                if let Some(vec) = embedder
+                    .embed_text(&text, &settings, Some(db), allow_ext)
+                    .await
+                {
+                    let _ = db.set_memory_embedding(&mem_id, &vec);
+                } else {
+                    break;
+                }
             }
         }
     }

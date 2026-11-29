@@ -165,7 +165,7 @@ export function OnboardingPage({
   }
 
   async function handleStepClick(next: StepIndex) {
-    if (step === 2 && next === 3 && engineDirty) {
+    if (step === 2 && next !== 2 && engineDirty) {
       const saved = await saveEngineConfig();
       if (!saved) return;
     }
@@ -236,6 +236,11 @@ export function OnboardingPage({
     if (!engineDirty) {
       return true;
     }
+    const parsedCap = Number(dailyCostCap);
+    if (!Number.isFinite(parsedCap) || parsedCap < 0) {
+      setEngineFeedback('Daily cost limit must be 0 or higher.');
+      return false;
+    }
     setSavingEngine(true);
     setEngineFeedback(null);
     try {
@@ -243,7 +248,7 @@ export function OnboardingPage({
         provider,
         model,
         base_url: baseUrl,
-        daily_cost_cap_usd: Number(dailyCostCap),
+        daily_cost_cap_usd: parsedCap,
       };
       if (apiKeyInput.trim() !== '') {
         patch.api_key = apiKeyInput.trim();
@@ -371,8 +376,8 @@ export function OnboardingPage({
                 {STEPS[0].title}
               </h1>
               <p className="page-subtitle">
-                One local persistent memory store shared across Claude Code, Codex and
-                Antigravity — running quietly in the background without burning coding quotas.
+                One local persistent memory store shared across Claude Code, Codex, Antigravity and
+                OpenCode — running quietly in the background without burning coding quotas.
               </p>
             </div>
 
@@ -575,8 +580,17 @@ export function OnboardingPage({
                     type="button"
                     className="btn"
                     onClick={() => {
-                      void navigator.clipboard.writeText(activeSnippet);
-                      setClientFeedback('Copied Universal MCP snippet to clipboard.');
+                      void (async () => {
+                        setClientsError(null);
+                        try {
+                          await navigator.clipboard.writeText(activeSnippet);
+                          setClientFeedback('Copied Universal MCP snippet to clipboard.');
+                        } catch (e) {
+                          setClientsError(
+                            `Could not copy to clipboard: ${e instanceof Error ? e.message : String(e)}`,
+                          );
+                        }
+                      })();
                     }}
                   >
                     Copy
@@ -911,10 +925,24 @@ export function OnboardingPage({
             ? `Connect ${previews[0].display_name}`
             : `Connect ${previews.length} detected clients`
         }
-        onClose={() => setPreviews([])}
+        onClose={() => {
+          if (!applyingClients) {
+            setClientsError(null);
+            setPreviews([]);
+          }
+        }}
+        preventClose={applyingClients}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setPreviews([])}>
+            <button
+              type="button"
+              className="btn"
+              disabled={applyingClients}
+              onClick={() => {
+                setClientsError(null);
+                setPreviews([]);
+              }}
+            >
               Cancel
             </button>
             <button
@@ -934,6 +962,11 @@ export function OnboardingPage({
         }
       >
         <div className="stack">
+          {clientsError ? (
+            <div className="callout danger" role="alert">
+              {clientsError}
+            </div>
+          ) : null}
           <p className="field-hint">
             Timestamped backups are saved automatically to ~/.0x1-memory/backups/ before any edit.
           </p>

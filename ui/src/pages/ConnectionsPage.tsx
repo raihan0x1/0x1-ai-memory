@@ -19,6 +19,7 @@ export function ConnectionsPage({
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ConnectionPreview | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<ClientConnection | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'danger'; text: string } | null>(null);
   const [snippetTab, setSnippetTab] = useState<'http' | 'toml' | 'stdio'>('http');
@@ -43,6 +44,7 @@ export function ConnectionsPage({
 
   async function openPreview(clientId: string) {
     setFeedback(null);
+    setModalError(null);
     try {
       const data = await api.previewConnect(clientId);
       setPreview(data);
@@ -57,6 +59,7 @@ export function ConnectionsPage({
   async function confirmConnect() {
     if (!preview) return;
     setBusyId(preview.client_id);
+    setModalError(null);
     try {
       const { connection } = await api.connectClient(preview.client_id);
       setPreview(null);
@@ -66,10 +69,7 @@ export function ConnectionsPage({
       });
       await load();
     } catch (e) {
-      setFeedback({
-        kind: 'danger',
-        text: `Connect failed: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      setModalError(`Connect failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusyId(null);
     }
@@ -80,6 +80,7 @@ export function ConnectionsPage({
     const target = disconnectTarget;
     setBusyId(target.client_id);
     setFeedback(null);
+    setModalError(null);
     try {
       const { connection } = await api.disconnectClient(target.client_id);
       setDisconnectTarget(null);
@@ -89,11 +90,7 @@ export function ConnectionsPage({
       });
       await load();
     } catch (e) {
-      setDisconnectTarget(null);
-      setFeedback({
-        kind: 'danger',
-        text: `Disconnect failed: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      setModalError(`Disconnect failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusyId(null);
     }
@@ -182,7 +179,7 @@ export function ConnectionsPage({
 
       {loading ? (
         <div className="connections-grid" aria-busy="true">
-          {[0, 1, 2].map((i) => (
+          {[0, 1, 2, 3].map((i) => (
             <div key={i} className="panel">
               <div className="skeleton-row">
                 <div className="skeleton-bar skeleton-bar--short" />
@@ -281,7 +278,10 @@ export function ConnectionsPage({
                         className="btn btn-danger"
                         style={{ marginLeft: 'auto' }}
                         disabled={busyId === c.client_id}
-                        onClick={() => setDisconnectTarget(c)}
+                        onClick={() => {
+                          setModalError(null);
+                          setDisconnectTarget(c);
+                        }}
                       >
                         Disconnect
                       </button>
@@ -299,7 +299,7 @@ export function ConnectionsPage({
           <div>
             <h2 className="panel-title">Universal MCP (any other AI or IDE)</h2>
             <p className="field-hint">
-              Connect Cursor, Windsurf, OpenCode, Cline, or custom agents to{' '}
+              Connect Cursor, Windsurf, Cline, Zed, or custom agents to{' '}
               <span className="measure">{universal?.streamable_http_url}</span>
             </p>
           </div>
@@ -343,10 +343,24 @@ export function ConnectionsPage({
       <ModalDialog
         open={Boolean(preview)}
         title={preview ? `Connect ${preview.display_name}` : 'Connect client'}
-        onClose={() => setPreview(null)}
+        onClose={() => {
+          if (!busyId) {
+            setModalError(null);
+            setPreview(null);
+          }
+        }}
+        preventClose={Boolean(busyId)}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setPreview(null)}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busyId !== null}
+              onClick={() => {
+                setModalError(null);
+                setPreview(null);
+              }}
+            >
               Cancel
             </button>
             <button
@@ -363,6 +377,11 @@ export function ConnectionsPage({
       >
         {preview ? (
           <div className="stack">
+            {modalError ? (
+              <div className="callout danger" role="alert">
+                {modalError}
+              </div>
+            ) : null}
             <p>{preview.summary}</p>
             <div className="field">
               <span className="field-label">
@@ -381,7 +400,10 @@ export function ConnectionsPage({
         open={Boolean(disconnectTarget)}
         title={disconnectTarget ? `Disconnect ${disconnectTarget.display_name}?` : 'Disconnect client'}
         onClose={() => {
-          if (!busyId) setDisconnectTarget(null);
+          if (!busyId) {
+            setModalError(null);
+            setDisconnectTarget(null);
+          }
         }}
         preventClose={Boolean(busyId)}
         footer={
@@ -390,7 +412,10 @@ export function ConnectionsPage({
               type="button"
               className="btn"
               disabled={Boolean(busyId)}
-              onClick={() => setDisconnectTarget(null)}
+              onClick={() => {
+                setModalError(null);
+                setDisconnectTarget(null);
+              }}
             >
               Cancel
             </button>
@@ -408,6 +433,11 @@ export function ConnectionsPage({
       >
         {disconnectTarget ? (
           <div className="stack-sm">
+            {modalError ? (
+              <div className="callout danger" role="alert">
+                {modalError}
+              </div>
+            ) : null}
             <p>
               This removes the 0x1-memory MCP server and lifecycle hook entries from{' '}
               <strong>{disconnectTarget.display_name}</strong>. Your existing memories remain intact,

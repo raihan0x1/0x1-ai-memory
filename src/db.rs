@@ -33,8 +33,18 @@ impl MemoryDb {
     pub fn open(path: &Path) -> Result<Self> {
         register_sqlite_vec();
         ensure_parent_dir(path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -99,6 +109,7 @@ impl MemoryDb {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_raw_events_pending ON raw_events(distilled, session_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_raw_events_session ON raw_events(session_id, event_type, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_raw_events_created ON raw_events(created_at);
             CREATE INDEX IF NOT EXISTS idx_raw_events_created_id ON raw_events(created_at DESC, id DESC);
 
@@ -198,7 +209,21 @@ impl MemoryDb {
             );
             "
         ))?;
-        normalize_legacy_clients(&conn)?;
+        let norm_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = '_meta:clients_normalized_v2'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if norm_done.is_none() {
+            normalize_legacy_clients(&conn)?;
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('_meta:clients_normalized_v2', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
         let has_host: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'host')",
             [],
@@ -272,6 +297,10 @@ impl MemoryDb {
                 tx.execute(
                     "UPDATE memories SET title = ?2, summary = ?3, content = ?4 WHERE id = ?1",
                     params![id, title, summary, content],
+                )?;
+                tx.execute(
+                    "DELETE FROM memories_vec WHERE memory_rowid = (SELECT rowid FROM memories WHERE id = ?1)",
+                    params![id],
                 )?;
             }
             tx.commit()?;
@@ -921,12 +950,13 @@ impl MemoryDb {
         let conn = self.conn.lock().unwrap();
         let id = format!("mem_{}", Uuid::now_v7().simple());
         let now = Utc::now().to_rfc3339();
-        let scope =
-            normalize_scope(input.scope.as_deref(), input.project_id.as_deref()).to_string();
-        let project_id = if scope == "global" {
+        let project_id = input.project_id.clone().filter(|p| !p.trim().is_empty());
+        let mut scope = normalize_scope(input.scope.as_deref(), project_id.as_deref()).to_string();
+        let project_id = if scope == "global" || project_id.is_none() {
+            scope = "global".into();
             None
         } else {
-            input.project_id.clone()
+            project_id
         };
         let source_client = normalize_client(input.source_client.as_deref());
         let memory_type = normalize_memory_type(&input.memory_type).to_string();
@@ -1117,16 +1147,18 @@ impl MemoryDb {
         Ok(())
     }
 
-    pub fn update_memory(
-        &self,
-        id: &str,
-        patch: UpdateMemoryInput,
-        embedding: Option<&[f32]>,
-    ) -> Result<Option<Memory>> {
-        let existing = self.get_memories_by_ids(&[id.to_string()])?.pop();
+    pub fn update_memory(&self, id: &str, patch: UpdateMemoryInput) -> Result<Option<Memory>> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mem_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1");
+        let existing = tx
+            .query_row(&mem_sql, params![id], row_to_memory)
+            .optional()?;
         let Some(mut mem) = existing else {
             return Ok(None);
         };
+        let text_changed =
+            patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
         if let Some(st) = patch.status {
             mem.status = normalize_status(Some(&st)).to_string();
         }
@@ -1161,29 +1193,31 @@ impl MemoryDb {
 
         let files_json = serde_json::to_string(&mem.files)?;
         let tags_json = serde_json::to_string(&mem.tags)?;
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "UPDATE memories
-                 SET title = ?2, summary = ?3, content = ?4, files_json = ?5, tags_json = ?6,
-                     status = ?7, superseded_by = ?8, updated_at = ?9
-                 WHERE id = ?1",
-                params![
-                    mem.id,
-                    mem.title,
-                    mem.summary,
-                    mem.content,
-                    files_json,
-                    tags_json,
-                    mem.status,
-                    mem.superseded_by,
-                    mem.updated_at
-                ],
+        tx.execute(
+            "UPDATE memories
+             SET title = ?2, summary = ?3, content = ?4, files_json = ?5, tags_json = ?6,
+                 status = ?7, superseded_by = ?8, updated_at = ?9
+             WHERE id = ?1",
+            params![
+                mem.id,
+                mem.title,
+                mem.summary,
+                mem.content,
+                files_json,
+                tags_json,
+                mem.status,
+                mem.superseded_by,
+                mem.updated_at
+            ],
+        )?;
+        if text_changed {
+            // Drop stale vector immediately so FTS5 matches edited text until re-embedded.
+            tx.execute(
+                "DELETE FROM memories_vec WHERE memory_rowid = (SELECT rowid FROM memories WHERE id = ?1)",
+                params![mem.id],
             )?;
         }
-        if let Some(vec) = embedding {
-            self.set_memory_embedding(&mem.id, vec)?;
-        }
+        tx.commit()?;
         Ok(Some(mem))
     }
 
@@ -1198,14 +1232,14 @@ impl MemoryDb {
             )
             .optional()?
         {
-            let _ = tx.execute(
+            tx.execute(
                 "DELETE FROM memories_vec WHERE memory_rowid = ?1",
                 params![rowid],
-            );
-            let _ = tx.execute(
+            )?;
+            tx.execute(
                 "DELETE FROM memory_recall_stats WHERE memory_id = ?1",
                 params![id],
-            );
+            )?;
             tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
             tx.commit()?;
             Ok(true)
@@ -1308,7 +1342,11 @@ impl MemoryDb {
 
         // 3. Substring LIKE fallback if FTS5 & vector found nothing (e.g. exact path/symbol substring)
         if rrf_scores.is_empty() {
-            let like = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+            let escaped = query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let like = format!("%{escaped}%");
             let mut stmt = conn.prepare(&format!(
                 "SELECT m.rowid FROM memories m
                      WHERE (m.title LIKE ?1 ESCAPE '\\' OR m.summary LIKE ?1 ESCAPE '\\'
@@ -1418,7 +1456,11 @@ impl MemoryDb {
             .iter()
             .map(|r| (r.hit.id.clone(), r.hit.clone()))
             .collect();
-        let edges = compute_edges_for_nodes_locked(&conn, &records);
+        let anchor_idx = records
+            .iter()
+            .position(|r| r.hit.id == memory_id)
+            .unwrap_or(0);
+        let edges = compute_edges_for_focal_locked(&conn, &records, anchor_idx);
         let mut neighbors = Vec::new();
         for edge in edges {
             if edge.source != memory_id && edge.target != memory_id {
@@ -1569,17 +1611,21 @@ impl MemoryDb {
     pub fn memories_missing_embeddings(
         &self,
         limit: usize,
+        exclude_local_only: bool,
     ) -> Result<Vec<(String, Option<String>, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT m.id, m.project_id, m.title || '\n' || m.summary || '\n' || m.content
              FROM memories m
              LEFT JOIN memories_vec v ON v.memory_rowid = m.rowid
-             WHERE v.memory_rowid IS NULL AND m.status IN ('active', 'pinned')
+             LEFT JOIN projects p ON p.id = m.project_id
+             WHERE v.memory_rowid IS NULL
+               AND m.status IN ('active', 'pinned')
+               AND (?2 = 0 OR COALESCE(p.privacy_mode, 'full') != 'local_only')
              ORDER BY m.updated_at DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let rows = stmt.query_map(params![limit as i64, exclude_local_only as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -1680,21 +1726,77 @@ impl MemoryDb {
         settings: &Settings,
         embedding_status: String,
     ) -> Result<UsageSummary> {
+        struct UsageAggregates {
+            in_tok: i64,
+            out_tok: i64,
+            cost: f64,
+            calls: i64,
+            blocked: i64,
+            tokens_30d: i64,
+            cost_30d: f64,
+            calls_30d: i64,
+            all_in_tok: i64,
+            all_out_tok: i64,
+            all_cost: f64,
+            all_calls: i64,
+            first_usage_at: Option<String>,
+        }
+
         let conn = self.conn.lock().unwrap();
         let today = Utc::now().date_naive();
         let start = format!("{today}T00:00:00");
         let end = format!("{}T00:00:00", today + chrono::Duration::days(1));
-        let (in_tok, out_tok, cost, calls, blocked): (i64, i64, f64, i64, i64) = conn.query_row(
+        let start_30d = format!("{}T00:00:00", today - chrono::Duration::days(29));
+        let agg = conn.query_row(
             "SELECT
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN input_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 AND status = 'budget_blocked' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?3 THEN input_tokens + output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?3 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN created_at >= ?3 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0),
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN status = 'budget_blocked' THEN 1 ELSE 0 END), 0)
-             FROM usage_ledger WHERE created_at >= ?1 AND created_at < ?2",
-            params![start, end],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                MIN(created_at)
+             FROM usage_ledger",
+            params![start, end, start_30d],
+            |r| {
+                Ok(UsageAggregates {
+                    in_tok: r.get(0)?,
+                    out_tok: r.get(1)?,
+                    cost: r.get(2)?,
+                    calls: r.get(3)?,
+                    blocked: r.get(4)?,
+                    tokens_30d: r.get(5)?,
+                    cost_30d: r.get(6)?,
+                    calls_30d: r.get(7)?,
+                    all_in_tok: r.get(8)?,
+                    all_out_tok: r.get(9)?,
+                    all_cost: r.get(10)?,
+                    all_calls: r.get(11)?,
+                    first_usage_at: r.get(12)?,
+                })
+            },
         )?;
+        let UsageAggregates {
+            in_tok,
+            out_tok,
+            cost,
+            calls,
+            blocked,
+            tokens_30d,
+            cost_30d,
+            calls_30d,
+            all_in_tok,
+            all_out_tok,
+            all_cost,
+            all_calls,
+            first_usage_at,
+        } = agg;
         let total_memories: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE status IN ('active','pinned')",
             [],
@@ -1731,6 +1833,15 @@ impl MemoryDb {
             today_cost_usd: cost,
             today_calls: calls,
             today_blocked: blocked,
+            last_30d_total_tokens: tokens_30d,
+            last_30d_cost_usd: cost_30d,
+            last_30d_calls: calls_30d,
+            all_time_input_tokens: all_in_tok,
+            all_time_output_tokens: all_out_tok,
+            all_time_total_tokens: all_in_tok + all_out_tok,
+            all_time_cost_usd: all_cost,
+            all_time_calls: all_calls,
+            first_usage_at,
             total_memories,
             total_projects,
             pending_raw_events,
@@ -1755,6 +1866,7 @@ impl MemoryDb {
             "claude-code" => "Claude Code",
             "codex" => "Codex CLI & App",
             "antigravity" => "Antigravity",
+            "opencode" => "OpenCode",
             // `mcp` and `ui` are not Clients, so they get no connection row.
             _ => return Ok(()),
         };
@@ -1879,7 +1991,7 @@ struct GraphNodeRecord {
     hit: MemoryHit,
 }
 
-fn memory_to_hit(m: &Memory, score: f64) -> MemoryHit {
+pub(crate) fn memory_to_hit(m: &Memory, score: f64) -> MemoryHit {
     MemoryHit {
         id: m.id.clone(),
         scope: m.scope.clone(),
@@ -2350,8 +2462,13 @@ fn build_briefing_locked(
         });
     }
 
-    let briefing = buf.trim().to_string();
-    let approx_tokens = briefing.len().div_ceil(4);
+    let (briefing, approx_tokens) = if included_ids.is_empty() && included_handoffs.is_empty() {
+        (String::new(), 0)
+    } else {
+        let b = buf.trim().to_string();
+        let t = b.len().div_ceil(4);
+        (b, t)
+    };
     Ok((
         ContextPreviewDetailed {
             briefing,
@@ -2372,7 +2489,7 @@ fn normalize_legacy_clients(conn: &Connection) -> Result<()> {
     for table in ["memories", "raw_events", "sessions"] {
         let mut stmt = conn.prepare(&format!(
             "SELECT DISTINCT source_client FROM {table}
-             WHERE source_client NOT IN ('claude-code', 'codex', 'antigravity', 'mcp', 'ui')"
+             WHERE source_client NOT IN ('claude-code', 'codex', 'antigravity', 'opencode', 'mcp', 'ui')"
         ))?;
         let legacy: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
@@ -2411,7 +2528,7 @@ fn normalize_legacy_clients(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch(
-        "DELETE FROM client_connections WHERE client_id NOT IN ('claude-code', 'codex', 'antigravity');
+        "DELETE FROM client_connections WHERE client_id NOT IN ('claude-code', 'codex', 'antigravity', 'opencode');
          DELETE FROM settings WHERE key IN ('t3_watcher_enabled', '_meta:t3_watermark');",
     )?;
     Ok(())
@@ -2525,7 +2642,11 @@ fn memory_filter_params<'a>(
         filter.project_id.as_deref().filter(|s| !s.is_empty()),
         filter.scope.as_deref().filter(|s| !s.is_empty()),
         filter.memory_type.as_deref().filter(|s| !s.is_empty()),
-        filter.source_client.as_deref().filter(|s| !s.is_empty()),
+        filter
+            .source_client
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(normalize_client_id),
         filter
             .tag
             .as_deref()
@@ -2820,36 +2941,14 @@ fn compute_edges_for_nodes_locked(
         }
     }
 
-    // 5. Top-3 cosine semantic neighbors from memories_vec
-    let mut vecs: Vec<Option<Vec<f32>>> = vec![None; records.len()];
-    if let Ok(mut stmt) = conn.prepare("SELECT embedding FROM memories_vec WHERE memory_rowid = ?1")
-    {
-        for (i, r) in records.iter().enumerate() {
-            if let Ok(Some(bytes)) = stmt
-                .query_row(params![r.rowid], |row| row.get::<_, Vec<u8>>(0))
-                .optional()
-                && bytes.len() == EMBEDDING_DIM * 4
-            {
-                let floats: Vec<f32> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect();
-                vecs[i] = Some(floats);
-            }
-        }
-    }
-    let mut semantic_best: HashMap<(usize, usize), f64> = HashMap::new();
+    // 5. Top-3 cosine semantic neighbors from memories_vec (batch loaded + upper-triangle pass)
+    let vecs = load_node_vectors_locked(conn, records);
+    let mut cands_per_node: Vec<Vec<(usize, f64)>> = vec![Vec::new(); records.len()];
     for i in 0..records.len() {
         let Some(ref va) = vecs[i] else {
             continue;
         };
-        let mut cands: Vec<(usize, f64)> = Vec::new();
-        for j in 0..records.len() {
-            if i == j {
-                continue;
-            }
+        for j in (i + 1)..records.len() {
             let Some(ref vb) = vecs[j] else {
                 continue;
             };
@@ -2859,11 +2958,15 @@ fn compute_edges_for_nodes_locked(
             let min_sim = if same_context { 0.72 } else { 0.80 };
             let sim = cosine_similarity(va, vb);
             if sim >= min_sim {
-                cands.push((j, sim));
+                cands_per_node[i].push((j, sim));
+                cands_per_node[j].push((i, sim));
             }
         }
+    }
+    let mut semantic_best: HashMap<(usize, usize), f64> = HashMap::new();
+    for (i, cands) in cands_per_node.iter_mut().enumerate() {
         cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        for (j, sim) in cands.into_iter().take(3) {
+        for &(j, sim) in cands.iter().take(3) {
             let pair = if i < j { (i, j) } else { (j, i) };
             let entry = semantic_best.entry(pair).or_insert(0.0);
             if sim > *entry {
@@ -2885,6 +2988,254 @@ fn compute_edges_for_nodes_locked(
     }
 
     edges
+}
+
+/// Computes edges touching a single focal node in O(N) instead of O(N^2) all-pairs.
+fn compute_edges_for_focal_locked(
+    conn: &Connection,
+    records: &[GraphNodeRecord],
+    anchor_idx: usize,
+) -> Vec<GraphEdge> {
+    let Some(anchor) = records.get(anchor_idx) else {
+        return Vec::new();
+    };
+    if records.len() < 2 {
+        return Vec::new();
+    }
+    let anchor_id = anchor.hit.id.as_str();
+    let idx_by_id: HashMap<&str, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.hit.id.as_str(), i))
+        .collect();
+    let mut edges = Vec::new();
+
+    // 1. Supersession links touching anchor
+    if let Some(target_id) = anchor.hit.superseded_by.as_deref()
+        && idx_by_id.contains_key(target_id)
+        && target_id != anchor_id
+    {
+        edges.push(GraphEdge {
+            source: anchor_id.to_string(),
+            target: target_id.to_string(),
+            kind: "supersedes".into(),
+            weight: 1.0,
+            label: "superseded by".into(),
+        });
+    }
+    for r in records {
+        if r.hit.superseded_by.as_deref() == Some(anchor_id) && r.hit.id != anchor_id {
+            edges.push(GraphEdge {
+                source: r.hit.id.clone(),
+                target: anchor_id.to_string(),
+                kind: "supersedes".into(),
+                weight: 1.0,
+                label: "superseded by".into(),
+            });
+        }
+    }
+
+    // 2 & 4. Shared files and shared tags vs anchor
+    let anchor_files: HashSet<String> = anchor
+        .hit
+        .files
+        .iter()
+        .map(|f| {
+            f.trim()
+                .to_ascii_lowercase()
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .filter(|f| !f.is_empty())
+        .collect();
+    let anchor_tags: HashSet<String> = anchor
+        .hit
+        .tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (i, other) in records.iter().enumerate() {
+        if i == anchor_idx {
+            continue;
+        }
+        if !anchor_files.is_empty() {
+            let shared_f: Vec<String> = other
+                .hit
+                .files
+                .iter()
+                .map(|f| {
+                    f.trim()
+                        .to_ascii_lowercase()
+                        .trim_start_matches("./")
+                        .to_string()
+                })
+                .filter(|f| anchor_files.contains(f))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(&p).to_string())
+                .collect();
+            if !shared_f.is_empty() {
+                let count = shared_f.len();
+                let label = if count == 1 {
+                    shared_f[0].clone()
+                } else {
+                    format!("{count} shared files")
+                };
+                edges.push(GraphEdge {
+                    source: anchor_id.to_string(),
+                    target: other.hit.id.clone(),
+                    kind: "same_file".into(),
+                    weight: 0.85 + 0.04 * (count.min(3) as f64),
+                    label,
+                });
+            }
+        }
+        if !anchor_tags.is_empty() {
+            let shared_t: Vec<String> = other
+                .hit
+                .tags
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| anchor_tags.contains(t))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !shared_t.is_empty() {
+                let label = shared_t
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                edges.push(GraphEdge {
+                    source: anchor_id.to_string(),
+                    target: other.hit.id.clone(),
+                    kind: "shared_tag".into(),
+                    weight: 0.5 + 0.05 * (shared_t.len().min(4) as f64),
+                    label,
+                });
+            }
+        }
+    }
+
+    // 3. Same session adjacent neighbors
+    if let Some(sid) = anchor.hit.session_id.as_deref().filter(|s| !s.is_empty()) {
+        let mut session_idxs: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.hit.session_id.as_deref() == Some(sid))
+            .map(|(i, _)| i)
+            .collect();
+        session_idxs.sort_by(|&a, &b| {
+            records[a]
+                .created_at
+                .cmp(&records[b].created_at)
+                .then_with(|| records[a].hit.id.cmp(&records[b].hit.id))
+        });
+        if let Some(pos) = session_idxs.iter().position(|&idx| idx == anchor_idx) {
+            if pos > 0 {
+                let prev = session_idxs[pos - 1];
+                edges.push(GraphEdge {
+                    source: anchor_id.to_string(),
+                    target: records[prev].hit.id.clone(),
+                    kind: "same_session".into(),
+                    weight: 0.75,
+                    label: "same session".into(),
+                });
+            }
+            if pos + 1 < session_idxs.len() {
+                let next = session_idxs[pos + 1];
+                edges.push(GraphEdge {
+                    source: anchor_id.to_string(),
+                    target: records[next].hit.id.clone(),
+                    kind: "same_session".into(),
+                    weight: 0.75,
+                    label: "same session".into(),
+                });
+            }
+        }
+    }
+
+    // 5. Semantic cosine similarity vs anchor (up to 6 nearest matches)
+    let vecs = load_node_vectors_locked(conn, records);
+    if let Some(ref va) = vecs[anchor_idx] {
+        let mut cands = Vec::new();
+        for (j, vb_opt) in vecs.iter().enumerate() {
+            if j == anchor_idx {
+                continue;
+            }
+            let Some(vb) = vb_opt else {
+                continue;
+            };
+            let same_context = anchor.hit.project_id == records[j].hit.project_id
+                || anchor.hit.scope == "global"
+                || records[j].hit.scope == "global";
+            let min_sim = if same_context { 0.72 } else { 0.80 };
+            let sim = cosine_similarity(va, vb);
+            if sim >= min_sim {
+                cands.push((j, sim));
+            }
+        }
+        cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (j, sim) in cands.into_iter().take(6) {
+            let pct = (sim * 100.0).round() as i32;
+            edges.push(GraphEdge {
+                source: anchor_id.to_string(),
+                target: records[j].hit.id.clone(),
+                kind: "semantic_similar".into(),
+                weight: sim,
+                label: format!("{pct}% semantic"),
+            });
+        }
+    }
+
+    edges
+}
+
+fn load_node_vectors_locked(
+    conn: &Connection,
+    records: &[GraphNodeRecord],
+) -> Vec<Option<Vec<f32>>> {
+    let mut vecs: Vec<Option<Vec<f32>>> = vec![None; records.len()];
+    if records.is_empty() {
+        return vecs;
+    }
+    let idx_by_rowid: HashMap<i64, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.rowid, i))
+        .collect();
+    for chunk in records.chunks(100) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT memory_rowid, embedding FROM memories_vec WHERE memory_rowid IN ({placeholders})"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(rows) = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|r| r.rowid)),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+        {
+            for (rowid, bytes) in rows.filter_map(Result::ok) {
+                if bytes.len() == EMBEDDING_DIM * 4
+                    && let Some(&idx) = idx_by_rowid.get(&rowid)
+                {
+                    let floats: Vec<f32> = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    vecs[idx] = Some(floats);
+                }
+            }
+        }
+    }
+    vecs
 }
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
@@ -2910,6 +3261,7 @@ pub fn display_client_name(id: &str) -> &str {
         "claude-code" => "Claude Code",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
+        "opencode" => "OpenCode",
         "mcp" => "MCP",
         "ui" => "Manual UI",
         other => other,
@@ -3459,6 +3811,11 @@ mod tests {
                 params![m.id],
             )
             .unwrap();
+            raw.execute(
+                "DELETE FROM settings WHERE key = '_meta:clients_normalized_v2'",
+                [],
+            )
+            .unwrap();
             m.id
         };
 
@@ -3467,5 +3824,54 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].recall_count, 3);
         assert_eq!(loaded[0].last_recalled_clients, vec!["mcp", "antigravity"]);
+    }
+
+    #[test]
+    fn update_memory_invalidates_stale_vector_and_marks_unembedded() {
+        let db = MemoryDb::open_in_memory().unwrap();
+        let mut vec = vec![0.0f32; crate::db::EMBEDDING_DIM];
+        vec[0] = 1.0;
+        let created = db
+            .create_memory(
+                NewMemoryInput {
+                    scope: Some("global".into()),
+                    project_id: None,
+                    session_id: None,
+                    source_client: Some("opencode".into()),
+                    memory_type: "decision".into(),
+                    title: "Original heading".into(),
+                    summary: "Original summary".into(),
+                    content: "Original body".into(),
+                    files: None,
+                    tags: None,
+                    status: None,
+                    supersedes_id: None,
+                },
+                Some(&vec),
+            )
+            .unwrap();
+        assert!(
+            db.memories_missing_embeddings(10, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.update_memory(
+            &created.id,
+            UpdateMemoryInput {
+                status: None,
+                title: Some("Rewritten heading".into()),
+                summary: None,
+                content: None,
+                files: None,
+                tags: None,
+                superseded_by: None,
+            },
+        )
+        .unwrap();
+
+        let missing = db.memories_missing_embeddings(10, false).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, created.id);
     }
 }

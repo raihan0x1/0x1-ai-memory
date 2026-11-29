@@ -36,7 +36,7 @@ impl HookState {
     }
 }
 
-/// Fast (<50ms) hook handler for Claude Code, Codex CLI/App, and Antigravity.
+/// Fast (<50ms) hook handler for Claude Code, Codex CLI/App, Antigravity, and OpenCode.
 /// Captures raw events at 0 LLM tokens and triggers async per-turn distillation on Stop/PreCompact.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_hook(
@@ -253,11 +253,27 @@ pub async fn handle_hook(
 
             // Skip our own MCP memory tools and trivial read-only noise to keep signal pure
             if tool_name.starts_with("mcp__0x1")
+                || tool_name.contains("0x1-memory")
+                || tool_name.contains("0x1_memory")
                 || tool_name.contains("memory_search")
                 || tool_name.contains("memory_get")
+                || tool_name.contains("memory_save")
+                || tool_name.contains("memory_update")
+                || tool_name.contains("memory_timeline")
                 || matches!(
                     tool_name,
-                    "Read" | "Glob" | "Grep" | "LS" | "read_file" | "list_dir"
+                    "Read"
+                        | "Glob"
+                        | "Grep"
+                        | "LS"
+                        | "read_file"
+                        | "list_dir"
+                        | "read"
+                        | "glob"
+                        | "grep"
+                        | "list"
+                        | "todoread"
+                        | "question"
                 )
             {
                 return json!({});
@@ -313,6 +329,24 @@ pub async fn handle_hook(
             if event_name == "SessionEnd" {
                 let _ = db.end_session(&session.id);
             }
+            if client == "opencode" && event_name == "PreCompact" {
+                let (detail, _, _) = db
+                    .build_session_briefing_for_start(
+                        &project.id,
+                        &session.id,
+                        settings.session_start_token_budget,
+                        false,
+                    )
+                    .unwrap_or_default();
+                if !detail.briefing.is_empty() {
+                    return format_context_injection(
+                        &client,
+                        "PreCompact",
+                        &detail.briefing,
+                        detail.memory_count,
+                    );
+                }
+            }
             json!({})
         }
         _ => json!({}),
@@ -334,6 +368,8 @@ fn extract_cwd(payload: &Value) -> String {
     payload
         .get("cwd")
         .and_then(|v| v.as_str())
+        .or_else(|| payload.get("directory").and_then(|v| v.as_str()))
+        .or_else(|| payload.get("worktree").and_then(|v| v.as_str()))
         .or_else(|| {
             payload
                 .get("workspacePaths")
@@ -356,7 +392,10 @@ pub fn detect_host(env: impl Fn(&str) -> Option<String>) -> Option<&'static str>
     let entrypoint = env("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default();
     if entrypoint == "t3-code" || env("T3CODE_THREAD_ID").is_some() {
         Some("t3-code")
-    } else if entrypoint == "orca" || env("ORCA_PANE_KEY").is_some() {
+    } else if entrypoint == "orca"
+        || env("ORCA_PANE_KEY").is_some()
+        || env("ORCA_AGENT_HOOK_ENDPOINT").is_some()
+    {
         Some("orca")
     } else if entrypoint == "cli" {
         Some("terminal")
@@ -375,6 +414,7 @@ fn normalize_host(raw: &str) -> Option<&'static str> {
 fn extract_session_id(payload: &Value, project_id: &str) -> String {
     payload
         .get("session_id")
+        .or_else(|| payload.get("sessionID"))
         .or_else(|| payload.get("conversationId"))
         .or_else(|| payload.get("thread_id"))
         .and_then(|v| v.as_str())
@@ -399,14 +439,11 @@ fn format_context_injection(client: &str, event_name: &str, context: &str, count
                 }
             }]
         }),
-        // Codex: NEVER emit top-level `systemMessage` (renders as yellow warning badge in TUI).
-        "codex" => json!({
-            "hookSpecificOutput": {
-                "hookEventName": event_name,
-                "additionalContext": context
-            }
+        "opencode" => json!({
+            "additionalContext": context,
+            "count": count
         }),
-        // Claude Code
+        // Codex (NEVER emit top-level `systemMessage` — renders as yellow warning badge in TUI) & Claude Code
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": event_name,
@@ -588,5 +625,171 @@ mod tests {
         let ok_count = recent.iter().filter(|e| e.event_type == "tool_use").count();
         assert_eq!(err_count, 1);
         assert_eq!(ok_count, 2);
+
+        // OpenCode host detection + SessionStart/UserPromptSubmit/PostToolUse/PreCompact/Stop/SessionEnd
+        assert_eq!(
+            detect_host(
+                |k| (k == "ORCA_AGENT_HOOK_ENDPOINT").then(|| "http://127.0.0.1:9999".into())
+            ),
+            Some("orca")
+        );
+        let oc_start = handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "SessionStart",
+                "directory": tmp.path(),
+                "sessionID": "oc-1",
+                "ox1_host": "orca"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(oc_start.get("hookSpecificOutput").is_none());
+        assert!(oc_start.get("systemMessage").is_none());
+        assert!(
+            oc_start["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("Indonesian")
+        );
+
+        let oc_prompt = handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "directory": tmp.path(),
+                "sessionID": "oc-1",
+                "prompt": "Why does Indonesian style matter?"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(
+            oc_prompt["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("Indonesian")
+        );
+
+        // Read-only / own MCP tools skipped; mutating tools recorded
+        handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "PostToolUse",
+                "directory": tmp.path(),
+                "sessionID": "oc-1",
+                "tool_name": "read",
+                "tool_input": { "filePath": "src/main.rs" }
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "PostToolUse",
+                "directory": tmp.path(),
+                "sessionID": "oc-1",
+                "tool_name": "0x1-memory_memory_save",
+                "tool_input": {}
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "PostToolUse",
+                "directory": tmp.path(),
+                "sessionID": "oc-1",
+                "tool_name": "bash",
+                "tool_input": { "command": "cargo test" },
+                "error": null
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        let oc_compact = handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "PreCompact",
+                "directory": tmp.path(),
+                "sessionID": "oc-1"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(
+            oc_compact["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("Indonesian")
+        );
+
+        handle_hook(
+            "opencode",
+            None,
+            json!({
+                "hook_event_name": "SessionEnd",
+                "directory": tmp.path(),
+                "sessionID": "oc-1"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let oc_events = db
+            .recent_raw_events(Some(&proj.id), Some("opencode"), 10)
+            .unwrap();
+        assert_eq!(
+            oc_events
+                .iter()
+                .filter(|e| e.event_type == "tool_use")
+                .count(),
+            1
+        );
+        assert_eq!(
+            oc_events
+                .iter()
+                .find(|e| e.event_type == "tool_use")
+                .unwrap()
+                .tool_name
+                .as_deref(),
+            Some("bash")
+        );
     }
 }

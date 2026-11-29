@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ui:
     name: UI, Shell & Guardrails
@@ -20,8 +23,10 @@ jobs:
           sh -n install.sh
           bash -n scripts/*.sh .githooks/*
           shellcheck install.sh scripts/*.sh .githooks/*
-      - name: Run Sonar static guardrails
-        run: python3 scripts/sonar-guard.py
+      - name: Run Sonar static guardrails & self-tests
+        run: |
+          python3 -B scripts/test_sonar_guard.py
+          python3 -B scripts/sonar-guard.py
       - name: Check installer & npm launcher asset parity
         run: |
           while IFS= read -r asset; do
@@ -51,12 +56,29 @@ jobs:
           if len(set(versions.values())) != 1:
               raise SystemExit(f"Version mismatch across manifests: {versions}")
           PY
-      - name: Enforce RimSelect in UI pages
+      - name: Enforce Rim UI guardrails
         run: |
           if grep -rnE '<select([[:space:]]|>)' ui/src/pages/; then
             echo "Use <RimSelect /> instead of native <select> in ui/src/pages/" >&2
             exit 1
           fi
+          python3 - <<'PY'
+          import pathlib, re
+          for path in sorted(pathlib.Path("ui/src/pages").glob("*.tsx")):
+              text = path.read_text()
+              for m in re.finditer(r'<input\b[\s\S]*?/>', text):
+                  tag = m.group(0)
+                  if 'type="number"' not in tag:
+                      continue
+                  min_m = re.search(r'\bmin=\{([^}]+)\}', tag)
+                  step_m = re.search(r'\bstep=(?:\{([^}]+)\}|"([^"]+)")', tag)
+                  if min_m and step_m:
+                      raw_step = step_m.group(1) or step_m.group(2)
+                      if raw_step != "any":
+                          min_v, step_v = float(min_m.group(1)), float(raw_step)
+                          if step_v > 1 and (min_v % step_v) != 0:
+                              raise SystemExit(f"HTML5 stepMismatch trap in {path}: min={min_v}, step={step_v}")
+          PY
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
@@ -65,8 +87,10 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: ui/pnpm-lock.yaml
-      - name: Check npm launcher syntax
-        run: node --check npm/bin/0x1-memory.mjs
+      - name: Check & test npm launcher
+        run: |
+          node --check npm/bin/0x1-memory.mjs
+          node --test npm/bin/0x1-memory.test.mjs
       - name: Install, Lint & Build UI
         working-directory: ui
         run: |

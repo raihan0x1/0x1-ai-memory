@@ -60,6 +60,7 @@ fn test_state(tmp: &std::path::Path) -> AppState {
         events_tx,
         shutdown_tx,
         hook_state: HookState::default(),
+        balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
         port: 10101,
         data_dir: tmp.to_path_buf(),
         log_path: tmp.join("daemon.log"),
@@ -467,12 +468,12 @@ async fn end_to_end_cross_client_mcp_hooks_ui_and_budget_guard() {
 #[tokio::test]
 async fn daemon_stop_closes_open_sse_and_exits_cleanly_plus_autostart_api() {
     let tmp = tempdir().unwrap();
-    let state = test_state(tmp.path());
+    let mut state = test_state(tmp.path());
     let mut shutdown_rx = state.shutdown_tx.subscribe();
-    let app = build_router(state);
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    state.port = addr.port();
+    let app = build_router(state);
     let base = format!("http://{addr}");
 
     let server_task = tokio::spawn(async move {
@@ -2195,7 +2196,8 @@ async fn legacy_client_names_are_normalized_and_t3_rows_removed_on_open() {
                ('t3-code', 'T3 Code', 1, 1, '2026-01-01T00:00:00Z'),
                ('codex-mcp-client', 'codex-mcp-client', 1, 1, '2026-01-01T00:00:00Z'),
                ('go-http-client/1.1', 'go-http-client/1.1', 1, 1, '2026-01-01T00:00:00Z'),
-               ('codex', 'Codex CLI & App', 1, 1, '2026-01-01T00:00:00Z');",
+               ('codex', 'Codex CLI & App', 1, 1, '2026-01-01T00:00:00Z');
+             DELETE FROM settings WHERE key = '_meta:clients_normalized_v2';",
         )
         .unwrap();
     }
@@ -2246,7 +2248,7 @@ async fn legacy_client_names_are_normalized_and_t3_rows_removed_on_open() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(rows, ["antigravity", "claude-code", "codex"]);
+    assert_eq!(rows, ["antigravity", "claude-code", "codex", "opencode"]);
 
     // An MCP caller identified only by a generic User-Agent is attributed to `mcp`
     // and does not appear as a Client connection.
@@ -2284,7 +2286,7 @@ async fn legacy_client_names_are_normalized_and_t3_rows_removed_on_open() {
     );
     let count: i64 = raw
         .query_row(
-            "SELECT COUNT(*) FROM client_connections WHERE client_id NOT IN ('claude-code','codex','antigravity')",
+            "SELECT COUNT(*) FROM client_connections WHERE client_id NOT IN ('claude-code','codex','antigravity','opencode')",
             [],
             |r| r.get(0),
         )
@@ -2892,7 +2894,7 @@ async fn viewing_connections_writes_only_when_client_state_changes() {
     };
     list().await;
     let first = stamps();
-    assert_eq!(first.len(), 3);
+    assert_eq!(first.len(), 4);
     list().await;
     assert_eq!(stamps(), first, "an unchanged GET must not rewrite rows");
 
@@ -3633,4 +3635,401 @@ async fn mcp_http_endpoint_exposes_annotations_and_all_five_tools() {
         updated["memory"]["title"],
         json!("MCP HTTP roundtrip pinned")
     );
+}
+
+#[tokio::test]
+async fn localhost_guard_blocks_cross_port_and_rebound_origins() {
+    let tmp = tempdir().unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state);
+
+    for (host, origin) in [
+        ("127.0.0.1:10101", Some("http://127.0.0.1:9999")),
+        ("127.0.0.1:10101", Some("http://localhost.evil.com:10101")),
+        ("localhost.evil.com:10101", None),
+        ("127.0.0.1@evil.com:10101", None),
+    ] {
+        let mut req = Request::builder().uri("/api/memories").header("host", host);
+        if let Some(orig) = origin {
+            req = req.header("origin", orig);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for host={host}, origin={origin:?}"
+        );
+    }
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/memories")
+                .header("host", "localhost:10101")
+                .header("origin", "http://localhost:10101")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn usage_summary_all_time_30d_and_provider_balance_work_with_mocks() {
+    use axum::{Router, routing::get, routing::post};
+
+    let tmp = tempdir().unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state.clone());
+
+    // Seed usage rows across >30d ago, 10d ago, and today
+    state
+        .db
+        .record_usage(
+            "openrouter",
+            "m-old",
+            "distill",
+            1_000,
+            200,
+            0.12,
+            None,
+            "ok",
+            None,
+        )
+        .unwrap();
+    state
+        .db
+        .record_usage(
+            "openrouter",
+            "m-10d",
+            "distill",
+            500,
+            100,
+            0.04,
+            None,
+            "ok",
+            None,
+        )
+        .unwrap();
+    state
+        .db
+        .record_usage(
+            "openrouter",
+            "m-today",
+            "distill",
+            200,
+            50,
+            0.01,
+            None,
+            "ok",
+            None,
+        )
+        .unwrap();
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(45)).to_rfc3339();
+    let d10_ts = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+    {
+        let raw = rusqlite::Connection::open(tmp.path().join("memory.db")).unwrap();
+        raw.execute(
+            "UPDATE usage_ledger SET created_at = ?1 WHERE model = 'm-old'",
+            rusqlite::params![old_ts],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE usage_ledger SET created_at = ?1 WHERE model = 'm-10d'",
+            rusqlite::params![d10_ts],
+        )
+        .unwrap();
+    }
+
+    let summary_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary_resp.status(), StatusCode::OK);
+    let summary = body_json(summary_resp).await;
+    assert_eq!(summary["today_calls"], json!(1));
+    assert_eq!(summary["today_total_tokens"], json!(250));
+    assert_eq!(summary["last_30d_calls"], json!(2));
+    assert_eq!(summary["last_30d_total_tokens"], json!(850));
+    assert_eq!(summary["all_time_calls"], json!(3));
+    assert_eq!(summary["all_time_total_tokens"], json!(2_050));
+    assert!((summary["all_time_cost_usd"].as_f64().unwrap() - 0.17).abs() < 1e-6);
+    assert_eq!(summary["first_usage_at"], json!(old_ts));
+
+    // Mock OpenRouter + DeepSeek + local OpenAI-compat server
+    let mock_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_or = mock_hits.clone();
+    let mock_router = Router::new()
+        .route(
+            "/key",
+            get(move || {
+                let hits = hits_or.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({
+                        "data": {
+                            "usage": 0.460329,
+                            "usage_daily": 0.001936,
+                            "usage_weekly": 0.12,
+                            "usage_monthly": 0.460329,
+                            "limit": 10.0,
+                            "limit_remaining": 9.539671,
+                            "limit_reset": "monthly"
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/deepseek-mock/user/balance",
+            get(|| async {
+                axum::Json(json!({
+                    "is_available": true,
+                    "balance_infos": [{
+                        "currency": "USD",
+                        "total_balance": "4.25",
+                        "granted_balance": "0.00",
+                        "topped_up_balance": "4.25"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/chat/completions",
+            post(|| async {
+                axum::Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": r#"{"memories":[{"scope":"project","type":"bugfix","title":"Validate inputs","summary":"Validates before write","content":"Validates inputs before writing files."}]}"#
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 5 }
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+    // Configure OpenRouter against mock URL
+    let patch_or = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider": "openrouter",
+                        "model": "deepseek/deepseek-v3.2",
+                        "base_url": format!("http://{mock_addr}"),
+                        "api_key": "test-or-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_or.status(), StatusCode::OK);
+
+    // First call hits mock; second call hits cache
+    for _ in 0..2 {
+        let bal = body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/usage/provider-balance")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(bal["supported"], json!(true));
+        assert_eq!(bal["source"], json!("openrouter_key"));
+        assert!((bal["key_usage_total_usd"].as_f64().unwrap() - 0.460329).abs() < 1e-6);
+        assert!((bal["limit_remaining_usd"].as_f64().unwrap() - 9.539671).abs() < 1e-6);
+    }
+    assert_eq!(mock_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Switch settings to DeepSeek mock (invalidates cache automatically)
+    let patch_ds = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider": "openai_compatible",
+                        "model": "deepseek-chat",
+                        "base_url": format!("http://{mock_addr}/deepseek-mock/v1"),
+                        "api_key": "test-ds-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_ds.status(), StatusCode::OK);
+
+    let ds_bal = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/usage/provider-balance")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ds_bal["supported"], json!(true));
+    assert_eq!(ds_bal["source"], json!("deepseek_balance"));
+    assert!((ds_bal["account_balance"].as_f64().unwrap() - 4.25).abs() < 1e-6);
+
+    // Local openai_compatible engine test logs $0.0 cost, while provider="none" skips ledger row
+    let usage_before = state.db.recent_usage(20).unwrap().len();
+    let none_test = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/engine/test")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider": "none" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(none_test.status(), StatusCode::OK);
+    assert_eq!(state.db.recent_usage(20).unwrap().len(), usage_before);
+
+    let local_test = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/engine/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider": "openai_compatible",
+                            "model": "local-qwen",
+                            "base_url": format!("http://{mock_addr}"),
+                            "api_key": ""
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(local_test["ok"], json!(true));
+    assert_eq!(local_test["estimated_cost_usd"], json!(0.0));
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn opencode_http_hooks_record_orca_host_and_filter_tools() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("opencode-proj");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state.clone());
+
+    let post_hook = |body: Value| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/hooks/opencode")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        }
+    };
+
+    post_hook(json!({
+        "hook_event_name": "SessionStart",
+        "directory": repo.to_string_lossy(),
+        "sessionID": "oc-e2e-1",
+        "ox1_host": "orca"
+    }))
+    .await;
+    post_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "directory": repo.to_string_lossy(),
+        "sessionID": "oc-e2e-1",
+        "tool_name": "read",
+        "tool_input": {}
+    }))
+    .await;
+    post_hook(json!({
+        "hook_event_name": "PostToolUse",
+        "directory": repo.to_string_lossy(),
+        "sessionID": "oc-e2e-1",
+        "tool_name": "edit",
+        "tool_input": { "filePath": "src/lib.rs" },
+        "error": null
+    }))
+    .await;
+
+    let sessions = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions?client=opencode")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let s_arr = sessions["sessions"].as_array().unwrap();
+    assert_eq!(s_arr.len(), 1);
+    assert_eq!(s_arr[0]["host"], json!("orca"));
+
+    let events = body_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/raw-events?client=opencode")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let e_arr = events["events"].as_array().unwrap();
+    assert_eq!(e_arr.len(), 1);
+    assert_eq!(e_arr[0]["tool_name"], json!("edit"));
 }

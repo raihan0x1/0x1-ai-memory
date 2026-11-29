@@ -115,12 +115,16 @@ export function ReleaseNotesView({ body }: { body: string }) {
 
 function CopyCommandBlock({ command }: { command: string }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
 
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(command);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
     } catch {
       // Clipboard API unavailable in restricted contexts
     }

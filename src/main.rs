@@ -8,7 +8,7 @@ use ox1_memory::daemon::{
     stop_daemon,
 };
 use ox1_memory::db::MemoryDb;
-use ox1_memory::distill::spawn_distill_worker;
+use ox1_memory::distill::spawn_distill_worker_with_shutdown;
 use ox1_memory::embed::Embedder;
 use ox1_memory::hooks::HookState;
 use ox1_memory::llm::MemoryLlmClient;
@@ -90,9 +90,9 @@ enum Commands {
         #[arg(long, hide = true, default_value_t = 0)]
         wait_port_ms: u64,
     },
-    /// CLI Setup: auto-detect and connect Claude Code, Codex and Antigravity from terminal
+    /// CLI Setup: auto-detect and connect Claude Code, Codex, Antigravity, and OpenCode from terminal
     Setup {
-        /// Target client (all, claude-code, codex, antigravity)
+        /// Target client (all, claude-code, codex, antigravity, opencode)
         #[arg(long, default_value = "all")]
         client: String,
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
@@ -104,14 +104,14 @@ enum Commands {
         #[arg(long)]
         disconnect: bool,
     },
-    /// Show Daemon status, Auto-Start, connected AI clients, memory count, and today's usage
+    /// Show Daemon status, Auto-Start, connected AI clients, memory count, and usage
     Status {
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
     },
-    /// Ultra-fast (<5ms) lifecycle hook shim called by Claude Code, Codex, or Antigravity
+    /// Ultra-fast (<5ms) lifecycle hook shim called by Claude Code, Codex, Antigravity, or OpenCode
     Hook {
-        /// Client name (claude, codex, antigravity)
+        /// Client name (claude, codex, antigravity, opencode)
         client: String,
         /// Optional event name override (e.g. SessionStart, Stop)
         event: Option<String>,
@@ -191,6 +191,7 @@ fn run_hook_fast(client: &str, event: Option<&str>, port: u16) -> Result<()> {
     };
 
     let http = reqwest::blocking::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_millis(250))
         .timeout(Duration::from_millis(1800))
         .build();
@@ -359,8 +360,13 @@ async fn run_serve(
     let llm = MemoryLlmClient::new();
     let (events_tx, _) = broadcast::channel::<StreamEvent>(256);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let distill =
-        spawn_distill_worker(db.clone(), embedder.clone(), llm.clone(), events_tx.clone());
+    let (distill, distill_join) = spawn_distill_worker_with_shutdown(
+        db.clone(),
+        embedder.clone(),
+        llm.clone(),
+        events_tx.clone(),
+        shutdown_rx.clone(),
+    );
 
     let home = dirs::home_dir().context("Home directory unavailable")?;
     let bin_path = std::env::current_exe().unwrap_or_else(|_| "0x1-memory".into());
@@ -399,6 +405,7 @@ async fn run_serve(
         events_tx,
         shutdown_tx: shutdown_tx.clone(),
         hook_state: HookState::default(),
+        balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
         port,
         data_dir: paths.data_dir.clone(),
         log_path: paths.log_path.clone(),
@@ -443,6 +450,8 @@ async fn run_serve(
             }
         })
         .await?;
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), distill_join).await;
 
     // Only remove daemon.pid if it still belongs to this process (avoid racing a newly spawned Daemon during self-update).
     if let Ok(raw) = tokio::fs::read_to_string(&paths.pid_path).await
@@ -673,6 +682,14 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
         "Today Cost : {} tokens / ${:.4} (caps: {token_cap} / {cost_cap}, UTC)",
         summary.today_total_tokens, summary.today_cost_usd
     );
+    println!(
+        "All-Time   : {} tokens / ${:.4} across {} call(s) (30d: {} tok / ${:.4})",
+        summary.all_time_total_tokens,
+        summary.all_time_cost_usd,
+        summary.all_time_calls,
+        summary.last_30d_total_tokens,
+        summary.last_30d_cost_usd,
+    );
     println!("\nClients:");
     let mut has_mismatch = false;
     for c in conns {
@@ -706,6 +723,7 @@ async fn run_mcp_stdio(paths: AppPaths, port: u16) -> Result<()> {
     let (events_tx, _) = broadcast::channel::<StreamEvent>(32);
     let daemon_url = format!("http://127.0.0.1:{port}/mcp");
     let http = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();
@@ -737,6 +755,7 @@ async fn run_mcp_stdio(paths: AppPaths, port: u16) -> Result<()> {
 async fn run_search(paths: AppPaths, query: &str, limit: usize, port: u16) -> Result<()> {
     // Prefer running daemon for instant hybrid FTS5 + ONNX vector search; fallback to direct SQLite FTS5.
     let http = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(Duration::from_millis(250))
         .timeout(Duration::from_secs(3))
         .build()

@@ -19,6 +19,7 @@ echo "==> Checking shell scripts, git hooks, and npm launcher"
 sh -n install.sh
 bash -n scripts/*.sh .githooks/*
 node --check npm/bin/0x1-memory.mjs
+node --test npm/bin/0x1-memory.test.mjs
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck install.sh scripts/*.sh .githooks/*
 else
@@ -78,7 +79,8 @@ for path in sorted(pathlib.Path("ui/src/pages").glob("*.tsx")):
 PY
 
 echo "==> Checking SonarCloud static guardrails"
-python3 scripts/sonar-guard.py
+python3 -B scripts/test_sonar_guard.py
+python3 -B scripts/sonar-guard.py
 
 if [[ "$SKIP_UI" -eq 0 ]]; then
   echo "==> Linting & building embedded UI"

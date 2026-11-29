@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { IconCheck, IconCopy } from './Icons';
 import { ModalDialog } from './ModalDialog';
@@ -27,6 +27,9 @@ export function BriefingPreviewModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
 
   useEffect(() => {
     if (open) {
@@ -85,9 +88,15 @@ export function BriefingPreviewModal({
 
   async function handleCopy() {
     if (!preview?.briefing) return;
-    await navigator.clipboard.writeText(preview.briefing);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setError(null);
+    try {
+      await navigator.clipboard.writeText(preview.briefing);
+      setCopied(true);
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to copy briefing to clipboard');
+    }
   }
 
   const budget = Math.max(1, preview?.token_budget ?? 450);

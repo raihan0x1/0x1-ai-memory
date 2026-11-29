@@ -33,7 +33,14 @@ esac
 
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGED_BIN=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$STAGED_BIN" ] && [ -e "$STAGED_BIN" ]; then
+    rm -f "$STAGED_BIN"
+  fi
+}
+trap cleanup EXIT INT TERM
 
 echo "Downloading ${ASSET} from ${REPO}..."
 curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
@@ -62,8 +69,14 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
-mv "${TMP_DIR}/0x1-memory" "${INSTALL_DIR}/0x1-memory"
-chmod +x "${INSTALL_DIR}/0x1-memory"
+STAGED_BIN="${INSTALL_DIR}/.0x1-memory.tmp.$$"
+cp "${TMP_DIR}/0x1-memory" "$STAGED_BIN"
+case "$INSTALL_DIR" in
+  "$HOME"/*|"$HOME") chmod 700 "$STAGED_BIN" ;;
+  *) chmod 755 "$STAGED_BIN" ;;
+esac
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/0x1-memory"
+STAGED_BIN=""
 
 echo ""
 echo "Installed 0x1-memory to ${INSTALL_DIR}/0x1-memory"

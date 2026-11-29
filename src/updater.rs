@@ -647,13 +647,12 @@ impl UpdateManager {
 
         self.set_runtime_stage("smoke_testing", Some(&target.version))
             .await;
-        let smoke = tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new(&extracted).arg("--version").output(),
-        )
-        .await
-        .context("Smoke check timed out executing downloaded binary --version")?
-        .context("Failed to execute downloaded binary for --version smoke check")?;
+        let mut smoke_cmd = Command::new(&extracted);
+        smoke_cmd.arg("--version").kill_on_drop(true);
+        let smoke = tokio::time::timeout(Duration::from_secs(5), smoke_cmd.output())
+            .await
+            .context("Smoke check timed out executing downloaded binary --version")?
+            .context("Failed to execute downloaded binary for --version smoke check")?;
         if !smoke.status.success() {
             bail!(
                 "Downloaded binary failed --version smoke check (status {})",
@@ -1170,12 +1169,17 @@ pub fn detect_capability_for(
     let install_kind = if is_npx { "npx" } else { "binary" };
     let manual_command = default_manual_command(install_kind);
 
-    let probe = parent.join(format!(".ox1-write-probe-{}", std::process::id()));
+    let probe = parent.join(format!(
+        ".ox1-write-probe-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
     let dir_writable = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
-        .map(|_| {
+        .map(|file| {
+            drop(file);
             let _ = std::fs::remove_file(&probe);
             true
         })

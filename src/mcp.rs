@@ -192,7 +192,12 @@ async fn execute_tool_call(
         .ok_or((-32602, "Missing tool name".to_string()))?;
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-    if let Some(hint) = args.get("client").and_then(|v| v.as_str()).or(client_hint) {
+    let explicit_client = if name == "memory_save" {
+        args.get("client").and_then(|v| v.as_str())
+    } else {
+        None
+    };
+    if let Some(hint) = explicit_client.or(client_hint) {
         let _ = db.touch_client_activity(hint, false);
     }
 
@@ -388,7 +393,7 @@ async fn execute_tool_call(
             let needs_reembed =
                 patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
             let updated = db
-                .update_memory(id, patch, None)
+                .update_memory(id, patch)
                 .map_err(|e| (-32603, e.to_string()))?;
             if let Some(ref mem) = updated {
                 if needs_reembed {
@@ -443,7 +448,7 @@ fn resolve_optional_project(db: &MemoryDb, raw: Option<&str>) -> Option<String> 
     {
         return Some(found.id);
     }
-    Some(val.to_string())
+    None
 }
 
 #[cfg(test)]

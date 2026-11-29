@@ -1,4 +1,4 @@
-use crate::config::{SettingsPatch, is_localhost_url};
+use crate::config::{SettingsPatch, is_allowed_localhost_origin, is_localhost_url};
 use crate::connectors::ConnectorManager;
 use crate::daemon::AutoStartManager;
 use crate::db::MemoryDb;
@@ -7,7 +7,9 @@ use crate::embed::Embedder;
 use crate::hooks::{HookState, handle_hook};
 use crate::llm::{ConnectionTestResult, MemoryLlmClient};
 use crate::mcp::handle_rpc;
-use crate::models::{NewMemoryInput, SearchFilter, StreamEvent, UpdateMemoryInput};
+use crate::models::{
+    NewMemoryInput, ProviderBalanceView, SearchFilter, StreamEvent, UpdateMemoryInput,
+};
 use crate::updater::UpdateManager;
 use axum::{
     Json, Router,
@@ -26,12 +28,16 @@ use futures_util::Stream;
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+pub type BalanceCache = Arc<tokio::sync::Mutex<Option<(u64, Instant, ProviderBalanceView)>>>;
 
 #[derive(Embed)]
 #[folder = "ui/dist/"]
@@ -49,15 +55,20 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<StreamEvent>,
     pub shutdown_tx: watch::Sender<bool>,
     pub hook_state: HookState,
+    pub balance_cache: BalanceCache,
     pub port: u16,
     pub data_dir: PathBuf,
     pub log_path: PathBuf,
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let cors_port = state.port;
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _req_parts| {
-            origin.to_str().map(is_localhost_url).unwrap_or(false)
+        .allow_origin(AllowOrigin::predicate(move |origin, _req_parts| {
+            origin
+                .to_str()
+                .map(|o| is_allowed_localhost_origin(o, cors_port))
+                .unwrap_or(false)
         }))
         .allow_methods([
             Method::GET,
@@ -103,6 +114,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/graph", get(api_memory_graph))
         .route("/api/context-preview", get(api_context_preview))
         .route("/api/usage", get(api_usage_history))
+        .route("/api/usage/provider-balance", get(api_provider_balance))
         .route(
             "/api/settings",
             get(api_get_settings).patch(api_patch_settings),
@@ -142,32 +154,39 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Embedded React SPA fallback
         .fallback(static_ui_handler)
-        .layer(middleware::from_fn(localhost_guard))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            localhost_guard,
+        ))
         .layer(cors)
         .with_state(state)
 }
 
 /// Blocks cross-origin browser requests and DNS-rebinding Host headers on this localhost-only daemon.
-async fn localhost_guard(req: Request, next: Next) -> Response {
-    if let Some(host) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        && !is_localhost_url(host)
-    {
-        return (StatusCode::FORBIDDEN, "Non-localhost Host header rejected").into_response();
+async fn localhost_guard(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if let Some(raw_host) = req.headers().get(header::HOST) {
+        let Ok(host) = raw_host.to_str() else {
+            return (StatusCode::FORBIDDEN, "Non-localhost Host header rejected").into_response();
+        };
+        if !is_localhost_url(host) {
+            return (StatusCode::FORBIDDEN, "Non-localhost Host header rejected").into_response();
+        }
     }
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        && !is_localhost_url(origin)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            "Cross-origin request rejected (localhost only)",
-        )
-            .into_response();
+    if let Some(raw_origin) = req.headers().get(header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                "Cross-origin request rejected (localhost only)",
+            )
+                .into_response();
+        };
+        if !is_allowed_localhost_origin(origin, st.port) {
+            return (
+                StatusCode::FORBIDDEN,
+                "Cross-origin request rejected (localhost only)",
+            )
+                .into_response();
+        }
     }
     next.run(req).await
 }
@@ -388,10 +407,7 @@ async fn api_update_memory(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let settings = st.db.get_settings().map_err(internal_err)?;
     let needs_reembed = patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
-    let updated = st
-        .db
-        .update_memory(&id, patch, None)
-        .map_err(internal_err)?;
+    let updated = st.db.update_memory(&id, patch).map_err(internal_err)?;
     match updated {
         Some(m) => {
             if needs_reembed {
@@ -593,6 +609,38 @@ async fn api_usage_history(
     })))
 }
 
+#[derive(Deserialize, Default)]
+struct ProviderBalanceQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn api_provider_balance(
+    State(st): State<AppState>,
+    Query(q): Query<ProviderBalanceQuery>,
+) -> Result<Json<ProviderBalanceView>, (StatusCode, String)> {
+    let settings = st.db.get_settings().map_err(internal_err)?;
+    let mut hasher = DefaultHasher::new();
+    settings.provider.hash(&mut hasher);
+    settings.effective_base_url().hash(&mut hasher);
+    settings.api_key.hash(&mut hasher);
+    let fp = hasher.finish();
+
+    if !q.refresh {
+        let guard = st.balance_cache.lock().await;
+        if let Some((cached_fp, fetched_at, cached_view)) = guard.as_ref()
+            && *cached_fp == fp
+            && fetched_at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(Json(cached_view.clone()));
+        }
+    }
+
+    let view = st.llm.fetch_provider_balance(&settings).await;
+    *st.balance_cache.lock().await = Some((fp, Instant::now(), view.clone()));
+    Ok(Json(view))
+}
+
 async fn api_get_settings(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
     let settings = st.db.get_settings().map_err(internal_err)?;
     Ok(Json(
@@ -607,6 +655,7 @@ async fn api_patch_settings(
     let mut settings = st.db.get_settings().map_err(internal_err)?;
     settings.apply_patch(patch);
     st.db.save_settings(&settings).map_err(internal_err)?;
+    *st.balance_cache.lock().await = None;
     if settings.embedding_mode == "local_onnx" {
         st.embedder.warm_local_async();
     }
@@ -651,19 +700,21 @@ async fn api_test_engine(
     } else {
         st.llm.test_connection(&settings).await
     };
-    st.db
-        .record_usage(
-            &result.provider,
-            &result.model,
-            "test",
-            result.input_tokens,
-            result.output_tokens,
-            result.estimated_cost_usd,
-            None,
-            result.status,
-            (!result.ok).then_some(result.message.as_str()),
-        )
-        .map_err(internal_err)?;
+    if result.provider != "none" {
+        st.db
+            .record_usage(
+                &result.provider,
+                &result.model,
+                "test",
+                result.input_tokens,
+                result.output_tokens,
+                result.estimated_cost_usd,
+                None,
+                result.status,
+                (!result.ok).then_some(result.message.as_str()),
+            )
+            .map_err(internal_err)?;
+    }
     Ok(Json(result))
 }
 

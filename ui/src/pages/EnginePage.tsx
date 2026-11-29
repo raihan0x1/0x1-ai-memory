@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, formatLocalTime, formatUtcTime } from '../api';
+import { api, formatLocalTime, formatUsd, formatUtcTime } from '../api';
 import { ModalDialog } from '../components/ModalDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
 import type {
   ConnectionTestResult,
   DaemonInfo,
+  ProviderBalanceView,
   SettingsView,
   UpdateStatusResponse,
   UsageEntry,
@@ -103,6 +104,7 @@ function effectiveBaseUrl(provider: string, baseUrl: string) {
 
 interface EnginePageProps {
   active: boolean;
+  sseUsageTick: number;
   summary: UsageSummary | null;
   daemon: DaemonInfo | null;
   daemonLoading?: boolean;
@@ -116,6 +118,7 @@ interface EnginePageProps {
 
 export function EnginePage({
   active,
+  sseUsageTick,
   summary,
   daemon,
   daemonLoading = false,
@@ -134,6 +137,11 @@ export function EnginePage({
   const [usageLoading, setUsageLoading] = useState(true);
   const [usageError, setUsageError] = useState<string | null>(null);
   const usageVersion = useRef(0);
+  const [balance, setBalance] = useState<ProviderBalanceView | null>(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceRefreshing, setBalanceRefreshing] = useState(false);
+  const [balanceError, setBalanceError] = useState<string | null>(null);
+  const balanceVersion = useRef(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -192,8 +200,13 @@ export function EnginePage({
     }
   }, [syncFormFromSettings]);
 
+  const prevUsageTickRef = useRef(sseUsageTick);
+  const latestUsageTickRef = useRef(sseUsageTick);
+  latestUsageTickRef.current = sseUsageTick;
+
   const loadUsage = useCallback(async () => {
     const version = ++usageVersion.current;
+    prevUsageTickRef.current = latestUsageTickRef.current;
     setUsageLoading(true);
     setUsageError(null);
     try {
@@ -221,9 +234,39 @@ export function EnginePage({
     void loadSettings();
   }, [loadSettings]);
 
+  const loadBalance = useCallback(async (refresh = false) => {
+    const version = ++balanceVersion.current;
+    if (refresh) setBalanceRefreshing(true);
+    else setBalanceLoading(true);
+    setBalanceError(null);
+    try {
+      const b = await api.providerBalance(refresh);
+      if (version === balanceVersion.current) setBalance(b);
+    } catch (e) {
+      if (version === balanceVersion.current) {
+        setBalanceError(e instanceof Error ? e.message : 'Failed to load provider balance');
+      }
+    } finally {
+      if (version === balanceVersion.current) {
+        setBalanceLoading(false);
+        setBalanceRefreshing(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    if (active) void loadUsage();
-  }, [active, loadUsage]);
+    if (active) {
+      void loadUsage();
+      void loadBalance(false);
+    }
+  }, [active, loadUsage, loadBalance]);
+
+  useEffect(() => {
+    if (!active || sseUsageTick === prevUsageTickRef.current) return;
+    prevUsageTickRef.current = sseUsageTick;
+    const t = window.setTimeout(() => void loadUsage(), 300);
+    return () => window.clearTimeout(t);
+  }, [active, sseUsageTick, loadUsage]);
 
   function clearConnectionResult() {
     testVersion.current += 1;
@@ -268,6 +311,14 @@ export function EnginePage({
   async function handleSave(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!dirty || saving || testing || autoCheckBusy) return;
+    if (!Number.isFinite(draft.daily_token_cap) || draft.daily_token_cap < 0) {
+      setError('Daily token limit must be 0 or higher.');
+      return;
+    }
+    if (!Number.isFinite(draft.daily_cost_cap_usd) || draft.daily_cost_cap_usd < 0) {
+      setError('Daily cost limit must be 0 or higher.');
+      return;
+    }
     if (draft.daily_token_cap > 0 && draft.daily_token_cap < 1000) {
       const input = e.currentTarget.elements.namedItem('daily_token_cap');
       if (input instanceof HTMLInputElement) {
@@ -286,7 +337,7 @@ export function EnginePage({
       setApiKeyInput('');
       setTestResult(null);
       setSaveNotice('Settings saved for new work.');
-      await onSaved();
+      await Promise.all([onSaved(), loadBalance(true)]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
@@ -421,41 +472,171 @@ export function EnginePage({
       <section className="panel" aria-labelledby="engine-usage">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title" id="engine-usage">Today’s usage</h2>
-            <p className="field-hint">Resets at 00:00 UTC</p>
+            <h2 className="panel-title" id="engine-usage">Usage &amp; billing summary</h2>
+            <p className="field-hint">
+              Today resets at 00:00 UTC · Local all-time totals keep full history even after raw events prune
+            </p>
           </div>
           {summary?.budget_exhausted ? <span className="tag warn">Daily limit reached</span> : null}
         </div>
         {summary ? (
-          <dl className="engine-usage-grid">
-            <div className="metric-cell">
-              <dt className="metric-label">Active distillation</dt>
-              <dd>
-                {activePreset?.label ?? summary.active_provider}
-                {summary.active_provider !== 'none' && summary.active_model ? (
-                  <div className="metric-sub measure engine-model">{summary.active_model}</div>
-                ) : null}
-              </dd>
+          <>
+            <dl className="engine-usage-grid">
+              <div className="metric-cell">
+                <dt className="metric-label">Active distillation</dt>
+                <dd>
+                  {activePreset?.label ?? summary.active_provider}
+                  {summary.active_provider !== 'none' && summary.active_model ? (
+                    <div className="metric-sub measure engine-model">{summary.active_model}</div>
+                  ) : null}
+                </dd>
+              </div>
+              <div className="metric-cell">
+                <dt className="metric-label">Today (UTC)</dt>
+                <dd>
+                  <span className="measure">
+                    {formatUsd(summary.today_cost_usd)} · {summary.today_total_tokens.toLocaleString()} tok
+                  </span>
+                  <div className="metric-sub measure">
+                    Caps: {summary.daily_token_cap > 0 ? summary.daily_token_cap.toLocaleString() : 'Unlimited'} tok /{' '}
+                    {summary.daily_cost_cap_usd > 0 ? formatUsd(summary.daily_cost_cap_usd) : 'Unlimited'} ·{' '}
+                    {summary.today_calls.toLocaleString()} calls
+                  </div>
+                </dd>
+              </div>
+              <div className="metric-cell">
+                <dt className="metric-label">All-Time &amp; 30-day ledger</dt>
+                <dd>
+                  <span className="measure">{formatUsd(summary.all_time_cost_usd)}</span>
+                  <span className="metric-sub measure">
+                    {' '}
+                    · {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok across{' '}
+                    {(summary.all_time_calls ?? 0).toLocaleString()} calls
+                  </span>
+                  <div className="metric-sub measure">
+                    30d: {formatUsd(summary.last_30d_cost_usd)} ·{' '}
+                    {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok
+                    {summary.first_usage_at ? ` · since ${formatLocalTime(summary.first_usage_at)}` : ''}
+                  </div>
+                </dd>
+              </div>
+            </dl>
+
+            <div className="engine-balance-band">
+              <div className="engine-balance-head">
+                <div>
+                  <h3 className="engine-balance-title">Provider billing &amp; key balance</h3>
+                  <p className="field-hint">
+                    {balance?.source === 'openrouter_key'
+                      ? 'Live OpenRouter API key usage and credit limit'
+                      : balance?.source === 'deepseek_balance'
+                        ? 'Live DeepSeek account balance'
+                        : 'Queried directly from provider balance API when supported'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-subtle"
+                  disabled={balanceLoading || balanceRefreshing}
+                  aria-busy={balanceLoading || balanceRefreshing}
+                  onClick={() => void loadBalance(true)}
+                >
+                  {balanceRefreshing ? 'Refreshing…' : 'Refresh balance'}
+                </button>
+              </div>
+
+              {balanceError ? (
+                <div className="callout danger" role="alert" style={{ margin: 'var(--space-sm)' }}>
+                  <span>{balanceError}</span>
+                </div>
+              ) : balanceLoading && !balance ? (
+                <div className="panel-body field-hint" role="status">
+                  Checking provider balance…
+                </div>
+              ) : balance?.source === 'openrouter_key' && balance.key_usage_total_usd !== null ? (
+                <dl className="engine-balance-grid">
+                  <div className="metric-cell">
+                    <dt className="metric-label">OpenRouter key spend (total)</dt>
+                    <dd>
+                      <span className="measure">{formatUsd(balance.key_usage_total_usd)}</span>
+                      <div className="metric-sub measure">
+                        Monthly {formatUsd(balance.key_usage_monthly_usd)} · Daily{' '}
+                        {formatUsd(balance.key_usage_daily_usd)}
+                      </div>
+                    </dd>
+                  </div>
+                  <div className="metric-cell">
+                    <dt className="metric-label">Remaining key limit</dt>
+                    <dd>
+                      <span className="measure">
+                        {balance.limit_remaining_usd !== null
+                          ? formatUsd(balance.limit_remaining_usd)
+                          : 'No key limit set'}
+                      </span>
+                      <div className="metric-sub measure">
+                        {balance.limit_usd !== null
+                          ? `Cap ${formatUsd(balance.limit_usd)}${balance.limit_reset ? ` (${balance.limit_reset})` : ''}`
+                          : 'Controlled in OpenRouter key settings'}
+                      </div>
+                    </dd>
+                  </div>
+                  <div className="metric-cell">
+                    <dt className="metric-label">0x1-memory local share</dt>
+                    <dd>
+                      <span className="measure">{formatUsd(summary.all_time_cost_usd)}</span>
+                      <div className="metric-sub measure">
+                        vs {formatUsd(balance.key_usage_total_usd)} total key spend
+                      </div>
+                    </dd>
+                  </div>
+                </dl>
+              ) : balance?.source === 'deepseek_balance' && balance.account_balance !== null ? (
+                <dl className="engine-balance-grid">
+                  <div className="metric-cell">
+                    <dt className="metric-label">DeepSeek total balance</dt>
+                    <dd>
+                      <span className="measure">
+                        {formatUsd(balance.account_balance, undefined, balance.currency)}
+                      </span>
+                      <div className="metric-sub">
+                        Status: {balance.is_available ? 'available' : 'unavailable'}
+                      </div>
+                    </dd>
+                  </div>
+                  <div className="metric-cell">
+                    <dt className="metric-label">Topped-up / Granted</dt>
+                    <dd>
+                      <span className="measure">
+                        {formatUsd(balance.topped_up_balance, undefined, balance.currency)}
+                      </span>
+                      <div className="metric-sub measure">
+                        Granted: {formatUsd(balance.granted_balance, undefined, balance.currency)}
+                      </div>
+                    </dd>
+                  </div>
+                  <div className="metric-cell">
+                    <dt className="metric-label">0x1-memory local ledger</dt>
+                    <dd>
+                      <span className="measure">{formatUsd(summary.all_time_cost_usd)}</span>
+                      <div className="metric-sub measure">
+                        {(summary.all_time_calls ?? 0).toLocaleString()} calls recorded
+                      </div>
+                    </dd>
+                  </div>
+                </dl>
+              ) : null}
+
+              {balance?.note ? (
+                <p className="engine-usage-note field-hint">
+                  {balance.note} Checked {formatLocalTime(balance.fetched_at)}.
+                </p>
+              ) : balance ? (
+                <p className="engine-usage-note field-hint">
+                  Checked {formatLocalTime(balance.fetched_at)}.
+                </p>
+              ) : null}
             </div>
-            <div className="metric-cell">
-              <dt className="metric-label">Tokens used</dt>
-              <dd>
-                <span className="measure">{summary.today_total_tokens.toLocaleString()}</span>
-                <span className="metric-sub"> / {summary.daily_token_cap > 0
-                  ? summary.daily_token_cap.toLocaleString()
-                  : 'Unlimited'}</span>
-              </dd>
-            </div>
-            <div className="metric-cell">
-              <dt className="metric-label">Recorded cost (USD)</dt>
-              <dd>
-                <span className="measure">${summary.today_cost_usd.toFixed(4)}</span>
-                <span className="metric-sub"> / {summary.daily_cost_cap_usd > 0
-                  ? `$${summary.daily_cost_cap_usd.toLocaleString('en-US', { maximumSignificantDigits: 8 })}`
-                  : 'Unlimited'}</span>
-              </dd>
-            </div>
-          </dl>
+          </>
         ) : (
           <div className="panel-body field-hint" role="status">
             {daemonLoading ? 'Loading usage…' : 'Usage is currently unavailable.'}
@@ -842,7 +1023,7 @@ export function EnginePage({
                     <td className="measure">
                       {u.input_tokens} / {u.output_tokens}
                     </td>
-                    <td className="measure">${u.estimated_cost_usd.toFixed(5)}</td>
+                    <td className="measure">{formatUsd(u.estimated_cost_usd, 5)}</td>
                     <td>
                       <span
                         className={`tag ${

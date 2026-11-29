@@ -10,6 +10,7 @@ import type {
   MemoryGraphResponse,
   MemoryHit,
   Project,
+  ProviderBalanceView,
   RawEventView,
   SessionSummary,
   SettingsView,
@@ -22,14 +23,30 @@ import type {
 export const DEFAULT_DAEMON_PORT = 10101;
 
 function resolveSameOriginApiUrl(path: string): string {
-  if ((!path.startsWith('/api/') && path !== '/health') || path.startsWith('//')) {
+  if ((!path.startsWith('/api/') && path !== '/health') || path.startsWith('//') || path.includes('\\')) {
     throw new Error(`Refusing non-API request path: ${path}`);
   }
-  const url = new URL(path, window.location.origin);
+  let url: URL;
+  try {
+    url = new URL(path, window.location.origin);
+  } catch {
+    throw new Error(`Malformed API request path: ${path}`);
+  }
   if (url.origin !== window.location.origin) {
     throw new Error(`Refusing cross-origin request: ${url.origin}`);
   }
   return `${url.pathname}${url.search}`;
+}
+
+export function formatUsd(
+  value: number | null | undefined,
+  decimals?: number,
+  currency = 'USD',
+): string {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const prefix = currency === 'USD' ? '$' : `${currency} `;
+  const dp = decimals ?? (Math.abs(num) >= 1 ? 2 : 4);
+  return `${prefix}${num.toFixed(dp)}`;
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -95,7 +112,6 @@ export const api = {
       `/api/memories${buildQuery(params)}`,
       { signal },
     ),
-  getMemory: (id: string) => req<{ memory: MemoryDetail }>(`/api/memories/${encodeURIComponent(id)}`),
   memoryContext: (id: string) =>
     req<MemoryContextResponse>(`/api/memories/${encodeURIComponent(id)}/context`),
   graph: (params: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) =>
@@ -140,6 +156,10 @@ export const api = {
   usageHistory: (params: { limit?: number; offset?: number } = {}) =>
     req<{ usage: UsageEntry[]; total: number; limit: number; offset: number }>(
       `/api/usage${buildQuery(params)}`,
+    ),
+  providerBalance: (refresh = false) =>
+    req<ProviderBalanceView>(
+      `/api/usage/provider-balance${buildQuery(refresh ? { refresh: true } : {})}`,
     ),
   settings: () => req<SettingsView>('/api/settings'),
   patchSettings: (patch: Record<string, unknown>) =>

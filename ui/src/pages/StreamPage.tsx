@@ -5,6 +5,7 @@ import {
   formatLocalDayKey,
   formatLocalDayLabel,
   formatLocalTime,
+  formatUsd,
   formatUtcTime,
 } from '../api';
 import {
@@ -208,6 +209,10 @@ export function StreamPage({
   const prevMemTickRef = useRef(sseMemoryTick);
   const prevSessTickRef = useRef(sseSessionTick);
   const prevTailTickRef = useRef(sseTailTick);
+  const latestSessTickRef = useRef(sseSessionTick);
+  const latestTailTickRef = useRef(sseTailTick);
+  latestSessTickRef.current = sseSessionTick;
+  latestTailTickRef.current = sseTailTick;
   const memAbortRef = useRef<AbortController | null>(null);
   const sessAbortRef = useRef<AbortController | null>(null);
   const tailAbortRef = useRef<AbortController | null>(null);
@@ -250,6 +255,7 @@ export function StreamPage({
 
   const loadSessions = useCallback(async () => {
     const ctl = takeOver(sessAbortRef);
+    prevSessTickRef.current = latestSessTickRef.current;
     setSessionsLoading(true);
     setSessionsError(null);
     try {
@@ -278,6 +284,7 @@ export function StreamPage({
 
   const loadTail = useCallback(async () => {
     const ctl = takeOver(tailAbortRef);
+    prevTailTickRef.current = latestTailTickRef.current;
     setTailLoading(true);
     setTailLoadingMore(false);
     setTailError(null);
@@ -335,12 +342,14 @@ export function StreamPage({
   }, [loadMemories]);
 
   useEffect(() => {
+    if (!railVisible) return;
     void loadSessions();
-  }, [loadSessions]);
+  }, [railVisible, loadSessions]);
 
   useEffect(() => {
+    if (!railVisible) return;
     void loadTail();
-  }, [loadTail]);
+  }, [railVisible, loadTail]);
 
   useEffect(() => {
     if (sseMemoryTick === prevMemTickRef.current) return;
@@ -353,6 +362,7 @@ export function StreamPage({
   }, [sseMemoryTick, memPage, memFilterKey, loadMemories]);
 
   useEffect(() => {
+    if (!railVisible) return;
     if (sseSessionTick === prevSessTickRef.current) return;
     prevSessTickRef.current = sseSessionTick;
     if (sessionsPage === 1) {
@@ -360,12 +370,11 @@ export function StreamPage({
       return () => window.clearTimeout(t);
     }
     setSessNewState({ key: sessFilterKey, value: true });
-  }, [sseSessionTick, sessionsPage, sessFilterKey, loadSessions]);
+  }, [railVisible, sseSessionTick, sessionsPage, sessFilterKey, loadSessions]);
 
   useEffect(() => {
+    if (!railVisible || tailPaused) return;
     if (sseTailTick === prevTailTickRef.current) return;
-    // Leave the ref behind while paused so Resume catches up with one fetch.
-    if (tailPaused) return;
     if (tailOlderLoaded) {
       prevTailTickRef.current = sseTailTick;
       setTailNewState({ key: tailFilterKey, value: true });
@@ -377,7 +386,7 @@ export function StreamPage({
       void loadTail();
     }, TICK_DEBOUNCE_MS);
     return () => window.clearTimeout(t);
-  }, [sseTailTick, tailPaused, tailOlderLoaded, tailFilterKey, loadTail]);
+  }, [railVisible, sseTailTick, tailPaused, tailOlderLoaded, tailFilterKey, loadTail]);
 
   const tokenPct =
     summary && summary.daily_token_cap > 0
@@ -455,6 +464,10 @@ export function StreamPage({
     (summary?.pending_raw_events ?? 0) > 0 || sessions.some((s) => s.pending_events > 0);
   const isZeroLlm = !summary || summary.active_provider === 'none';
 
+  const effectiveScope = projects.length === 0 ? 'global' : scope;
+  const availableScopeOptions =
+    projects.length === 0 ? SCOPE_OPTIONS.filter((o) => o.value === 'global') : SCOPE_OPTIONS;
+
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!title.trim() || !summaryText.trim() || !content.trim()) return;
@@ -462,9 +475,11 @@ export function StreamPage({
     setSaveError(null);
     try {
       await api.createMemory({
-        scope,
+        scope: effectiveScope,
         project_id:
-          scope === 'project' ? targetProject || projectFilter || projects[0]?.id || null : null,
+          effectiveScope === 'project'
+            ? targetProject || projectFilter || projects[0]?.id || null
+            : null,
         memory_type: memType,
         title: title.trim(),
         summary: summaryText.trim(),
@@ -584,7 +599,7 @@ export function StreamPage({
         <div>
           <h1 className="page-title">Live cross-agent stream</h1>
           <p className="page-subtitle">
-            Real-time capture and shared memory across Claude Code, Codex and Antigravity.
+            Real-time capture and shared memory across Claude Code, Codex, Antigravity and OpenCode.
           </p>
         </div>
         <div className="head-actions">
@@ -600,13 +615,13 @@ export function StreamPage({
       <section className="metrics-strip" aria-label="Live telemetry and budget meter">
         <button type="button" className="metric-cell" onClick={() => onNavigate('engine')}>
           <div className="metric-head">
-            <span className="metric-label">Daily spend</span>
+            <span className="metric-label">Spend (today / all-time)</span>
             <div className="metric-value">
               {loading && !summary ? (
                 '—'
               ) : (
                 <>
-                  ${(summary?.today_cost_usd ?? 0).toFixed(4)}
+                  {formatUsd(summary?.today_cost_usd)}
                   <span className="metric-unit">USD</span>
                 </>
               )}
@@ -616,14 +631,12 @@ export function StreamPage({
             <span className="metric-sub measure">
               {summary ? (
                 <>
-                  {summary.today_total_tokens.toLocaleString()} tok /{' '}
+                  {summary.today_total_tokens.toLocaleString()} /{' '}
                   {summary.daily_token_cap > 0
                     ? summary.daily_token_cap.toLocaleString()
-                    : 'Unlimited'}
-                  {' · USD limit '}
-                  {summary.daily_cost_cap_usd > 0
-                    ? `$${summary.daily_cost_cap_usd.toLocaleString('en-US', { maximumSignificantDigits: 8 })}`
-                    : 'Unlimited'}
+                    : 'Unlimited'}{' '}
+                  tok · All-time {formatUsd(summary.all_time_cost_usd)} (
+                  {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok)
                 </>
               ) : loading ? (
                 'Loading telemetry…'
@@ -807,7 +820,7 @@ export function StreamPage({
                 </div>
               ))}
             </div>
-          ) : filtered.length === 0 ? (
+          ) : memError && filtered.length === 0 ? null : filtered.length === 0 ? (
             hasStreamFilter || hasAnyMemories ? (
               <div className="empty-state">
                 <p>No results for this filter.</p>
@@ -820,8 +833,8 @@ export function StreamPage({
             ) : (
               <div className="empty-state">
                 <p>
-                  No memories recorded yet. Connect Claude Code, Codex or Antigravity, or
-                  save a decision directly.
+                  No memories recorded yet. Connect Claude Code, Codex, Antigravity or OpenCode,
+                  or save a decision directly.
                 </p>
                 <span className="field-hint measure">
                   Local MCP ready at {window.location.origin}/mcp
@@ -1038,7 +1051,7 @@ export function StreamPage({
                 <div className="skeleton-row">
                   <div className="skeleton-bar skeleton-bar--wide" />
                 </div>
-              ) : sessions.length === 0 ? (
+              ) : sessionsError && sessions.length === 0 ? null : sessions.length === 0 ? (
                 <div className="empty-state" style={{ paddingBlock: 'var(--space-lg)' }}>
                   <p>{hasStreamFilter ? 'No results for this filter.' : 'No sessions captured yet.'}</p>
                   {hasStreamFilter ? (
@@ -1177,7 +1190,7 @@ export function StreamPage({
                   <div className="skeleton-bar skeleton-bar--short" />
                   <div className="skeleton-bar skeleton-bar--wide" />
                 </div>
-              ) : displayedTail.length === 0 ? (
+              ) : tailError && displayedTail.length === 0 ? null : displayedTail.length === 0 ? (
                 <div className="empty-state" style={{ paddingBlock: 'var(--space-lg)' }}>
                   <p>
                     {hasStreamFilter || tailFilter !== 'signal'
@@ -1274,8 +1287,7 @@ export function StreamPage({
           onNavigate('memories', { file: f });
         }}
         onMutated={async () => {
-          await onRefresh();
-          if (memPage === 1) await loadMemories();
+          await Promise.all([onRefresh(), loadMemories()]);
         }}
       />
 
@@ -1309,10 +1321,15 @@ export function StreamPage({
                 id="sm-scope"
                 ariaLabel="Memory scope"
                 fullWidth
-                value={scope}
-                options={SCOPE_OPTIONS}
+                value={effectiveScope}
+                options={availableScopeOptions}
                 onChange={(v) => setScope(v as 'project' | 'global')}
               />
+              {projects.length === 0 ? (
+                <span className="field-hint">
+                  No local projects registered yet — saving as Global memory.
+                </span>
+              ) : null}
             </div>
             <div className="field">
               <label htmlFor="sm-type">Type</label>
@@ -1327,7 +1344,7 @@ export function StreamPage({
             </div>
           </div>
 
-          {scope === 'project' && projectTargetOptions.length > 0 ? (
+          {effectiveScope === 'project' && projectTargetOptions.length > 0 ? (
             <div className="field">
               <label htmlFor="sm-project">Project</label>
               <RimSelect

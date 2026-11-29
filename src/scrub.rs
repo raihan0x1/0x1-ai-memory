@@ -55,14 +55,14 @@ fn rules() -> &'static [RedactRule] {
             },
             RedactRule {
                 regex: Regex::new(
-                    r#"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|DATABASE_URL|REDIS_URL))\s*([:=])\s*['"]?([^\s'"`]{8,})['"]?"#,
+                    r#"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|DATABASE_URL|REDIS_URL))['"]?\s*([:=])\s*['"]?([^\s'"`]{8,})['"]?"#,
                 )
                 .unwrap(),
                 replacement: "${1}${2}[REDACTED]",
             },
             RedactRule {
                 regex: Regex::new(
-                    r#"(?i)\b((?:[a-z0-9]+-)*(?:api-key|auth-token|access-token)\s*:\s*)[^\s'"]{8,}"#,
+                    r#"(?i)\b((?:[a-z0-9]+-)*(?:api-key|auth-token|access-token|refresh-token|private-key)['"]?\s*:\s*['"]?)[^\s'"`]{8,}['"]?"#,
                 )
                 .unwrap(),
                 replacement: "${1}[REDACTED]",
@@ -80,7 +80,7 @@ fn rules() -> &'static [RedactRule] {
 fn token_assignment() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Z0-9_]*_TOKEN)(\s*[:=]\s*['"]?)([^\s'"`]{16,})"#).unwrap()
+        Regex::new(r#"(?i)\b([A-Z0-9_]*_TOKEN)(['"]?\s*[:=]\s*['"]?)([^\s'"`]{16,})['"]?"#).unwrap()
     })
 }
 
@@ -154,13 +154,21 @@ pub fn scrub_json_value(value: &Value, max_string_chars: usize) -> Value {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if lower.contains("password")
+                let always_secret = lower.contains("password")
                     || lower.contains("secret")
                     || lower.contains("api_key")
                     || lower.contains("apikey")
+                    || lower.contains("api-key")
+                    || lower.contains("private_key")
+                    || lower.contains("private-key")
                     || lower == "authorization"
-                    || lower == "cookie"
-                {
+                    || lower == "cookie";
+                let token_secret = (lower.ends_with("_token")
+                    || lower.ends_with("-token")
+                    || lower == "token")
+                    && !lower.contains("max_token")
+                    && matches!(v, Value::String(s) if !s.trim().is_empty() && !s.bytes().all(|b| b.is_ascii_digit()));
+                if always_secret || token_secret {
                     out.insert(k.clone(), Value::String("[REDACTED]".into()));
                 } else {
                     out.insert(k.clone(), scrub_json_value(v, max_string_chars));
@@ -262,5 +270,34 @@ mod tests {
         let out = truncate_head_tail(&text, 120);
         assert!(out.contains("truncated"));
         assert!(out.chars().count() <= 130);
+    }
+
+    #[test]
+    fn redacts_json_secret_fields_while_preserving_numeric_token_counters() {
+        let raw = serde_json::json!({
+            "api_key": "sk-proj-secret1234567890",
+            "api-key": "custom-secret-value-xyz",
+            "private_key": "pem-body-value",
+            "access_token": "tok_live_999999999999",
+            "max_tokens": 4096,
+            "prompt_tokens": 120,
+            "nested": {
+                "refresh_token": "rt_very_secret_abc",
+                "output_token_limit": 2048
+            }
+        });
+        let scrubbed = scrub_json_value(&raw, 4_000);
+        let s = scrubbed.to_string();
+        assert!(!s.contains("secret1234567890"));
+        assert!(!s.contains("custom-secret-value-xyz"));
+        assert!(!s.contains("pem-body-value"));
+        assert!(!s.contains("tok_live_999999999999"));
+        assert!(!s.contains("rt_very_secret_abc"));
+        assert_eq!(scrubbed["max_tokens"], serde_json::json!(4096));
+        assert_eq!(scrubbed["prompt_tokens"], serde_json::json!(120));
+        assert_eq!(
+            scrubbed["nested"]["output_token_limit"],
+            serde_json::json!(2048)
+        );
     }
 }

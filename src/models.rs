@@ -268,6 +268,24 @@ pub struct UsageSummary {
     pub today_cost_usd: f64,
     pub today_calls: i64,
     pub today_blocked: i64,
+    #[serde(default)]
+    pub last_30d_total_tokens: i64,
+    #[serde(default)]
+    pub last_30d_cost_usd: f64,
+    #[serde(default)]
+    pub last_30d_calls: i64,
+    #[serde(default)]
+    pub all_time_input_tokens: i64,
+    #[serde(default)]
+    pub all_time_output_tokens: i64,
+    #[serde(default)]
+    pub all_time_total_tokens: i64,
+    #[serde(default)]
+    pub all_time_cost_usd: f64,
+    #[serde(default)]
+    pub all_time_calls: i64,
+    #[serde(default)]
+    pub first_usage_at: Option<String>,
     pub total_memories: i64,
     pub total_projects: i64,
     pub pending_raw_events: i64,
@@ -281,6 +299,27 @@ pub struct UsageSummary {
     pub active_provider: String,
     pub active_model: String,
     pub embedding_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderBalanceView {
+    pub provider: String,
+    pub supported: bool,
+    pub source: Option<String>,
+    pub currency: String,
+    pub key_usage_total_usd: Option<f64>,
+    pub key_usage_daily_usd: Option<f64>,
+    pub key_usage_weekly_usd: Option<f64>,
+    pub key_usage_monthly_usd: Option<f64>,
+    pub limit_usd: Option<f64>,
+    pub limit_remaining_usd: Option<f64>,
+    pub limit_reset: Option<String>,
+    pub account_balance: Option<f64>,
+    pub granted_balance: Option<f64>,
+    pub topped_up_balance: Option<f64>,
+    pub is_available: Option<bool>,
+    pub note: Option<String>,
+    pub fetched_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,31 +391,40 @@ pub fn normalize_privacy_mode(raw: &str) -> &'static str {
     }
 }
 
-pub fn normalize_client(raw: Option<&str>) -> String {
-    let lower = raw
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+pub fn normalize_client_id(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
-        return "mcp".into();
+        return "mcp";
     }
     if lower == "claude" || lower.starts_with("claude-") || lower.starts_with("claude_") {
-        return "claude-code".into();
+        return "claude-code";
     }
     if lower == "codex" || lower.starts_with("codex-") || lower.starts_with("codex_") {
-        return "codex".into();
+        return "codex";
     }
     if lower == "antigravity"
         || lower.starts_with("antigravity-")
         || lower == "agy"
         || lower == "gemini"
     {
-        return "antigravity".into();
+        return "antigravity";
+    }
+    if lower == "opencode"
+        || lower.starts_with("opencode-")
+        || lower.starts_with("opencode_")
+        || lower.starts_with("opencode/")
+    {
+        return "opencode";
     }
     if lower == "ui" || lower == "user" {
-        return "ui".into();
+        return "ui";
     }
     // Unrecognised MCP callers (often a bare User-Agent such as go-http-client) share one bucket.
-    "mcp".into()
+    "mcp"
+}
+
+pub fn normalize_client(raw: Option<&str>) -> String {
+    raw.map(normalize_client_id).unwrap_or("mcp").into()
 }
 
 #[cfg(test)]
@@ -388,6 +436,8 @@ mod tests {
         assert_eq!(normalize_client(Some("codex-mcp-client")), "codex");
         assert_eq!(normalize_client(Some("antigravity-client")), "antigravity");
         assert_eq!(normalize_client(Some("claude-code/1.2.3")), "claude-code");
+        assert_eq!(normalize_client(Some("opencode/1.19.6")), "opencode");
+        assert_eq!(normalize_client(Some("OpenCode")), "opencode");
         assert_eq!(normalize_client(Some("Go-http-client/1.1")), "mcp");
         assert_eq!(normalize_client(Some("t3-code")), "mcp");
         assert_eq!(normalize_client(None), "mcp");

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -60,7 +61,7 @@ async function fetchBuffer(url) {
   return Buffer.from(await res.arrayBuffer());
 }
 
-function parseChecksum(sumsText, asset) {
+export function parseChecksum(sumsText, asset) {
   for (const line of sumsText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -70,6 +71,47 @@ function parseChecksum(sumsText, asset) {
     }
   }
   return null;
+}
+
+function parseSemver(raw) {
+  const cleaned = String(raw || '').trim().replace(/^v/i, '');
+  const [core, prerelease = ''] = cleaned.split('-', 2);
+  const parts = core.split('.');
+  if (parts.length !== 3 || !parts.every((p) => /^\d+$/.test(p))) {
+    return null;
+  }
+  return {
+    nums: parts.map((p) => Number.parseInt(p, 10)),
+    isStable: prerelease.length === 0,
+    prerelease,
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.nums[i] !== pb.nums[i]) {
+      return pa.nums[i] > pb.nums[i] ? 1 : -1;
+    }
+  }
+  if (pa.isStable === pb.isStable) {
+    if (pa.prerelease === pb.prerelease) return 0;
+    return pa.prerelease > pb.prerelease ? 1 : -1;
+  }
+  return pa.isStable ? 1 : -1;
+}
+
+export function shouldReuseInstalledBinary(installedVer, targetVer, explicitVersionEnv) {
+  const installed = String(installedVer || '').trim().replace(/^v/i, '');
+  const target = String(targetVer || '').trim().replace(/^v/i, '');
+  if (!installed || !target) return false;
+  if (explicitVersionEnv && String(explicitVersionEnv).trim()) {
+    return installed === target;
+  }
+  const cmp = compareSemver(installed, target);
+  return cmp !== null && cmp >= 0;
 }
 
 function resolveSystemBin(candidates) {
@@ -134,7 +176,7 @@ async function ensureBinary() {
   const { binDir, binPath, stampPath } = stableBinPaths();
   if (existsSync(binPath) && existsSync(stampPath)) {
     const installedVer = readFileSync(stampPath, 'utf8').trim();
-    if (installedVer === VERSION) {
+    if (shouldReuseInstalledBinary(installedVer, VERSION, process.env.OX1_MEMORY_VERSION)) {
       return binPath;
     }
   }
@@ -144,6 +186,8 @@ async function ensureBinary() {
   console.error(`Downloading 0x1-memory v${VERSION} (${asset})...`);
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'ox1-memory-'));
+  let stagedPath = null;
+  let stampTmp = null;
   try {
     const archiveBuf = await fetchBuffer(`${baseUrl}/${asset}`);
 
@@ -168,15 +212,45 @@ async function ensureBinary() {
       throw new Error(`Extracted archive did not contain ${BIN_NAME}`);
     }
 
-    mkdirSync(binDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    if (!IS_WIN) {
+      try {
+        chmodSync(binDir, 0o700);
+      } catch {
+        // Ignore chmod failure on unsupported filesystems.
+      }
+    }
     const wasUpgrade = existsSync(binPath);
-    const stagedPath = path.join(binDir, `${BIN_NAME}.tmp-${process.pid}`);
+    stagedPath = path.join(binDir, `${BIN_NAME}.tmp-${process.pid}`);
     writeFileSync(stagedPath, readFileSync(extracted));
     if (!IS_WIN) {
-      chmodSync(stagedPath, 0o755);
+      chmodSync(stagedPath, 0o700);
     }
-    renameSync(stagedPath, binPath);
-    writeFileSync(stampPath, `${VERSION}\n`);
+    try {
+      renameSync(stagedPath, binPath);
+    } catch (err) {
+      if (!IS_WIN) throw err;
+      const oldPath = `${binPath}.old`;
+      try {
+        rmSync(oldPath, { force: true });
+      } catch {
+        // Previous .old might still be held by an exiting process; continue swap attempt.
+      }
+      if (existsSync(binPath)) {
+        renameSync(binPath, oldPath);
+      }
+      renameSync(stagedPath, binPath);
+    }
+    stagedPath = null;
+
+    stampTmp = path.join(binDir, `.version.tmp-${process.pid}`);
+    writeFileSync(stampTmp, `${VERSION}\n`);
+    if (!IS_WIN) {
+      chmodSync(stampTmp, 0o600);
+    }
+    renameSync(stampTmp, stampPath);
+    stampTmp = null;
+
     console.error(`Installed native Rust binary to ${binPath}`);
     const subcmd = process.argv[2];
     if (wasUpgrade && subcmd && subcmd !== 'start' && subcmd !== 'restart') {
@@ -186,6 +260,12 @@ async function ensureBinary() {
     }
     return binPath;
   } finally {
+    if (stagedPath && existsSync(stagedPath)) {
+      rmSync(stagedPath, { force: true });
+    }
+    if (stampTmp && existsSync(stampTmp)) {
+      rmSync(stampTmp, { force: true });
+    }
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
@@ -202,6 +282,11 @@ async function main() {
     });
   }
 
+  child.on('error', (err) => {
+    console.error(`0x1-ai-memory failed to launch native binary: ${err.message}`);
+    process.exit(1);
+  });
+
   child.on('exit', (code, signal) => {
     if (signal) {
       process.kill(process.pid, signal);
@@ -211,7 +296,18 @@ async function main() {
   });
 }
 
-main().catch((err) => {
-  console.error(`0x1-ai-memory launcher error: ${err.message}`);
-  process.exit(1);
-});
+const isDirectExecution = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+
+if (process.env.OX1_MEMORY_NPM_TEST !== '1' && isDirectExecution) {
+  main().catch((err) => {
+    console.error(`0x1-ai-memory launcher error: ${err.message}`);
+    process.exit(1);
+  });
+}

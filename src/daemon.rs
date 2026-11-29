@@ -312,11 +312,11 @@ impl AutoStartManager {
 pub struct DaemonHealth {
     pub ok: bool,
     pub version: Option<String>,
-    pub port: Option<u16>,
 }
 
 pub async fn fetch_daemon_health(port: u16) -> Option<DaemonHealth> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(400))
         .build()
         .ok()?;
@@ -344,6 +344,7 @@ pub fn daemon_needs_upgrade(running_version: Option<&str>, current_version: &str
 
 pub async fn fetch_onboarding_completed(port: u16) -> Option<bool> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(500))
         .build()
         .ok()?;
@@ -364,6 +365,13 @@ pub async fn spawn_background(paths: &AppPaths, bin_path: &Path, port: u16) -> R
     tokio::fs::create_dir_all(&paths.data_dir).await?;
     tokio::fs::create_dir_all(&paths.backups_dir).await?;
     tokio::fs::create_dir_all(&paths.models_dir).await?;
+    // Cap daemon.log size across long uptimes by keeping a single 10 MiB archive rotation.
+    if let Ok(meta) = tokio::fs::metadata(&paths.log_path).await
+        && meta.len() > 10 * 1024 * 1024
+    {
+        let rotated = paths.log_path.with_extension("log.1");
+        let _ = tokio::fs::rename(&paths.log_path, rotated).await;
+    }
     let stdout_file = tokio::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -438,6 +446,7 @@ pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
     if daemon_is_healthy(port).await {
         stopped_any = true;
         if let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()
         {
@@ -459,7 +468,7 @@ pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
         && let Some((pid, pid_port)) = parse_pid_entry(&raw_pid)
         && pid_port == port
     {
-        if signal_pid_terminate(pid) {
+        if is_ox1_memory_pid(pid).await && signal_pid_terminate(pid) {
             stopped_any = true;
             for _ in 0..20 {
                 if !daemon_is_healthy(port).await {
@@ -475,15 +484,10 @@ pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
 }
 
 async fn read_log_tail_async(log_path: &Path, lines: usize) -> Result<String> {
-    match tokio::fs::read_to_string(log_path).await {
-        Ok(content) => {
-            let all: Vec<&str> = content.lines().collect();
-            let start = all.len().saturating_sub(lines);
-            Ok(all[start..].join("\n"))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(err) => Err(err.into()),
-    }
+    let path = log_path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_log_tail(&path, lines))
+        .await
+        .context("Failed to read daemon log tail")?
 }
 
 pub fn format_pid_entry(pid: u32, port: u16) -> String {
@@ -504,13 +508,58 @@ pub fn parse_pid_entry(raw: &str) -> Option<(u32, u16)> {
 }
 
 pub fn read_log_tail(log_path: &Path, lines: usize) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     if !log_path.exists() {
         return Ok(String::new());
     }
-    let content = std::fs::read_to_string(log_path)?;
-    let all: Vec<&str> = content.lines().collect();
+    let mut file = std::fs::File::open(log_path)?;
+    let len = file.metadata()?.len();
+    let tail_window = 64 * 1024;
+    let start_pos = len.saturating_sub(tail_window);
+    file.seek(SeekFrom::Start(start_pos))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = if start_pos > 0 {
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+    } else {
+        &text
+    };
+    let all: Vec<&str> = body.lines().collect();
     let start = all.len().saturating_sub(lines);
     Ok(all[start..].join("\n"))
+}
+
+async fn is_ox1_memory_pid(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        tokio::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                let name = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                name.contains("0x1-memory")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        tokio::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                let name = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                name.contains("0x1-memory")
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn signal_pid_terminate(pid: u32) -> bool {

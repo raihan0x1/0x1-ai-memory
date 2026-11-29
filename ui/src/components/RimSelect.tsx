@@ -137,6 +137,11 @@ export function RimSelect({
     };
   }, [open, closeMenu, reposition]);
 
+  useEffect(() => {
+    const typeahead = typeaheadRef.current;
+    return () => window.clearTimeout(typeahead.timer as number);
+  }, []);
+
   // Keep active option visible inside menu scroll container
   useEffect(() => {
     if (!open) return;

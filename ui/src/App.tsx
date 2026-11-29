@@ -129,6 +129,7 @@ export function App() {
   const [sseMemoryTick, setSseMemoryTick] = useState(0);
   const [sseSessionTick, setSseSessionTick] = useState(0);
   const [sseTailTick, setSseTailTick] = useState(0);
+  const [sseUsageTick, setSseUsageTick] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
@@ -146,6 +147,14 @@ export function App() {
 
   const setTab = useCallback(
     (next: Tab, replace = false, queryParams?: Record<string, string>) => {
+      if (!replace && !queryParams) {
+        const currentUrl = new URL(window.location.href);
+        const currentPathTab = currentUrl.pathname.replace(/^\/+|\/+$/g, '') || 'stream';
+        if (currentPathTab === next && !currentUrl.search) {
+          setTabState(next);
+          return;
+        }
+      }
       setTabState(next);
       const url = new URL(window.location.href);
       url.pathname = next === 'stream' ? '/' : `/${next}`;
@@ -273,6 +282,7 @@ export function App() {
       setSseMemoryTick((t) => t + 1);
       setSseSessionTick((t) => t + 1);
       setSseTailTick((t) => t + 1);
+      setSseUsageTick((t) => t + 1);
     };
     const onVisibility = () => {
       if (stale) resync();
@@ -319,6 +329,7 @@ export function App() {
           setSseTailTick((t) => t + 1);
         }
         if (memoryKind || kind === 'usage_recorded' || isDistillResult) {
+          setSseUsageTick((t) => t + 1);
           debounce('summary', () => {
             api.summary().then(setSummary, () => undefined);
           });
@@ -664,6 +675,7 @@ export function App() {
           <div hidden={tab !== 'engine'}>
             <EnginePage
               active={tab === 'engine'}
+              sseUsageTick={sseUsageTick}
               summary={summary}
               daemon={daemon}
               daemonLoading={loading}

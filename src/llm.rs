@@ -1,7 +1,8 @@
 use crate::config::{ProviderHttp, Settings};
-use crate::models::{MemoryHit, RawEvent};
+use crate::models::{MemoryHit, ProviderBalanceView, RawEvent};
 use crate::scrub::{redact_secrets, truncate_head_tail};
 use anyhow::{Context, Result, bail};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
@@ -251,7 +252,11 @@ impl MemoryLlmClient {
         let output_tokens = v["usage"]["completion_tokens"].as_i64().unwrap_or(0).max(0);
         let reported_cost = v["usage"]["cost"].as_f64().filter(|cost| *cost >= 0.0);
         let cost_usd = reported_cost.unwrap_or_else(|| {
-            estimate_cost_usd(&settings.provider, &model, input_tokens, output_tokens)
+            if settings.is_local_base_url() {
+                0.0
+            } else {
+                estimate_cost_usd(&settings.provider, &model, input_tokens, output_tokens)
+            }
         });
 
         Ok(RawCompletion {
@@ -320,7 +325,11 @@ impl MemoryLlmClient {
             .as_i64()
             .unwrap_or(0)
             .max(0);
-        let cost_usd = estimate_cost_usd("gemini", &model, input_tokens, output_tokens);
+        let cost_usd = if settings.is_local_base_url() {
+            0.0
+        } else {
+            estimate_cost_usd("gemini", &model, input_tokens, output_tokens)
+        };
 
         Ok(RawCompletion {
             text,
@@ -339,7 +348,8 @@ impl MemoryLlmClient {
     ) -> Result<RawCompletion> {
         let combined = format!("{system_prompt}\n\n{user_prompt}");
         let mut cmd = Command::new("claude");
-        cmd.env("OX1_MEMORY_INTERNAL", "1")
+        cmd.kill_on_drop(true)
+            .env("OX1_MEMORY_INTERNAL", "1")
             .arg("-p")
             .arg(&combined)
             .arg("--output-format")
@@ -390,7 +400,8 @@ impl MemoryLlmClient {
     ) -> Result<RawCompletion> {
         let combined = format!("{system_prompt}\n\n{user_prompt}");
         let mut cmd = Command::new("codex");
-        cmd.env("OX1_MEMORY_INTERNAL", "1")
+        cmd.kill_on_drop(true)
+            .env("OX1_MEMORY_INTERNAL", "1")
             .arg("exec")
             .arg(&combined)
             .arg("--ephemeral")
@@ -432,7 +443,8 @@ impl MemoryLlmClient {
     ) -> Result<RawCompletion> {
         let combined = format!("{system_prompt}\n\n{user_prompt}");
         let mut cmd = Command::new("agy");
-        cmd.env("OX1_MEMORY_INTERNAL", "1")
+        cmd.kill_on_drop(true)
+            .env("OX1_MEMORY_INTERNAL", "1")
             .arg("-p")
             .arg(&combined)
             .arg("--output-format")
@@ -460,6 +472,189 @@ impl MemoryLlmClient {
             cost_usd: 0.0,
         })
     }
+
+    /// Fetches provider key spend / credit balance when the active provider exposes a standard-key API.
+    pub async fn fetch_provider_balance(&self, settings: &Settings) -> ProviderBalanceView {
+        let fetched_at = Utc::now().to_rfc3339();
+        let mut out = ProviderBalanceView {
+            provider: settings.provider.clone(),
+            supported: false,
+            source: None,
+            currency: "USD".into(),
+            key_usage_total_usd: None,
+            key_usage_daily_usd: None,
+            key_usage_weekly_usd: None,
+            key_usage_monthly_usd: None,
+            limit_usd: None,
+            limit_remaining_usd: None,
+            limit_reset: None,
+            account_balance: None,
+            granted_balance: None,
+            topped_up_balance: None,
+            is_available: None,
+            note: None,
+            fetched_at,
+        };
+
+        if settings.provider == "openrouter" {
+            out.supported = true;
+            out.source = Some("openrouter_key".into());
+            let Some(key) = settings.resolve_api_key() else {
+                out.note = Some("Add an OpenRouter API key to view key spend and limits.".into());
+                return out;
+            };
+            let url = format!("{}/key", settings.effective_base_url());
+            return self
+                .read_openrouter_key_balance(settings, &key, &url, out)
+                .await;
+        }
+
+        if let Some(ds_url) = deepseek_balance_url(settings) {
+            out.supported = true;
+            out.source = Some("deepseek_balance".into());
+            let Some(key) = settings.resolve_api_key() else {
+                out.note = Some("Add a DeepSeek API key to view account balance.".into());
+                return out;
+            };
+            return self
+                .read_deepseek_balance(settings, &key, &ds_url, out)
+                .await;
+        }
+
+        out.note = Some(match settings.provider.as_str() {
+            "none" | "ollama" => "Local/disabled distillation mode incurs $0 provider charges.".into(),
+            _ if settings.is_local_base_url() => {
+                "Local endpoints do not expose remote billing balances ($0 estimate).".into()
+            }
+            _ => "Remote balance lookup is only supported for OpenRouter and Direct DeepSeek keys; local usage ledger totals still track all calls.".into(),
+        });
+        out
+    }
+
+    async fn read_openrouter_key_balance(
+        &self,
+        settings: &Settings,
+        api_key: &str,
+        url: &str,
+        mut out: ProviderBalanceView,
+    ) -> ProviderBalanceView {
+        let Ok(resp) = self
+            .http
+            .for_settings(settings)
+            .get(url)
+            .bearer_auth(api_key)
+            .send()
+            .await
+        else {
+            out.note = Some("Could not reach OpenRouter `/api/v1/key`.".into());
+            return out;
+        };
+        if !resp.status().is_success() {
+            out.note = Some(format!(
+                "OpenRouter `/api/v1/key` returned HTTP {}.",
+                resp.status()
+            ));
+            return out;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            out.note = Some("Invalid JSON from OpenRouter `/api/v1/key`.".into());
+            return out;
+        };
+        let data = &v["data"];
+        out.key_usage_total_usd = data["usage"].as_f64();
+        out.key_usage_daily_usd = data["usage_daily"].as_f64();
+        out.key_usage_weekly_usd = data["usage_weekly"].as_f64();
+        out.key_usage_monthly_usd = data["usage_monthly"].as_f64();
+        out.limit_usd = data["limit"].as_f64();
+        out.limit_remaining_usd = data["limit_remaining"].as_f64();
+        out.limit_reset = data["limit_reset"].as_str().map(ToOwned::to_owned);
+        if out.limit_remaining_usd.is_none() {
+            out.note = Some(
+                "No per-key credit limit is configured in OpenRouter (account wallet balance requires a Management Key)."
+                    .into(),
+            );
+        }
+        out
+    }
+
+    async fn read_deepseek_balance(
+        &self,
+        settings: &Settings,
+        api_key: &str,
+        url: &str,
+        mut out: ProviderBalanceView,
+    ) -> ProviderBalanceView {
+        let Ok(resp) = self
+            .http
+            .for_settings(settings)
+            .get(url)
+            .bearer_auth(api_key)
+            .send()
+            .await
+        else {
+            out.note = Some("Could not reach DeepSeek `/user/balance`.".into());
+            return out;
+        };
+        if !resp.status().is_success() {
+            out.note = Some(format!(
+                "DeepSeek `/user/balance` returned HTTP {}.",
+                resp.status()
+            ));
+            return out;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            out.note = Some("Invalid JSON from DeepSeek `/user/balance`.".into());
+            return out;
+        };
+        out.is_available = v["is_available"].as_bool();
+        if let Some(infos) = v["balance_infos"].as_array()
+            && let Some(chosen) = infos
+                .iter()
+                .find(|i| i["currency"].as_str() == Some("USD"))
+                .or_else(|| infos.first())
+        {
+            if let Some(curr) = chosen["currency"].as_str() {
+                out.currency = curr.to_string();
+            }
+            out.account_balance = chosen["total_balance"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| chosen["total_balance"].as_f64());
+            out.granted_balance = chosen["granted_balance"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| chosen["granted_balance"].as_f64());
+            out.topped_up_balance = chosen["topped_up_balance"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| chosen["topped_up_balance"].as_f64());
+        }
+        out
+    }
+}
+
+fn deepseek_balance_url(settings: &Settings) -> Option<String> {
+    if settings.provider != "openai_compatible" && settings.provider != "deepseek" {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&settings.effective_base_url()).ok()?;
+    let host = parsed.host_str()?;
+    if host == "api.deepseek.com"
+        || host.ends_with(".deepseek.com")
+        || parsed.path().starts_with("/deepseek-mock")
+    {
+        let origin = parsed.origin().ascii_serialization();
+        let prefix = parsed
+            .path()
+            .strip_suffix("/v1")
+            .unwrap_or(parsed.path())
+            .trim_end_matches('/');
+        if prefix.is_empty() {
+            return Some(format!("{origin}/user/balance"));
+        }
+        return Some(format!("{origin}{prefix}/user/balance"));
+    }
+    None
 }
 
 struct RawCompletion {

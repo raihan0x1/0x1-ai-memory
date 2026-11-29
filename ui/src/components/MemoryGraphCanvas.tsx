@@ -126,6 +126,8 @@ function nodeColor(node: GraphNode, colorBy: ColorBy, palette: GraphPalette): st
         return palette.success;
       case 'antigravity':
         return palette.accent2;
+      case 'opencode':
+        return palette.purple;
       case 'mcp':
         return palette.warn;
       case 'ui':
@@ -631,6 +633,47 @@ export function MemoryGraphCanvas({
     drawRef.current();
   }
 
+  const zoomByRef = useRef(zoomBy);
+  zoomByRef.current = zoomBy;
+  const hasCanvas = !error && !loading && filteredData.nodes.length > 0;
+
+  useEffect(() => {
+    if (!hasCanvas) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      zoomByRef.current(e.deltaY < 0 ? 1.12 : 0.89, e.clientX, e.clientY);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [hasCanvas]);
+
+  function endDrag(target?: HTMLCanvasElement | null, pointerId?: number, allowSelect = false) {
+    const ds = dragStateRef.current;
+    if (ds.mode === 'node' && ds.node) {
+      ds.node.fx = null;
+      ds.node.fy = null;
+      simRef.current?.alphaTarget(0);
+      if (allowSelect && !ds.moved) {
+        onSelectNode(ds.node.id);
+      }
+    }
+    dragStateRef.current = {
+      mode: 'none',
+      node: null,
+      startX: 0,
+      startY: 0,
+      lastX: 0,
+      lastY: 0,
+      moved: false,
+    };
+    setIsDragging(false);
+    if (target && pointerId !== undefined && target.hasPointerCapture(pointerId)) {
+      target.releasePointerCapture(pointerId);
+    }
+  }
+
   function resetView() {
     const stage = stageRef.current;
     if (!stage) return;
@@ -682,6 +725,7 @@ export function MemoryGraphCanvas({
           ['claude-code', 'var(--color-accent)'],
           ['codex', 'var(--color-success)'],
           ['antigravity', 'var(--color-accent-2)'],
+          ['opencode', 'var(--color-purple)'],
           ['mcp', 'var(--color-warn)'],
           ['ui', 'var(--color-ink-2)'],
         ]
@@ -832,10 +876,6 @@ export function MemoryGraphCanvas({
             className={`graph-canvas${isDragging ? ' graph-canvas--dragging' : ''}`}
             onKeyDown={handleCanvasKeyDown}
             onBlur={() => setFocusedNodeId(null)}
-            onWheel={(e) => {
-              e.preventDefault();
-              zoomBy(e.deltaY < 0 ? 1.12 : 0.89, e.clientX, e.clientY);
-            }}
             onPointerDown={(e) => {
               const { wx, wy } = screenToWorld(e.clientX, e.clientY);
               const hit = findNodeAt(wx, wy);
@@ -903,30 +943,9 @@ export function MemoryGraphCanvas({
                 drawRef.current();
               }
             }}
-            onPointerUp={(e) => {
-              const ds = dragStateRef.current;
-              if (ds.mode === 'node' && ds.node) {
-                ds.node.fx = null;
-                ds.node.fy = null;
-                simRef.current?.alphaTarget(0);
-                if (!ds.moved) {
-                  onSelectNode(ds.node.id);
-                }
-              }
-              dragStateRef.current = {
-                mode: 'none',
-                node: null,
-                startX: 0,
-                startY: 0,
-                lastX: 0,
-                lastY: 0,
-                moved: false,
-              };
-              setIsDragging(false);
-              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                e.currentTarget.releasePointerCapture(e.pointerId);
-              }
-            }}
+            onPointerUp={(e) => endDrag(e.currentTarget, e.pointerId, true)}
+            onPointerCancel={(e) => endDrag(e.currentTarget, e.pointerId, false)}
+            onLostPointerCapture={(e) => endDrag(e.currentTarget, e.pointerId, false)}
           />
 
           <div className="visually-hidden" role="status">

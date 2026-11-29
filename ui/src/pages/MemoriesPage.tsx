@@ -46,6 +46,7 @@ const CLIENT_OPTIONS = [
   { value: 'claude-code', label: 'Claude Code' },
   { value: 'codex', label: 'Codex' },
   { value: 'antigravity', label: 'Antigravity' },
+  { value: 'opencode', label: 'OpenCode' },
   { value: 'mcp', label: 'MCP' },
   { value: 'ui', label: 'Manual UI' },
 ];
@@ -467,7 +468,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
       ) : null}
 
       {hasFilters || topTags.length > 0 ? (
-        <div className="facet-bar memories-facets" data-active-facet={Boolean(tagFilter || fileFilter)}>
+        <div className="facet-bar memories-facets" data-active-facet={hasFilters}>
           {tagFilter ? (
             <button
               type="button"

@@ -9,6 +9,7 @@
   --color-claude: var(--color-accent);
   --color-codex: var(--color-success);
   --color-agy: var(--color-accent-2);
+  --color-opencode: var(--color-purple);
   --control-height: 36px;
 }
 
@@ -558,6 +559,11 @@ button.metric-cell:hover {
   border-color: color-mix(in oklab, var(--color-agy) 55%, var(--color-rule));
 }
 
+.tag.opencode {
+  color: var(--color-opencode);
+  border-color: color-mix(in oklab, var(--color-opencode) 55%, var(--color-rule));
+}
+
 .tag.ok {
   color: var(--color-success);
   border-color: color-mix(in oklab, var(--color-success) 55%, var(--color-rule));
@@ -1005,10 +1011,42 @@ button.metric-cell:hover {
 .engine-usage-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--rule-hair);
+  background: var(--color-rule-2);
   margin: 0;
 }
 
-.engine-usage-grid dd {
+.engine-usage-grid dd,
+.engine-balance-grid dd {
+  margin: 0;
+}
+
+.engine-balance-band {
+  border-top: var(--rule-hair) solid var(--color-rule);
+}
+
+.engine-balance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  border-bottom: var(--rule-hair) solid var(--color-rule-2);
+  background: var(--color-paper-3);
+}
+
+.engine-balance-title {
+  font-size: var(--text-sm);
+  font-weight: var(--display-weight);
+  color: var(--color-ink);
+  margin: 0;
+}
+
+.engine-balance-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--rule-hair);
+  background: var(--color-rule-2);
   margin: 0;
 }
 
@@ -1232,6 +1270,7 @@ dialog::backdrop {
   .metrics-strip,
   .metrics-strip--4,
   .engine-usage-grid,
+  .engine-balance-grid,
   .grid-2 {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1439,11 +1478,17 @@ dialog::backdrop {
   }
 }
 
-/* Connections Grid & Card Bottom Alignment */
+/* Connections Grid (balanced 2x2 for 4 first-class clients) & Card Bottom Alignment */
 .connections-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-md);
+}
+
+@media (max-width: 52rem) {
+  .connections-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .connections-grid .panel {

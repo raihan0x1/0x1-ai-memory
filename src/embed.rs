@@ -37,14 +37,14 @@ impl Embedder {
     /// Triggers background download/load of the quantized 384-dim ONNX model without blocking startup.
     pub fn warm_local_async(&self) {
         if cfg!(test) || std::env::var_os("OX1_MEMORY_DISABLE_ONNX").is_some() {
-            let mut state = self.local_state.lock().unwrap();
+            let mut state = self.local_state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(*state, LocalModelState::Idle) {
                 *state = LocalModelState::Failed("disabled (offline/test mode)".into());
             }
             return;
         }
         let should_start = {
-            let mut state = self.local_state.lock().unwrap();
+            let mut state = self.local_state.lock().unwrap_or_else(|e| e.into_inner());
             match *state {
                 LocalModelState::Idle => {
                     *state = LocalModelState::Loading;
@@ -67,14 +67,15 @@ impl Embedder {
                 .with_show_download_progress(false);
             match TextEmbedding::try_new(opts) {
                 Ok(model) => {
-                    *local_model.lock().unwrap() = Some(model);
-                    *local_state.lock().unwrap() = LocalModelState::Ready;
+                    *local_model.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
+                    *local_state.lock().unwrap_or_else(|e| e.into_inner()) = LocalModelState::Ready;
                     tracing::info!("Local ONNX embedder ready (AllMiniLML6V2Q, 384-dim)");
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     tracing::warn!(error = %msg, "Local ONNX embedder unavailable; falling back to FTS5");
-                    *local_state.lock().unwrap() = LocalModelState::Failed(msg);
+                    *local_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        LocalModelState::Failed(msg);
                 }
             }
         });
@@ -84,7 +85,7 @@ impl Embedder {
         match settings.embedding_mode.as_str() {
             "fts_only" => "fts_only".into(),
             "api" => format!("api ({})", settings.embedding_model),
-            _ => match &*self.local_state.lock().unwrap() {
+            _ => match &*self.local_state.lock().unwrap_or_else(|e| e.into_inner()) {
                 LocalModelState::Idle => "idle (lazy local_onnx)".into(),
                 LocalModelState::Loading => "loading local_onnx (~25MB)...".into(),
                 LocalModelState::Ready => "ready (local_onnx 384d)".into(),
@@ -175,7 +176,11 @@ impl Embedder {
                 }
             }
             _ => {
-                let state = self.local_state.lock().unwrap().clone();
+                let state = self
+                    .local_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 match state {
                     LocalModelState::Idle => {
                         self.warm_local_async();
@@ -184,9 +189,14 @@ impl Embedder {
                     LocalModelState::Loading | LocalModelState::Failed(_) => None,
                     LocalModelState::Ready => {
                         let model_arc = self.local_model.clone();
+                        let state_arc = self.local_state.clone();
                         let input = trimmed.chars().take(2000).collect::<String>();
                         tokio::task::spawn_blocking(move || {
-                            let mut guard = model_arc.lock().unwrap();
+                            let Ok(mut guard) = model_arc.lock() else {
+                                *state_arc.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    LocalModelState::Failed("embedder mutex poisoned".into());
+                                return None;
+                            };
                             let model = guard.as_mut()?;
                             let mut res = model.embed(vec![input], None).ok()?;
                             let vec = res.pop()?;
@@ -251,7 +261,9 @@ impl Embedder {
                 .iter()
                 .filter_map(|v| v.as_f64().map(|f| f as f32))
                 .collect();
-            return Ok((fit_to_dim(&raw, EMBEDDING_DIM), est_tokens));
+            let vec = fit_to_dim(&raw, EMBEDDING_DIM)
+                .context("Gemini embedding response was empty or all-zero")?;
+            return Ok((vec, est_tokens));
         }
 
         let url = format!("{base}/embeddings");
@@ -290,22 +302,28 @@ impl Embedder {
             .iter()
             .filter_map(|v| v.as_f64().map(|f| f as f32))
             .collect();
-        Ok((fit_to_dim(&raw, EMBEDDING_DIM), tokens))
+        let vec = fit_to_dim(&raw, EMBEDDING_DIM)
+            .context("Embedding API returned an empty or zero vector")?;
+        Ok((vec, tokens))
     }
 }
 
 /// Fits an arbitrary vector to 384 dims via Matryoshka slice/zero-pad + L2 normalization.
-fn fit_to_dim(raw: &[f32], dim: usize) -> Vec<f32> {
+fn fit_to_dim(raw: &[f32], dim: usize) -> Option<Vec<f32>> {
+    if raw.is_empty() || raw.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
     let mut out = vec![0.0f32; dim];
     let n = raw.len().min(dim);
     out[..n].copy_from_slice(&raw[..n]);
     let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm > 1e-9 {
-        for x in &mut out {
-            *x /= norm;
-        }
+    if norm <= 1e-9 {
+        return None;
     }
-    out
+    for x in &mut out {
+        *x /= norm;
+    }
+    Some(out)
 }
 
 fn truncate_err(s: &str) -> String {
@@ -325,5 +343,18 @@ mod tests {
             *embedder.local_state.lock().unwrap(),
             LocalModelState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn fit_to_dim_rejects_empty_zero_and_non_finite_vectors() {
+        assert!(fit_to_dim(&[], EMBEDDING_DIM).is_none());
+        assert!(fit_to_dim(&[0.0, 0.0, 0.0], EMBEDDING_DIM).is_none());
+        assert!(fit_to_dim(&[1.0, f32::NAN], EMBEDDING_DIM).is_none());
+        assert!(fit_to_dim(&[1.0, f32::INFINITY], EMBEDDING_DIM).is_none());
+
+        let normed = fit_to_dim(&[3.0, 4.0], EMBEDDING_DIM).unwrap();
+        assert_eq!(normed.len(), EMBEDDING_DIM);
+        let norm: f32 = normed.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
     }
 }

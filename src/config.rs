@@ -44,6 +44,14 @@ impl AppPaths {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.backups_dir)?;
         std::fs::create_dir_all(&self.models_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.data_dir, std::fs::Permissions::from_mode(0o700));
+            let _ =
+                std::fs::set_permissions(&self.backups_dir, std::fs::Permissions::from_mode(0o700));
+        }
         Ok(())
     }
 }
@@ -56,11 +64,44 @@ pub fn ensure_parent_dir(path: &Path) -> Result<()> {
 }
 
 pub fn write_atomic_file(path: &Path, content: &str) -> Result<()> {
-    ensure_parent_dir(path)?;
-    let tmp = path.with_extension("ox1-tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    use std::io::Write;
+
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    ensure_parent_dir(&target)?;
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = target.with_file_name(format!(
+        ".{fname}.ox1-tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(perms) = existing_perms {
+            std::fs::set_permissions(&tmp, perms)?;
+        }
+        std::fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,20 +287,6 @@ impl Settings {
             .filter(|v| !v.trim().is_empty())
     }
 
-    pub fn is_cli_provider(&self) -> bool {
-        matches!(
-            self.provider.as_str(),
-            "cli_claude" | "cli_codex" | "cli_agy"
-        )
-    }
-
-    pub fn is_external_api(&self) -> bool {
-        matches!(
-            self.provider.as_str(),
-            "openrouter" | "gemini" | "openai_compatible"
-        )
-    }
-
     /// True if dispatching to the active provider sends data off-machine (APIs or CLI tools).
     pub fn is_external_destination(&self) -> bool {
         match self.provider.as_str() {
@@ -272,6 +299,8 @@ impl Settings {
     pub fn is_local_base_url(&self) -> bool {
         reqwest::Url::parse(&self.effective_base_url()).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
                 && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
         })
     }
@@ -381,8 +410,16 @@ impl Settings {
         if let Some(v) = patch.daily_token_cap {
             self.daily_token_cap = if v == 0 { 0 } else { v.max(1_000) };
         }
-        if let Some(v) = patch.daily_cost_cap_usd {
-            self.daily_cost_cap_usd = v.max(0.0);
+        if let Some(v) = patch.daily_cost_cap_usd
+            && v.is_finite()
+        {
+            self.daily_cost_cap_usd = if v == 0.0 {
+                0.0
+            } else if v < 0.0 {
+                0.50
+            } else {
+                v
+            };
         }
         if let Some(v) = patch.session_start_token_budget {
             self.session_start_token_budget = v.clamp(100, 2_000);
@@ -452,19 +489,44 @@ fn provider_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn parse_localhost_endpoint(raw: &str, expect_origin: bool) -> Option<(reqwest::Url, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if expect_origin {
+        return None;
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url = reqwest::Url::parse(&normalized).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return None;
+    }
+    if expect_origin && (url.path() != "/" || url.query().is_some() || url.fragment().is_some()) {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some((url, port))
+}
+
 pub fn is_localhost_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    let without_scheme = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or(&lower);
-    let host = without_scheme.split('/').next().unwrap_or("");
-    host == "127.0.0.1"
-        || host.starts_with("127.0.0.1:")
-        || host == "localhost"
-        || host.starts_with("localhost:")
-        || host == "[::1]"
-        || host.starts_with("[::1]:")
+    parse_localhost_endpoint(url, false).is_some()
+}
+
+pub fn is_allowed_localhost_origin(origin: &str, allowed_port: u16) -> bool {
+    let Some((_, port)) = parse_localhost_endpoint(origin, true) else {
+        return false;
+    };
+    port == allowed_port || (cfg!(debug_assertions) && port == 5173)
 }
 
 #[cfg(test)]
@@ -602,5 +664,38 @@ mod tests {
         assert!(roundtrip.redacted().onboarding_completed);
         assert!(!roundtrip.auto_update_check);
         assert!(!roundtrip.redacted().auto_update_check);
+    }
+
+    #[test]
+    fn localhost_and_origin_guards_reject_spoofed_hosts_and_cross_ports() {
+        assert!(is_localhost_url("127.0.0.1:10101"));
+        assert!(is_localhost_url("localhost:5173"));
+        assert!(is_localhost_url("[::1]:10101"));
+        assert!(!is_localhost_url("localhost.evil.com:10101"));
+        assert!(!is_localhost_url("http://127.0.0.1@evil.example:10101"));
+        assert!(!is_localhost_url("http://127.0.0.1.nip.io:10101"));
+
+        assert!(is_allowed_localhost_origin("http://127.0.0.1:10101", 10101));
+        assert!(is_allowed_localhost_origin("http://localhost:10101", 10101));
+        assert!(is_allowed_localhost_origin("http://[::1]:10101", 10101));
+        assert!(!is_allowed_localhost_origin("http://127.0.0.1:9999", 10101));
+        assert!(!is_allowed_localhost_origin(
+            "http://localhost.evil.com:10101",
+            10101
+        ));
+        assert!(!is_allowed_localhost_origin("https://evil.example", 10101));
+    }
+
+    #[test]
+    fn negative_daily_cost_cap_clamps_to_default_while_zero_stays_unlimited() {
+        let mut s = Settings::default();
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({ "daily_cost_cap_usd": -2.5 })).unwrap(),
+        );
+        assert_eq!(s.daily_cost_cap_usd, 0.50);
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({ "daily_cost_cap_usd": 0.0 })).unwrap(),
+        );
+        assert_eq!(s.daily_cost_cap_usd, 0.0);
     }
 }
