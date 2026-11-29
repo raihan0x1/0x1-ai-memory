@@ -1,4 +1,8 @@
-use crate::config::{SettingsPatch, is_allowed_localhost_origin, is_localhost_url};
+use crate::backup::{
+    ExportFormat, ExportOptions, ImportOptions, create_backup, export_portable_bundle,
+    import_portable_bundle, list_backups, parse_portable_payload, serialize_bundle,
+};
+use crate::config::{AppPaths, SettingsPatch, is_allowed_localhost_origin, is_localhost_url};
 use crate::connectors::ConnectorManager;
 use crate::daemon::AutoStartManager;
 use crate::db::MemoryDb;
@@ -10,11 +14,15 @@ use crate::mcp::handle_rpc;
 use crate::models::{
     NewMemoryInput, ProviderBalanceView, SearchFilter, StreamEvent, UpdateMemoryInput,
 };
+use crate::sync::{
+    SyncConfigPatch, SyncRunOptions, generate_age_key, import_age_key, inspect_sync_status,
+    load_sync_config, run_sync, update_sync_config, verify_vault,
+};
 use crate::updater::UpdateManager;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{
@@ -28,6 +36,7 @@ use futures_util::Stream;
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
@@ -56,6 +65,7 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub hook_state: HookState,
     pub balance_cache: BalanceCache,
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub port: u16,
     pub data_dir: PathBuf,
     pub log_path: PathBuf,
@@ -152,6 +162,22 @@ pub fn build_router(state: AppState) -> Router {
             "/api/updates/fetch-whats-new",
             post(api_updates_fetch_whats_new),
         )
+        // Local backups, portable export/import, and cross-device sync (localhost-guarded)
+        .route(
+            "/api/backups",
+            get(api_list_backups).post(api_create_backup),
+        )
+        .route("/api/export", get(api_export_bundle))
+        .route(
+            "/api/import",
+            post(api_import_bundle).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
+        .route("/api/sync/status", get(api_sync_status))
+        .route("/api/sync/config", post(api_sync_config))
+        .route("/api/sync/run", post(api_sync_run))
+        .route("/api/sync/verify", post(api_sync_verify))
+        .route("/api/sync/key/generate", post(api_sync_key_generate))
+        .route("/api/sync/key/import", post(api_sync_key_import))
         // Embedded React SPA fallback
         .fallback(static_ui_handler)
         .layer(middleware::from_fn_with_state(
@@ -934,6 +960,349 @@ async fn static_ui_handler(uri: Uri) -> Response {
     (StatusCode::NOT_FOUND, "UI assets not built").into_response()
 }
 
+fn bad_request(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, e.to_string())
+}
+
 fn internal_err(e: anyhow::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+#[derive(Deserialize, Default)]
+struct CreateBackupBody {
+    keep: Option<usize>,
+    kind: Option<String>,
+}
+
+async fn api_list_backups(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let backups_dir = AppPaths::from_dir(st.data_dir.clone()).backups_dir;
+    let backups_dir_c = backups_dir.clone();
+    let backups = tokio::task::spawn_blocking(move || list_backups(&backups_dir_c))
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map_err(internal_err)?;
+    Ok(Json(json!({
+        "backups_dir": backups_dir.display().to_string(),
+        "backups": backups
+    })))
+}
+
+async fn api_create_backup(
+    State(st): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let req_body: CreateBackupBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateBackupBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| bad_request(format!("Invalid backup request JSON: {e}")))?
+    };
+    let keep = req_body.keep.unwrap_or(10).clamp(1, 100);
+    let kind = req_body.kind.unwrap_or_else(|| "manual".into());
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let db = st.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        create_backup(&db, &paths.backups_dir, None, &kind, keep)
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(internal_err)?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+struct ExportQuery {
+    project_id: Option<String>,
+    format: Option<String>,
+    include_recall_stats: Option<bool>,
+    include_tombstones: Option<bool>,
+    include_local_only: Option<bool>,
+}
+
+async fn api_export_bundle(
+    State(st): State<AppState>,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let fmt = ExportFormat::parse(q.format.as_deref(), None).map_err(bad_request)?;
+    let opts = ExportOptions {
+        project_id: q.project_id.filter(|s| !s.trim().is_empty()),
+        include_recall_stats: q.include_recall_stats.unwrap_or(true),
+        include_tombstones: q.include_tombstones.unwrap_or(false),
+        include_local_only: q.include_local_only.unwrap_or(false),
+    };
+    let db = st.db.clone();
+    let payload = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let bundle = export_portable_bundle(&db, &opts)?;
+        serialize_bundle(&bundle, fmt)
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(bad_request)?;
+
+    let (content_type, filename) = match fmt {
+        ExportFormat::Json => ("application/json; charset=utf-8", "0x1-memory-export.json"),
+        ExportFormat::Jsonl => (
+            "application/x-ndjson; charset=utf-8",
+            "0x1-memory-export.jsonl",
+        ),
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        payload,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    dry_run: Option<bool>,
+    no_backup: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ImportRequestWrapper {
+    payload: String,
+    dry_run: Option<bool>,
+    no_backup: Option<bool>,
+    remap_projects: Option<HashMap<String, String>>,
+}
+
+async fn api_import_bundle(
+    State(st): State<AppState>,
+    Query(q): Query<ImportQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let raw = String::from_utf8(body.to_vec())
+        .map_err(|e| bad_request(format!("Import payload must be valid UTF-8: {e}")))?;
+
+    let (payload_text, dry_run, no_backup, remap_projects) =
+        if let Ok(wrapper) = serde_json::from_str::<ImportRequestWrapper>(&raw) {
+            (
+                wrapper.payload,
+                wrapper.dry_run.or(q.dry_run).unwrap_or(false),
+                wrapper.no_backup.or(q.no_backup).unwrap_or(false),
+                wrapper.remap_projects.unwrap_or_default(),
+            )
+        } else {
+            (
+                raw,
+                q.dry_run.unwrap_or(false),
+                q.no_backup.unwrap_or(false),
+                HashMap::new(),
+            )
+        };
+
+    let bundle = parse_portable_payload(&payload_text).map_err(bad_request)?;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let db = st.db.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        import_portable_bundle(
+            &db,
+            &paths.backups_dir,
+            &bundle,
+            &ImportOptions {
+                dry_run,
+                remap_projects,
+                create_safety_backup: !no_backup,
+                backup_kind: "pre-import".into(),
+            },
+        )
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(bad_request)?;
+
+    if !report.dry_run
+        && (report.memories_inserted + report.memories_updated + report.memories_tombstoned > 0)
+    {
+        let _ = st.events_tx.send(StreamEvent {
+            kind: "memory_updated".into(),
+            timestamp: Utc::now().to_rfc3339(),
+            payload: json!({
+                "source": "import",
+                "inserted": report.memories_inserted,
+                "updated": report.memories_updated,
+                "tombstoned": report.memories_tombstoned,
+            }),
+        });
+    }
+
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn api_sync_status(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let status = inspect_sync_status(&st.db, &paths)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+async fn api_sync_config(
+    State(st): State<AppState>,
+    Json(patch): Json<SyncConfigPatch>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _guard = st.sync_lock.lock().await;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let status = update_sync_config(&st.db, &paths, patch)
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+struct SyncRunBody {
+    pull: Option<bool>,
+    push: Option<bool>,
+    dry_run: Option<bool>,
+    remap_projects: Option<HashMap<String, String>>,
+}
+
+async fn api_sync_run(
+    State(st): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let req_body: SyncRunBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SyncRunBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| bad_request(format!("Invalid sync run JSON: {e}")))?
+    };
+    let pull = req_body.pull.unwrap_or(true);
+    let push = req_body.push.unwrap_or(true);
+    let dry_run = req_body.dry_run.unwrap_or(false);
+    let remap_projects = req_body.remap_projects.unwrap_or_default();
+
+    let _guard = st.sync_lock.lock().await;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let report = run_sync(
+        &st.db,
+        &paths,
+        SyncRunOptions {
+            pull,
+            push,
+            dry_run,
+            remap_projects,
+        },
+    )
+    .await
+    .map_err(bad_request)?;
+
+    if !report.dry_run
+        && let Some(ref imp) = report.import_report
+        && (imp.memories_inserted + imp.memories_updated + imp.memories_tombstoned > 0)
+    {
+        let _ = st.events_tx.send(StreamEvent {
+            kind: "memory_updated".into(),
+            timestamp: Utc::now().to_rfc3339(),
+            payload: json!({
+                "source": "sync",
+                "inserted": imp.memories_inserted,
+                "updated": imp.memories_updated,
+                "tombstoned": imp.memories_tombstoned,
+            }),
+        });
+    }
+
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn api_sync_verify(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+    let _guard = st.sync_lock.lock().await;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let report = verify_vault(&st.db, &paths).await.map_err(internal_err)?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+struct GenerateKeyBody {
+    force: Option<bool>,
+    key_path: Option<String>,
+}
+
+async fn api_sync_key_generate(
+    State(st): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let req_body: GenerateKeyBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        GenerateKeyBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| bad_request(format!("Invalid keygen JSON: {e}")))?
+    };
+    let _guard = st.sync_lock.lock().await;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let db = st.db.clone();
+    let force = req_body.force.unwrap_or(false);
+    let custom_key = req_body.key_path;
+
+    let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut cfg = load_sync_config(&db, &paths)?;
+        let kp = custom_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&cfg.encryption_key_path));
+        let vd = PathBuf::from(&cfg.vault_dir);
+        let gen_k = generate_age_key(&kp, &vd, force)?;
+        cfg.encryption_key_path = gen_k.key_path.clone();
+        cfg.encryption_recipient = Some(gen_k.public_key.clone());
+        crate::sync::save_sync_config(&db, &cfg)?;
+        Ok(gen_k)
+    })
+    .await
+    .map_err(|e| internal_err(e.into()))?
+    .map_err(bad_request)?;
+
+    Ok(Json(serde_json::to_value(generated).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct ImportKeyBody {
+    secret_key: String,
+    key_path: Option<String>,
+}
+
+async fn api_sync_key_import(
+    State(st): State<AppState>,
+    Json(body): Json<ImportKeyBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let _guard = st.sync_lock.lock().await;
+    let paths = AppPaths::from_dir(st.data_dir.clone());
+    let db = st.db.clone();
+
+    let (key_path, public_key) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+            let mut cfg = load_sync_config(&db, &paths)?;
+            let kp = body
+                .key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(&cfg.encryption_key_path));
+            let vd = PathBuf::from(&cfg.vault_dir);
+            let public_key = import_age_key(&kp, &vd, &body.secret_key)?;
+            let kp_str = kp.display().to_string();
+            cfg.encryption_key_path = kp_str.clone();
+            cfg.encryption_recipient = Some(public_key.clone());
+            crate::sync::save_sync_config(&db, &cfg)?;
+            Ok((kp_str, public_key))
+        })
+        .await
+        .map_err(|e| internal_err(e.into()))?
+        .map_err(bad_request)?;
+
+    Ok(Json(json!({
+        "key_path": key_path,
+        "public_key": public_key,
+    })))
 }

@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod clock;
 pub mod config;
 pub mod connectors;
@@ -12,6 +13,7 @@ pub mod models;
 pub mod project;
 pub mod scrub;
 pub mod server;
+pub mod sync;
 pub mod updater;
 
 pub use db::register_sqlite_vec;

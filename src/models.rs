@@ -51,7 +51,7 @@ pub struct Memory {
     pub content: String,
     pub files: Vec<String>,
     pub tags: Vec<String>,
-    pub status: String, // "active" | "pinned" | "superseded" | "archived"
+    pub status: String, // "active" | "pinned" | "superseded" | "archived" | "deleted"
     pub superseded_by: Option<String>,
     #[serde(default)]
     pub recall_count: i64,
@@ -379,6 +379,7 @@ pub fn normalize_status(raw: Option<&str>) -> &'static str {
         Some("pinned") => "pinned",
         Some("superseded") => "superseded",
         Some("archived") => "archived",
+        Some("deleted") => "deleted",
         _ => "active",
     }
 }

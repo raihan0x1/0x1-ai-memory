@@ -40,6 +40,14 @@ impl AppPaths {
         }
     }
 
+    pub fn default_vault_dir(&self) -> PathBuf {
+        self.data_dir.join("vault")
+    }
+
+    pub fn default_sync_key_path(&self) -> PathBuf {
+        self.data_dir.join("sync.age.key")
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.backups_dir)?;
@@ -63,7 +71,8 @@ pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn write_atomic_file(path: &Path, content: &str) -> Result<()> {
+/// Atomically writes arbitrary bytes to `path` with owner-only (`0600`) default permissions.
+pub fn write_atomic_bytes(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
 
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -88,7 +97,7 @@ pub fn write_atomic_file(path: &Path, content: &str) -> Result<()> {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(content.as_bytes())?;
+        file.write_all(content)?;
         file.sync_all()?;
         drop(file);
         if let Some(perms) = existing_perms {
@@ -102,6 +111,10 @@ pub fn write_atomic_file(path: &Path, content: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     write_res
+}
+
+pub fn write_atomic_file(path: &Path, content: &str) -> Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

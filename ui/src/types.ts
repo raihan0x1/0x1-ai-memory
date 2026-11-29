@@ -341,3 +341,96 @@ export interface ContextPreviewResponse {
   archive_approx_tokens: number;
   sections: BriefingSectionBreakdown[];
 }
+
+export interface BackupFileInfo {
+  filename: string;
+  path: string;
+  kind: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface BackupsResponse {
+  backups_dir: string;
+  backups: BackupFileInfo[];
+}
+
+export interface BackupRunResult {
+  backup: BackupFileInfo;
+  pruned: number;
+}
+
+export interface ImportReport {
+  dry_run: boolean;
+  backup_path: string | null;
+  projects_matched: number;
+  projects_updated_remote?: number;
+  projects_created: number;
+  memories_inserted: number;
+  memories_updated: number;
+  memories_skipped_older: number;
+  memories_tombstoned: number;
+  recall_stats_merged: number;
+  embeddings_queued_hint: number;
+  unmapped_local_projects: string[];
+}
+
+export interface SyncConfig {
+  enabled: boolean;
+  vault_dir: string;
+  remote_url: string;
+  branch: string;
+  include_recall_stats: boolean;
+  encryption_enabled: boolean;
+  encryption_key_path: string;
+  encryption_recipient: string | null;
+  last_sync_at: string | null;
+  last_sync_status: string | null;
+  last_sync_message: string | null;
+}
+
+export interface SyncStatusResponse {
+  config: SyncConfig;
+  vault_exists: boolean;
+  vault_project_files: number;
+  vault_memory_files: number;
+  vault_encrypted_files: number;
+  key_exists: boolean;
+  key_public: string | null;
+  git_initialized: boolean;
+  git_branch: string | null;
+}
+
+export interface SyncRunReport {
+  dry_run: boolean;
+  pulled: boolean;
+  pushed: boolean;
+  encrypted: boolean;
+  import_report: ImportReport | null;
+  files_written: number;
+  files_unchanged: number;
+  files_removed: number;
+  git_committed: boolean;
+  git_pushed: boolean;
+  message: string;
+}
+
+export interface VaultVerifyReport {
+  ok: boolean;
+  manifest_present: boolean;
+  encrypted: boolean;
+  key_present: boolean;
+  projects_checked: number;
+  memories_checked: number;
+  decryption_errors: number;
+  parse_errors: number;
+  secret_leaks: number;
+  private_project_leaks: number;
+  issues: string[];
+}
+
+export interface GeneratedAgeKey {
+  key_path: string;
+  public_key: string;
+  secret_key: string;
+}

@@ -1,10 +1,14 @@
 import type {
   AutoStartStatus,
+  BackupRunResult,
+  BackupsResponse,
   ClientConnection,
   ConnectionPreview,
   ConnectionTestResult,
   ContextPreviewResponse,
   DaemonInfo,
+  GeneratedAgeKey,
+  ImportReport,
   MemoryContextResponse,
   MemoryDetail,
   MemoryGraphResponse,
@@ -14,10 +18,13 @@ import type {
   RawEventView,
   SessionSummary,
   SettingsView,
+  SyncRunReport,
+  SyncStatusResponse,
   UniversalMcpSnippets,
   UpdateStatusResponse,
   UsageEntry,
   UsageSummary,
+  VaultVerifyReport,
 } from './types';
 
 export const DEFAULT_DAEMON_PORT = 10101;
@@ -211,6 +218,77 @@ export const api = {
     }),
   ackWhatsNew: () => req<UpdateStatusResponse>('/api/updates/ack-whats-new', { method: 'POST' }),
   fetchWhatsNew: () => req<UpdateStatusResponse>('/api/updates/fetch-whats-new', { method: 'POST' }),
+  backups: () => req<BackupsResponse>('/api/backups'),
+  createBackup: (body?: { keep?: number; kind?: string }) =>
+    req<BackupRunResult>('/api/backups', {
+      method: 'POST',
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }),
+  downloadExport: async (params: {
+    project_id?: string;
+    format?: 'json' | 'jsonl';
+    include_recall_stats?: boolean;
+    include_tombstones?: boolean;
+    include_local_only?: boolean;
+  }): Promise<{ filename: string; blob: Blob }> => {
+    const target = resolveSameOriginApiUrl(`/api/export${buildQuery(params)}`);
+    const res = await fetch(target);
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `HTTP ${res.status}`);
+    }
+    const cd = res.headers.get('content-disposition') ?? '';
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename =
+      match?.[1] ??
+      (params.format === 'jsonl' ? '0x1-memory-export.jsonl' : '0x1-memory-export.json');
+    return { filename, blob: await res.blob() };
+  },
+  importBundle: (body: {
+    payload: string;
+    dry_run?: boolean;
+    no_backup?: boolean;
+    remap_projects?: Record<string, string>;
+  }) =>
+    req<ImportReport>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  syncStatus: () => req<SyncStatusResponse>('/api/sync/status'),
+  saveSyncConfig: (patch: {
+    enabled?: boolean;
+    vault_dir?: string;
+    remote_url?: string;
+    branch?: string;
+    include_recall_stats?: boolean;
+    encryption_enabled?: boolean;
+    encryption_key_path?: string;
+  }) =>
+    req<SyncStatusResponse>('/api/sync/config', {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
+  runSync: (body?: {
+    pull?: boolean;
+    push?: boolean;
+    dry_run?: boolean;
+    remap_projects?: Record<string, string>;
+  }) =>
+    req<SyncRunReport>('/api/sync/run', {
+      method: 'POST',
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }),
+  verifySync: () => req<VaultVerifyReport>('/api/sync/verify', { method: 'POST' }),
+  generateSyncKey: (body?: { force?: boolean; key_path?: string }) =>
+    req<GeneratedAgeKey>('/api/sync/key/generate', {
+      method: 'POST',
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }),
+  importSyncKey: (body: { secret_key: string; key_path?: string }) =>
+    req<{ key_path: string; public_key: string }>('/api/sync/key/import', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
 
 function parseUtcDate(iso: string): Date | null {

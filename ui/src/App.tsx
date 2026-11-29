@@ -676,6 +676,7 @@ export function App() {
             <EnginePage
               active={tab === 'engine'}
               sseUsageTick={sseUsageTick}
+              projects={projects}
               summary={summary}
               daemon={daemon}
               daemonLoading={loading}

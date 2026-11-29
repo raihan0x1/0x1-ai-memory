@@ -61,6 +61,7 @@ fn test_state(tmp: &std::path::Path) -> AppState {
         shutdown_tx,
         hook_state: HookState::default(),
         balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         port: 10101,
         data_dir: tmp.to_path_buf(),
         log_path: tmp.join("daemon.log"),
@@ -4032,4 +4033,305 @@ async fn opencode_http_hooks_record_orca_host_and_filter_tools() {
     let e_arr = events["events"].as_array().unwrap();
     assert_eq!(e_arr.len(), 1);
     assert_eq!(e_arr[0]["tool_name"], json!("edit"));
+}
+
+#[tokio::test]
+async fn backup_export_import_and_encrypted_sync_http_endpoints() {
+    let tmp_a = tempdir().unwrap();
+    let state_a = test_state(tmp_a.path());
+    let app_a = build_router(state_a.clone());
+
+    let create_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/memories")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "scope": "global",
+                        "memory_type": "decision",
+                        "title": "Portable sync integration memory",
+                        "summary": "Verify full HTTP backup/export/import/sync",
+                        "content": "Integration content body"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+
+    // 1. Atomic backup create + list
+    let mk_bk = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mk_bk.status(), StatusCode::OK);
+    let mk_bk_json = body_json(mk_bk).await;
+    assert!(mk_bk_json["backup"]["size_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let list_bk = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/backups")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_bk.status(), StatusCode::OK);
+    let list_bk_json = body_json(list_bk).await;
+    assert_eq!(list_bk_json["backups"].as_array().unwrap().len(), 1);
+
+    // 2. Portable JSON and JSONL export
+    let exp_json_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_json_resp.status(), StatusCode::OK);
+    let exp_json_bytes = exp_json_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let exp_json_text = String::from_utf8(exp_json_bytes.to_vec()).unwrap();
+    assert!(exp_json_text.contains("Portable sync integration memory"));
+
+    let exp_jsonl_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export?format=jsonl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_jsonl_resp.status(), StatusCode::OK);
+    let exp_jsonl_text = String::from_utf8(
+        exp_jsonl_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+
+    // 3. Import dry-run & real import into fresh DB B
+    let tmp_b = tempdir().unwrap();
+    let state_b = test_state(tmp_b.path());
+    let app_b = build_router(state_b);
+
+    let imp_dry = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/import")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "payload": exp_jsonl_text,
+                        "dry_run": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp_dry.status(), StatusCode::OK);
+    let imp_dry_json = body_json(imp_dry).await;
+    assert_eq!(imp_dry_json["dry_run"], json!(true));
+    assert_eq!(imp_dry_json["memories_inserted"], json!(1));
+
+    let imp_real = app_b
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/import")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "payload": exp_jsonl_text,
+                        "dry_run": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp_real.status(), StatusCode::OK);
+    let imp_real_json = body_json(imp_real).await;
+    assert_eq!(imp_real_json["memories_inserted"], json!(1));
+    assert!(imp_real_json["backup_path"].as_str().is_some());
+
+    let searched_b = body_json(
+        app_b
+            .oneshot(
+                Request::builder()
+                    .uri("/api/memories?query=Portable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(searched_b["total"], json!(1));
+
+    // 4. Reject GitHub Gist in sync config
+    let gist_reject = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "remote_url": "https://gist.github.com/user/deadbeef"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gist_reject.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Generate age key, enable encryption on local bare repo remote, sync, and verify
+    let bare_dir = tmp_a.path().join("bare-vault.git");
+    let git_out = tokio::process::Command::new("git")
+        .args(["init", "--bare", "-b", "main", &bare_dir.to_string_lossy()])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .unwrap();
+    assert!(git_out.status.success());
+
+    let keygen_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/key/generate")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keygen_resp.status(), StatusCode::OK);
+    let keygen_json = body_json(keygen_resp).await;
+    assert!(
+        keygen_json["public_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("age1")
+    );
+    assert!(
+        keygen_json["secret_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("AGE-SECRET-KEY-1")
+    );
+
+    let cfg_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "remote_url": bare_dir.to_string_lossy(),
+                        "encryption_enabled": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+    let sync_run_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/run")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_run_resp.status(), StatusCode::OK);
+    let sync_run_json = body_json(sync_run_resp).await;
+    assert_eq!(sync_run_json["encrypted"], json!(true));
+    assert_eq!(sync_run_json["git_pushed"], json!(true));
+
+    let verify_resp = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/verify")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_resp.status(), StatusCode::OK);
+    let verify_json = body_json(verify_resp).await;
+    assert_eq!(verify_json["ok"], json!(true));
+    assert_eq!(verify_json["encrypted"], json!(true));
+    assert_eq!(verify_json["memories_checked"], json!(1));
+
+    // Status response must never expose secret_key.
+    let status_resp = app_a
+        .oneshot(
+            Request::builder()
+                .uri("/api/sync/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_raw = String::from_utf8(
+        status_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!status_raw.contains("AGE-SECRET-KEY-1"));
 }

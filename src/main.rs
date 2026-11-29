@@ -1,5 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use ox1_memory::backup::{
+    ExportFormat, ExportOptions, ImportOptions, create_backup, export_portable_bundle,
+    import_portable_bundle, list_backups, parse_portable_payload, parse_remap_args,
+    restore_hint_for_backup, serialize_bundle, write_bundle_to_path,
+};
 use ox1_memory::config::{AppPaths, DEFAULT_PORT};
 use ox1_memory::connectors::ConnectorManager;
 use ox1_memory::daemon::{
@@ -15,10 +20,16 @@ use ox1_memory::llm::MemoryLlmClient;
 use ox1_memory::mcp::handle_rpc;
 use ox1_memory::models::{SearchFilter, StreamEvent};
 use ox1_memory::server::{AppState, build_router};
+use ox1_memory::sync::{
+    SyncConfigPatch, SyncInitOptions, SyncRunOptions, ensure_key_outside_vault, generate_age_key,
+    import_age_key, init_sync, inspect_sync_status, load_sync_config, run_sync, update_sync_config,
+    verify_vault,
+};
 use ox1_memory::updater::UpdateManager;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -39,6 +50,52 @@ enum AutoStartAction {
     Enable,
     Disable,
     Status,
+}
+
+#[derive(Subcommand)]
+enum SyncSubcommand {
+    /// Initialize cross-device vault directory and optional private Git remote / age encryption
+    Init {
+        /// Private Git repository URL or local bare path (omit for local vault directory only)
+        remote: Option<String>,
+        #[arg(long)]
+        vault_dir: Option<PathBuf>,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        /// Enable per-file age X25519 end-to-end encryption (*.json.age)
+        #[arg(long)]
+        encrypt: bool,
+        /// Path for the age private identity key (must stay outside the vault directory)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Include recall counts in synced files (off by default to reduce commit churn)
+        #[arg(long)]
+        include_recall_stats: bool,
+    },
+    /// Show sync vault configuration, file counts, and key status
+    Status,
+    /// Verify vault manifest, decryption, secret redaction, and privacy gates
+    Verify,
+    /// Generate a new age key (or import an existing secret key with --import)
+    Keygen {
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Overwrite an existing key file at the target path
+        #[arg(long)]
+        force: bool,
+        /// Import an existing age identity file instead of generating a fresh keypair
+        #[arg(long)]
+        import: Option<PathBuf>,
+    },
+    /// Enable or disable per-file age encryption on an initialized sync vault
+    Encrypt {
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -130,6 +187,70 @@ enum Commands {
         limit: usize,
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
+    },
+    /// Create or list atomic SQLite VACUUM INTO backups
+    Backup {
+        /// Destination file path (defaults to ~/.0x1-memory/backups/memory.db.manual-<UTC>.backup)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Number of managed automatic/manual backups to retain
+        #[arg(long, default_value_t = 10)]
+        keep: usize,
+        /// List existing backups instead of creating a new one
+        #[arg(long)]
+        list: bool,
+    },
+    /// Export memories & projects to a portable schema v1 JSON or JSONL bundle
+    Export {
+        /// Output path (.json / .jsonl) or `-` for stdout
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+        /// Force format: json or jsonl (otherwise inferred from output extension)
+        #[arg(long)]
+        format: Option<String>,
+        /// Export only a single project ID
+        #[arg(long)]
+        project: Option<String>,
+        /// Omit memory_recall_stats from the portable bundle
+        #[arg(long)]
+        no_recall_stats: bool,
+        /// Include soft-deleted memory tombstones
+        #[arg(long)]
+        include_tombstones: bool,
+        /// Allow including local_only projects in a manual local export file
+        #[arg(long)]
+        include_local_only: bool,
+    },
+    /// Import memories & projects from a portable schema v1 JSON or JSONL file (or `-` for stdin)
+    Import {
+        /// Input .json/.jsonl file path or `-` for stdin
+        path: PathBuf,
+        /// Preview merge outcome without writing to memory.db
+        #[arg(long)]
+        dry_run: bool,
+        /// Remap an unlinked project (`old_proj_id=new_proj_id`, repeatable)
+        #[arg(long = "remap-project")]
+        remap_project: Vec<String>,
+        /// Skip creating a pre-import VACUUM INTO safety snapshot
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Sync memories across devices via an encrypted or plaintext Git/GitHub vault
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncSubcommand>,
+        /// Pull remote vault updates into local memory.db
+        #[arg(long)]
+        pull: bool,
+        /// Push local eligible memories into the sync vault
+        #[arg(long)]
+        push: bool,
+        /// Preview pull/push operations without modifying DB, vault, or remote
+        #[arg(long)]
+        dry_run: bool,
+        /// Remap an unlinked project during pull (`old_proj_id=new_proj_id`, repeatable)
+        #[arg(long = "remap-project")]
+        remap_project: Vec<String>,
     },
 }
 
@@ -238,6 +359,36 @@ async fn async_main(cmd: Commands) -> Result<()> {
         Commands::Status { port } => run_status(paths, port).await,
         Commands::McpStdio { port } => run_mcp_stdio(paths, port).await,
         Commands::Search { query, limit, port } => run_search(paths, &query, limit, port).await,
+        Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list),
+        Commands::Export {
+            output,
+            format,
+            project,
+            no_recall_stats,
+            include_tombstones,
+            include_local_only,
+        } => run_export(
+            paths,
+            output,
+            format,
+            project,
+            no_recall_stats,
+            include_tombstones,
+            include_local_only,
+        ),
+        Commands::Import {
+            path,
+            dry_run,
+            remap_project,
+            no_backup,
+        } => run_import(paths, path, dry_run, remap_project, no_backup),
+        Commands::Sync {
+            action,
+            pull,
+            push,
+            dry_run,
+            remap_project,
+        } => run_sync_cmd(paths, action, pull, push, dry_run, remap_project).await,
         Commands::Hook { .. } => unreachable!(),
     }
 }
@@ -406,6 +557,7 @@ async fn run_serve(
         shutdown_tx: shutdown_tx.clone(),
         hook_state: HookState::default(),
         balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         port,
         data_dir: paths.data_dir.clone(),
         log_path: paths.log_path.clone(),
@@ -632,8 +784,14 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
     let summary = db.usage_summary(&settings, settings.embedding_mode.clone())?;
     let home = dirs::home_dir().context("Home directory unavailable")?;
     let bin_path = std::env::current_exe().unwrap_or_else(|_| "0x1-memory".into());
-    let mgr = ConnectorManager::new(home.clone(), paths.backups_dir, bin_path.clone(), port);
-    let autostart = AutoStartManager::for_current_os(home, bin_path, paths.log_path, port).status();
+    let mgr = ConnectorManager::new(
+        home.clone(),
+        paths.backups_dir.clone(),
+        bin_path.clone(),
+        port,
+    );
+    let autostart =
+        AutoStartManager::for_current_os(home, bin_path, paths.log_path.clone(), port).status();
     let conns = mgr.inspect_all(&db)?;
 
     let health = fetch_daemon_health(port).await;
@@ -690,6 +848,21 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
         summary.last_30d_total_tokens,
         summary.last_30d_cost_usd,
     );
+    if let Ok(sync_cfg) = load_sync_config(&db, &paths)
+        && (sync_cfg.enabled || !sync_cfg.remote_url.is_empty())
+    {
+        let mode = if sync_cfg.encryption_enabled {
+            "age E2EE"
+        } else {
+            "plaintext"
+        };
+        let remote = if sync_cfg.remote_url.trim().is_empty() {
+            "local vault only"
+        } else {
+            sync_cfg.remote_url.as_str()
+        };
+        println!("Sync Vault : {remote} ({}, {mode})", sync_cfg.vault_dir);
+    }
     println!("\nClients:");
     let mut has_mismatch = false;
     for c in conns {
@@ -810,6 +983,362 @@ async fn run_search(paths: AppPaths, query: &str, limit: usize, port: u16) -> Re
     Ok(())
 }
 
+fn run_backup(paths: AppPaths, output: Option<PathBuf>, keep: usize, list: bool) -> Result<()> {
+    if list {
+        let backups = list_backups(&paths.backups_dir)?;
+        if backups.is_empty() {
+            println!("No backups found in {}", paths.backups_dir.display());
+            return Ok(());
+        }
+        println!("Backups in {}:", paths.backups_dir.display());
+        for b in backups {
+            println!(
+                "  - {:<38} [{:<10}] {:>8} bytes  {}",
+                b.filename, b.kind, b.size_bytes, b.created_at
+            );
+        }
+        return Ok(());
+    }
+
+    let db = MemoryDb::open(&paths.db_path)?;
+    let res = create_backup(&db, &paths.backups_dir, output.as_deref(), "manual", keep)?;
+    println!(
+        "Backup created: {} ({} bytes, pruned {} old backup(s))",
+        res.backup.path, res.backup.size_bytes, res.pruned
+    );
+    println!(
+        "Restore hint  : {}",
+        restore_hint_for_backup(std::path::Path::new(&res.backup.path), &paths.db_path)
+    );
+    Ok(())
+}
+
+fn run_export(
+    paths: AppPaths,
+    output: PathBuf,
+    format: Option<String>,
+    project: Option<String>,
+    no_recall_stats: bool,
+    include_tombstones: bool,
+    include_local_only: bool,
+) -> Result<()> {
+    let to_stdout = output == std::path::Path::new("-");
+    let fmt = ExportFormat::parse(format.as_deref(), (!to_stdout).then_some(output.as_path()))?;
+    let db = MemoryDb::open(&paths.db_path)?;
+    let bundle = export_portable_bundle(
+        &db,
+        &ExportOptions {
+            project_id: project,
+            include_recall_stats: !no_recall_stats,
+            include_tombstones,
+            include_local_only,
+        },
+    )?;
+
+    if to_stdout {
+        let payload = serialize_bundle(&bundle, fmt)?;
+        print!("{payload}");
+        return Ok(());
+    }
+
+    write_bundle_to_path(&bundle, &output, fmt)?;
+    println!(
+        "Exported {} project(s), {} memory/memories, {} recall stat(s) -> {}",
+        bundle.projects.len(),
+        bundle.memories.len(),
+        bundle.recall_stats.len(),
+        output.display()
+    );
+    Ok(())
+}
+
+fn run_import(
+    paths: AppPaths,
+    path: PathBuf,
+    dry_run: bool,
+    remap_project: Vec<String>,
+    no_backup: bool,
+) -> Result<()> {
+    let raw = if path == std::path::Path::new("-") {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read export file at {}", path.display()))?
+    };
+    let bundle = parse_portable_payload(&raw)?;
+    let remap_projects = parse_remap_args(&remap_project)?;
+    let db = MemoryDb::open(&paths.db_path)?;
+    let report = import_portable_bundle(
+        &db,
+        &paths.backups_dir,
+        &bundle,
+        &ImportOptions {
+            dry_run,
+            remap_projects,
+            create_safety_backup: !no_backup,
+            backup_kind: "pre-import".into(),
+        },
+    )?;
+
+    println!(
+        "{}Import summary: projects matched={}, created={}; memories inserted={}, updated={}, tombstoned={}, skipped_older={}; recall_stats={}",
+        if report.dry_run { "[DRY-RUN] " } else { "" },
+        report.projects_matched,
+        report.projects_created,
+        report.memories_inserted,
+        report.memories_updated,
+        report.memories_tombstoned,
+        report.memories_skipped_older,
+        report.recall_stats_merged
+    );
+    if let Some(backup) = report.backup_path {
+        println!("Safety backup : {backup}");
+    }
+    if report.embeddings_queued_hint > 0 {
+        println!(
+            "Search index  : FTS5 ready immediately; {} memory vector(s) queued for automatic local embedding",
+            report.embeddings_queued_hint
+        );
+    }
+    if !report.unmapped_local_projects.is_empty() {
+        println!(
+            "Unmapped non-Git projects (use --remap-project <old=new> if relocating folders): {}",
+            report.unmapped_local_projects.join(", ")
+        );
+    }
+    Ok(())
+}
+
+async fn run_sync_cmd(
+    paths: AppPaths,
+    action: Option<SyncSubcommand>,
+    pull: bool,
+    push: bool,
+    dry_run: bool,
+    remap_project: Vec<String>,
+) -> Result<()> {
+    let db_path = paths.db_path.clone();
+    let db = tokio::task::spawn_blocking(move || MemoryDb::open(&db_path)).await??;
+
+    match action {
+        Some(SyncSubcommand::Init {
+            remote,
+            vault_dir,
+            branch,
+            encrypt,
+            key_file,
+            include_recall_stats,
+        }) => {
+            let res = init_sync(
+                &db,
+                &paths,
+                SyncInitOptions {
+                    remote_url: remote,
+                    vault_dir,
+                    branch,
+                    encryption_enabled: encrypt,
+                    key_file,
+                    include_recall_stats,
+                },
+            )
+            .await?;
+            println!("Sync initialized:");
+            println!("  Vault Dir : {}", res.status.config.vault_dir);
+            println!(
+                "  Remote    : {}",
+                if res.status.config.remote_url.is_empty() {
+                    "(local vault only)"
+                } else {
+                    res.status.config.remote_url.as_str()
+                }
+            );
+            println!("  Visibility: {}", res.remote_visibility);
+            println!(
+                "  Encryption: {}",
+                if res.status.config.encryption_enabled {
+                    "enabled (age X25519)"
+                } else {
+                    "disabled (plaintext JSON)"
+                }
+            );
+            if let Some(key) = res.generated_key {
+                println!("\nGenerated NEW age private identity (save this securely off-device):");
+                println!("  Key File  : {}", key.key_path);
+                println!("  Public Key: {}", key.public_key);
+                println!("  Secret Key: {}", key.secret_key);
+            }
+            Ok(())
+        }
+        Some(SyncSubcommand::Status) => {
+            let st = inspect_sync_status(&db, &paths).await?;
+            println!("Sync Enabled : {}", st.config.enabled);
+            println!(
+                "Vault Dir    : {} (exists={})",
+                st.config.vault_dir, st.vault_exists
+            );
+            println!(
+                "Remote       : {} (branch={})",
+                if st.config.remote_url.is_empty() {
+                    "(none)"
+                } else {
+                    st.config.remote_url.as_str()
+                },
+                st.git_branch.as_deref().unwrap_or(&st.config.branch)
+            );
+            println!(
+                "Vault Files  : {} project(s), {} memory/memories ({} encrypted)",
+                st.vault_project_files, st.vault_memory_files, st.vault_encrypted_files
+            );
+            println!(
+                "age E2EE     : enabled={}, key_exists={}, key_path={}",
+                st.config.encryption_enabled, st.key_exists, st.config.encryption_key_path
+            );
+            if let Some(pub_k) = st.key_public {
+                println!("Public Key   : {pub_k}");
+            }
+            if let Some(ts) = st.config.last_sync_at {
+                println!(
+                    "Last Sync    : {ts} ({}) — {}",
+                    st.config.last_sync_status.as_deref().unwrap_or("unknown"),
+                    st.config.last_sync_message.as_deref().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some(SyncSubcommand::Verify) => {
+            let rep = verify_vault(&db, &paths).await?;
+            println!(
+                "Vault Verify : {} (manifest={}, encrypted={}, key={}, projects={}, memories={})",
+                if rep.ok { "OK" } else { "FAILED" },
+                rep.manifest_present,
+                rep.encrypted,
+                rep.key_present,
+                rep.projects_checked,
+                rep.memories_checked
+            );
+            for issue in &rep.issues {
+                println!("  ! {issue}");
+            }
+            if !rep.ok {
+                anyhow::bail!("Vault verification reported {} issue(s)", rep.issues.len());
+            }
+            Ok(())
+        }
+        Some(SyncSubcommand::Keygen {
+            output,
+            force,
+            import,
+        }) => {
+            let cfg = tokio::task::spawn_blocking({
+                let db = db.clone();
+                let paths = paths.clone();
+                move || load_sync_config(&db, &paths)
+            })
+            .await??;
+            let key_path = output.unwrap_or_else(|| PathBuf::from(&cfg.encryption_key_path));
+            let vault_dir = PathBuf::from(&cfg.vault_dir);
+            if let Some(src_path) = import {
+                let raw = tokio::fs::read_to_string(&src_path)
+                    .await
+                    .with_context(|| {
+                        format!("Failed to read age key from {}", src_path.display())
+                    })?;
+                let kp = key_path.clone();
+                let vd = vault_dir.clone();
+                let pub_k =
+                    tokio::task::spawn_blocking(move || import_age_key(&kp, &vd, &raw)).await??;
+                println!(
+                    "Imported age identity -> {} (public: {pub_k})",
+                    key_path.display()
+                );
+            } else {
+                let kp = key_path.clone();
+                let vd = vault_dir.clone();
+                let gen_k = tokio::task::spawn_blocking(move || generate_age_key(&kp, &vd, force))
+                    .await??;
+                println!("Generated age key -> {}", gen_k.key_path);
+                println!("  Public Key: {}", gen_k.public_key);
+                println!("  Secret Key: {}", gen_k.secret_key);
+            }
+            Ok(())
+        }
+        Some(SyncSubcommand::Encrypt {
+            enable,
+            disable,
+            key_file,
+        }) => {
+            if enable == disable {
+                anyhow::bail!("Specify exactly one of --enable or --disable");
+            }
+            let st = inspect_sync_status(&db, &paths).await?;
+            let target_key = key_file
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| st.config.encryption_key_path.clone());
+            ensure_key_outside_vault(
+                std::path::Path::new(&target_key),
+                std::path::Path::new(&st.config.vault_dir),
+            )?;
+            let updated = update_sync_config(
+                &db,
+                &paths,
+                SyncConfigPatch {
+                    enabled: None,
+                    vault_dir: None,
+                    remote_url: None,
+                    branch: None,
+                    include_recall_stats: None,
+                    encryption_enabled: Some(enable),
+                    encryption_key_path: Some(target_key),
+                },
+            )
+            .await?;
+            println!(
+                "Vault encryption {}: key={}, public={}",
+                if updated.config.encryption_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                updated.config.encryption_key_path,
+                updated.key_public.as_deref().unwrap_or("(none)")
+            );
+            Ok(())
+        }
+        None => {
+            let (do_pull, do_push) = if !pull && !push {
+                (true, true)
+            } else {
+                (pull, push)
+            };
+            let remap = parse_remap_args(&remap_project)?;
+            let rep = run_sync(
+                &db,
+                &paths,
+                SyncRunOptions {
+                    pull: do_pull,
+                    push: do_push,
+                    dry_run,
+                    remap_projects: remap,
+                },
+            )
+            .await?;
+            println!("{}", rep.message);
+            if let Some(imp) = rep.import_report {
+                println!(
+                    "  Pull merge : inserted={}, updated={}, tombstoned={}, skipped_older={}",
+                    imp.memories_inserted,
+                    imp.memories_updated,
+                    imp.memories_tombstoned,
+                    imp.memories_skipped_older
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,6 +1397,110 @@ mod tests {
             Some(Commands::Autostart {
                 action: AutoStartAction::Enable,
                 port: 10101
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_backup_export_import_and_sync_subcommands() {
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "backup", "--list", "--keep", "5"])
+                .unwrap()
+                .command,
+            Some(Commands::Backup {
+                output: None,
+                keep: 5,
+                list: true,
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "0x1-memory",
+                "export",
+                "-o",
+                "out.jsonl",
+                "--no-recall-stats"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Export {
+                no_recall_stats: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "0x1-memory",
+                "import",
+                "bundle.json",
+                "--dry-run",
+                "--remap-project",
+                "a=b"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Import {
+                dry_run: true,
+                no_backup: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "0x1-memory",
+                "sync",
+                "init",
+                "git@github.com:u/r.git",
+                "--encrypt"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Sync {
+                action: Some(SyncSubcommand::Init { encrypt: true, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "sync", "--pull", "--dry-run"])
+                .unwrap()
+                .command,
+            Some(Commands::Sync {
+                action: None,
+                pull: true,
+                push: false,
+                dry_run: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "sync", "verify"])
+                .unwrap()
+                .command,
+            Some(Commands::Sync {
+                action: Some(SyncSubcommand::Verify),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "sync", "keygen", "--force"])
+                .unwrap()
+                .command,
+            Some(Commands::Sync {
+                action: Some(SyncSubcommand::Keygen { force: true, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "sync", "encrypt", "--enable"])
+                .unwrap()
+                .command,
+            Some(Commands::Sync {
+                action: Some(SyncSubcommand::Encrypt {
+                    enable: true,
+                    disable: false,
+                    ..
+                }),
+                ..
             })
         ));
     }

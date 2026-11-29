@@ -61,7 +61,7 @@ Primary research backing every integration detail:
  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Default data directory:** `~/.0x1-memory/` (`memory.db`, `backups/`, `models/`, `daemon.pid`, `daemon.log`).
+- **Default data directory:** `~/.0x1-memory/` (`memory.db`, `backups/`, `models/`, `vault/`, `sync.age.key`, `daemon.pid`, `daemon.log`).
 - **Default bind:** `127.0.0.1:10101` (configurable via `--port` or `OX1_MEMORY_PORT`). Localhost-only; never exposed on `0.0.0.0`.
 
 ---
@@ -73,7 +73,7 @@ Designed to stay clean and cloud-sync-ready (UUIDv7/ULID-friendly string IDs, ex
 1. **`projects`**: `id`, `name`, `remote_url`, `root_paths_json`, `privacy_mode` (`full|local_only|paused`), `created_at`, `updated_at`.
 2. **`sessions`**: `id`, `project_id`, `source_client`, `host` (nullable **Host**: `t3-code`, `orca` or `terminal`, detected by the hook forwarder from `CLAUDE_CODE_ENTRYPOINT`, `T3CODE_THREAD_ID` or `ORCA_PANE_KEY` and sent as `ox1_host`), `external_session_id` (unique per client), `branch`, `started_at`, `ended_at`, `last_turn_at`, `status` (stored `active|ended`). The Sessions API derives `ended`, `active` (an **Active Session**: activity within 30 minutes) or `idle` when read, and the active-sessions metric uses the same rule.
 3. **`raw_events`**: `id`, `session_id`, `project_id`, `source_client`, `event_type` (`prompt|tool_use|tool_error|turn_stop`), `tool_name`, `payload_json` (redacted & truncated), `distilled` (`0|1`), `created_at`. Processed events expire after `raw_event_retention_days` (default 14). Pending events can stay for twice that duration.
-4. **`memories`**: `id`, `scope` (`project|global`), `project_id`, `session_id`, `source_client`, `memory_type` (`decision|bugfix|architecture|preference|pattern|session_summary`), `title`, `summary`, `content`, `files_json`, `tags_json`, `status` (`active|pinned|superseded|archived`), `superseded_by`, `created_at`, `updated_at`.
+4. **`memories`**: `id`, `scope` (`project|global`), `project_id`, `session_id`, `source_client`, `memory_type` (`decision|bugfix|architecture|preference|pattern|session_summary`), `title`, `summary`, `content`, `files_json`, `tags_json`, `status` (`active|pinned|superseded|archived|deleted`), `superseded_by`, `created_at`, `updated_at`, `deleted_at`. Deleting a memory records a cleared tombstone (`status = 'deleted'`, `deleted_at` timestamp, dropped vector & FTS text) so deletions replicate safely without resurrecting deleted entries during multi-device sync.
    - **`memories_fts`**: FTS5 (`unicode61`) virtual table synced via triggers on `title`, `summary`, `content`, `tags_json`, `files_json`.
    - **`memories_vec`**: `sqlite-vec` `vec0` virtual table storing `float[384]` embeddings (`AllMiniLML6V2Q` / `BGESmallENV15Q` via `fastembed`, or API embeddings).
    - **Hybrid Ranking:** Reciprocal Rank Fusion (`RRF(k=60)`) combining BM25 rank + cosine vector distance, boosted for `pinned` status and recency, excluding `superseded`/`archived` by default.
@@ -145,3 +145,19 @@ Total tool definition footprint kept under ~550 tokens:
 - `0x1-memory hook <claude|codex|antigravity> [event]` — Ultra-fast (<5ms) stdin→HTTP→stdout hook shim with `OX1_MEMORY_INTERNAL=1` recursion guard.
 - `0x1-memory mcp-stdio` — Optional stdio MCP bridge forwarding JSON-RPC to the local Daemon (or direct SQLite fallback).
 - `0x1-memory search <query>` — Quick terminal hybrid search.
+- `0x1-memory backup [--output <path>] [--keep 10] [--list]` — Create or list atomic SQLite `VACUUM INTO` backups (`0600` permissions) with rotation.
+- `0x1-memory export -o <path.json|path.jsonl|-> [--project <id>] [--no-recall-stats] [--include-tombstones] [--include-local-only]` — Export portable `schema_version: 1` bundle (excludes `settings`, `raw_events`, `memories_vec`, `client_connections`; re-scrubs secrets).
+- `0x1-memory import <path|-> [--dry-run] [--remap-project <old=new>] [--no-backup]` — Create pre-import `VACUUM INTO` snapshot, remap projects by normalized Git `remote_url`, merge memories deterministically (LWW), and let the background worker rebuild vectors.
+- `0x1-memory sync init [remote] [--vault-dir <dir>] [--branch main] [--encrypt] [--key-file <path>]` — Initialize per-memory Git vault (`projects/<id>.json[.age]`, `memories/<bucket>/<id>.json[.age]`), rejecting GitHub Gists and public GitHub repos.
+- `0x1-memory sync [--pull] [--push] [--dry-run]` — Pull, LWW-merge, materialize dirty records (enforcing `privacy_mode == 'full'` and content-hash dirty tracking), and push.
+- `0x1-memory sync keygen [--import <path>] [--force]` / `sync verify` / `sync encrypt <--enable|--disable>` — Manage `age` X25519 keys outside the vault and audit vault integrity, decryption, secret redaction, and privacy gates.
+
+---
+
+## 8. Backup, Portable Export & Encrypted Cross-Device Sync
+
+Designed around the findings in [`docs/research/backup-export-sync.md`](research/backup-export-sync.md):
+
+1. **Local Atomic Backups:** Never copy an active WAL database via `cp`; snapshots always use SQLite `VACUUM INTO` into `~/.0x1-memory/backups/` with owner-only (`0600`) file permissions.
+2. **Portable Migration (`schema_version: 1`):** Exports clean JSON or JSONL containing `projects` (without machine-specific `root_paths_json`), re-scrubbed `memories`, and optional `recall_stats`. Imported memories immediately populate `memories_fts` via triggers and automatically backfill local embeddings (`memories_missing_embeddings`).
+3. **Private Git Vault + Optional `age` E2EE:** Sync uses a dual-layer vault with 1 file per memory ID (`mem_<uuid_v7>`) so concurrent devices create zero structural Git merge conflicts, while Last-Write-Wins (`updated_at` + deterministic tie-breakers) resolves simultaneous edits to the same memory. Projects with `local_only`/`paused`/`private` privacy are hard-excluded, public GitHub repos and Gists are blocked, and enabling `--encrypt` wraps each record file with X25519 `age` (`*.json.age`) with the private key kept outside the vault.

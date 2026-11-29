@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, formatLocalTime, formatUsd, formatUtcTime } from '../api';
+import { BackupSyncPanel } from '../components/BackupSyncPanel';
 import { ModalDialog } from '../components/ModalDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
 import type {
   ConnectionTestResult,
   DaemonInfo,
+  Project,
   ProviderBalanceView,
   SettingsView,
   UpdateStatusResponse,
@@ -105,6 +107,7 @@ function effectiveBaseUrl(provider: string, baseUrl: string) {
 interface EnginePageProps {
   active: boolean;
   sseUsageTick: number;
+  projects: Project[];
   summary: UsageSummary | null;
   daemon: DaemonInfo | null;
   daemonLoading?: boolean;
@@ -119,6 +122,7 @@ interface EnginePageProps {
 export function EnginePage({
   active,
   sseUsageTick,
+  projects,
   summary,
   daemon,
   daemonLoading = false,
@@ -1057,6 +1061,12 @@ export function EnginePage({
           }}
         />
       </section>
+
+      <BackupSyncPanel
+        projects={projects}
+        daemonDataDir={daemon?.data_dir}
+        onDataChanged={onSaved}
+      />
 
       <section className="panel">
         <div className="panel-header">

@@ -232,6 +232,14 @@ impl MemoryDb {
         if !has_host {
             conn.execute("ALTER TABLE sessions ADD COLUMN host TEXT", [])?;
         }
+        let has_deleted_at: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'deleted_at')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_deleted_at {
+            conn.execute("ALTER TABLE memories ADD COLUMN deleted_at TEXT", [])?;
+        }
         Ok(())
     }
 
@@ -640,7 +648,7 @@ impl MemoryDb {
                     CASE WHEN s.ended_at IS NOT NULL OR s.status = 'ended' THEN 'ended'
                          WHEN s.last_turn_at >= ?5 THEN 'active' ELSE 'idle' END,
                     (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0),
-                    (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id)
+                    (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
              FROM page s
              LEFT JOIN projects p ON p.id = s.project_id
              ORDER BY s.last_turn_at DESC, s.id",
@@ -1065,7 +1073,7 @@ impl MemoryDb {
         let conn = self.conn.lock().unwrap();
         if let Some(rowid) = conn
             .query_row(
-                "SELECT rowid FROM memories WHERE id = ?1",
+                "SELECT rowid FROM memories WHERE id = ?1 AND status != 'deleted'",
                 params![memory_id],
                 |r| r.get::<_, i64>(0),
             )
@@ -1086,7 +1094,7 @@ impl MemoryDb {
         }
         let conn = self.conn.lock().unwrap();
         let mut out = Vec::with_capacity(ids.len());
-        let sql = format!("{MEMORY_SELECT} WHERE m.id = ?1");
+        let sql = format!("{MEMORY_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
         let mut stmt = conn.prepare(&sql)?;
         for id in ids {
             if let Some(mem) = stmt.query_row(params![id], row_to_memory).optional()? {
@@ -1150,7 +1158,7 @@ impl MemoryDb {
     pub fn update_memory(&self, id: &str, patch: UpdateMemoryInput) -> Result<Option<Memory>> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
-        let mem_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1");
+        let mem_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
         let existing = tx
             .query_row(&mem_sql, params![id], row_to_memory)
             .optional()?;
@@ -1190,13 +1198,24 @@ impl MemoryDb {
             };
         }
         mem.updated_at = Utc::now().to_rfc3339();
+        let deleted_at = if mem.status == "deleted" {
+            mem.title.clear();
+            mem.summary.clear();
+            mem.content.clear();
+            mem.files.clear();
+            mem.tags.clear();
+            mem.superseded_by = None;
+            Some(mem.updated_at.clone())
+        } else {
+            None
+        };
 
         let files_json = serde_json::to_string(&mem.files)?;
         let tags_json = serde_json::to_string(&mem.tags)?;
         tx.execute(
             "UPDATE memories
              SET title = ?2, summary = ?3, content = ?4, files_json = ?5, tags_json = ?6,
-                 status = ?7, superseded_by = ?8, updated_at = ?9
+                 status = ?7, superseded_by = ?8, updated_at = ?9, deleted_at = ?10
              WHERE id = ?1",
             params![
                 mem.id,
@@ -1207,13 +1226,20 @@ impl MemoryDb {
                 tags_json,
                 mem.status,
                 mem.superseded_by,
-                mem.updated_at
+                mem.updated_at,
+                deleted_at
             ],
         )?;
-        if text_changed {
+        if text_changed || mem.status == "deleted" {
             // Drop stale vector immediately so FTS5 matches edited text until re-embedded.
             tx.execute(
                 "DELETE FROM memories_vec WHERE memory_rowid = (SELECT rowid FROM memories WHERE id = ?1)",
+                params![mem.id],
+            )?;
+        }
+        if mem.status == "deleted" {
+            tx.execute(
+                "DELETE FROM memory_recall_stats WHERE memory_id = ?1",
                 params![mem.id],
             )?;
         }
@@ -1224,14 +1250,16 @@ impl MemoryDb {
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
-        if let Some(rowid) = tx
+        if let Some((rowid, status)) = tx
             .query_row(
-                "SELECT rowid FROM memories WHERE id = ?1",
+                "SELECT rowid, status FROM memories WHERE id = ?1",
                 params![id],
-                |r| r.get::<_, i64>(0),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
+            && status != "deleted"
         {
+            let now = Utc::now().to_rfc3339();
             tx.execute(
                 "DELETE FROM memories_vec WHERE memory_rowid = ?1",
                 params![rowid],
@@ -1240,7 +1268,13 @@ impl MemoryDb {
                 "DELETE FROM memory_recall_stats WHERE memory_id = ?1",
                 params![id],
             )?;
-            tx.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+            tx.execute(
+                "UPDATE memories
+                 SET title = '', summary = '', content = '', files_json = '[]', tags_json = '[]',
+                     status = 'deleted', superseded_by = NULL, updated_at = ?2, deleted_at = ?2
+                 WHERE id = ?1",
+                params![id, now],
+            )?;
             tx.commit()?;
             Ok(true)
         } else {
@@ -1418,7 +1452,7 @@ impl MemoryDb {
 
     pub fn memory_context(&self, memory_id: &str) -> Result<Option<MemoryContextResponse>> {
         let conn = self.conn.lock().unwrap();
-        let mem_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1");
+        let mem_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
         let Some(memory) = conn
             .query_row(&mem_sql, params![memory_id], row_to_memory)
             .optional()?
@@ -1440,7 +1474,8 @@ impl MemoryDb {
             .filter(|id| seen_ids.insert(id.clone()))
             .collect();
         if !extra_ids.is_empty() {
-            let extra_sql = format!("{GRAPH_NODE_SELECT} WHERE m.id = ?1");
+            let extra_sql =
+                format!("{GRAPH_NODE_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
             let mut stmt = conn.prepare(&extra_sql)?;
             for id in extra_ids {
                 if let Some(rec) = stmt
@@ -1633,6 +1668,52 @@ impl MemoryDb {
             ))
         })?;
         Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn count_missing_embeddings(&self, exclude_local_only: bool) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM memories m
+             LEFT JOIN memories_vec v ON v.memory_rowid = m.rowid
+             LEFT JOIN projects p ON p.id = m.project_id
+             WHERE v.memory_rowid IS NULL
+               AND m.status IN ('active', 'pinned')
+               AND (?1 = 0 OR COALESCE(p.privacy_mode, 'full') != 'local_only')",
+            params![exclude_local_only as i64],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn vacuum_backup_to(&self, dest: &Path) -> Result<u64> {
+        if dest.exists() {
+            anyhow::bail!("Backup target already exists: {}", dest.display());
+        }
+        if let Some(parent) = dest.parent() {
+            let need_create = !parent.as_os_str().is_empty() && !parent.exists();
+            ensure_parent_dir(dest)?;
+            #[cfg(unix)]
+            if need_create {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(std::fs::metadata(dest)?.len())
+    }
+
+    /// Runs a closure with exclusive access to the underlying SQLite connection.
+    /// The closure MUST NOT call any `&MemoryDb` methods (non-reentrant mutex).
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        f(&conn)
     }
 
     // --- Usage Ledger & Budget ---
@@ -2542,10 +2623,11 @@ fn active_cutoff() -> String {
 }
 
 fn has_existing_user_data_locked(conn: &Connection) -> Result<bool> {
-    let has_memories: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)", [], |r| {
-            r.get::<_, i64>(0)
-        })? != 0;
+    let has_memories: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE status != 'deleted' LIMIT 1)",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
     let has_prior_conn: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM client_connections WHERE connected = 1 LIMIT 1)",
         [],
@@ -2613,7 +2695,8 @@ fn count_filtered_memories_locked(
 
 // ?1 is reserved for the search input, row limit, or page offset.
 const MEMORY_FILTER_PREDICATE: &str = "
-    (?2 OR m.status IN ('active', 'pinned'))
+    m.status != 'deleted'
+    AND (?2 OR m.status IN ('active', 'pinned'))
     AND (?3 IS NULL OR m.project_id = ?3 OR m.scope = 'global')
     AND (?4 IS NULL OR m.scope = ?4)
     AND (?5 IS NULL OR m.memory_type = ?5)
@@ -2669,7 +2752,7 @@ fn memory_timeline_locked(
 ) -> Result<Vec<MemoryHit>> {
     let anchor: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT created_at, project_id FROM memories WHERE id = ?1",
+            "SELECT created_at, project_id FROM memories WHERE id = ?1 AND status != 'deleted'",
             params![anchor_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2681,7 +2764,7 @@ fn memory_timeline_locked(
 
     let mut older = query_timeline_side(conn, project_id.as_deref(), &anchor_time, true, before)?;
     older.reverse();
-    let anchor_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1");
+    let anchor_sql = format!("{MEMORY_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
     let anchor_mem = conn
         .query_row(&anchor_sql, params![anchor_id], row_to_memory)
         .optional()?;
@@ -2701,7 +2784,7 @@ fn memory_lineage_locked(conn: &Connection, anchor: &Memory) -> Result<Vec<Memor
 
     let mut prev_chain = Vec::new();
     let prev_sql = format!(
-        "{MEMORY_HIT_SELECT} WHERE m.superseded_by = ?1 ORDER BY m.created_at DESC LIMIT 1"
+        "{MEMORY_HIT_SELECT} WHERE m.superseded_by = ?1 AND m.status != 'deleted' ORDER BY m.created_at DESC LIMIT 1"
     );
     let mut prev_stmt = conn.prepare(&prev_sql)?;
     let mut cursor = anchor.id.clone();
@@ -2721,7 +2804,7 @@ fn memory_lineage_locked(conn: &Connection, anchor: &Memory) -> Result<Vec<Memor
     prev_chain.reverse();
 
     let mut next_chain = Vec::new();
-    let next_sql = format!("{MEMORY_HIT_SELECT} WHERE m.id = ?1");
+    let next_sql = format!("{MEMORY_HIT_SELECT} WHERE m.id = ?1 AND m.status != 'deleted'");
     let mut next_stmt = conn.prepare(&next_sql)?;
     let mut next_cursor = anchor.superseded_by.clone();
     for _ in 0..20 {
@@ -3417,11 +3500,11 @@ fn query_timeline_side(
     }
     let sql = if older {
         format!(
-            "{MEMORY_HIT_SELECT} WHERE (?1 IS NULL OR m.project_id = ?1) AND m.created_at < ?2 ORDER BY m.created_at DESC LIMIT ?3"
+            "{MEMORY_HIT_SELECT} WHERE m.status != 'deleted' AND (?1 IS NULL OR m.project_id = ?1) AND m.created_at < ?2 ORDER BY m.created_at DESC LIMIT ?3"
         )
     } else {
         format!(
-            "{MEMORY_HIT_SELECT} WHERE (?1 IS NULL OR m.project_id = ?1) AND m.created_at > ?2 ORDER BY m.created_at ASC LIMIT ?3"
+            "{MEMORY_HIT_SELECT} WHERE m.status != 'deleted' AND (?1 IS NULL OR m.project_id = ?1) AND m.created_at > ?2 ORDER BY m.created_at ASC LIMIT ?3"
         )
     };
     let mut stmt = conn.prepare(&sql)?;
@@ -3873,5 +3956,118 @@ mod tests {
         let missing = db.memories_missing_embeddings(10, false).unwrap();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].0, created.id);
+    }
+
+    #[test]
+    fn delete_memory_creates_tombstone_and_hides_from_all_queries() {
+        let db = MemoryDb::open_in_memory().unwrap();
+        let proj = ProjectIdentity {
+            id: "proj_tomb".into(),
+            name: "tomb".into(),
+            remote_url: Some("github.com/u/tomb".into()),
+            root_path: "/tmp/tomb".into(),
+            branch: Some("main".into()),
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let vec = unit_vec(2);
+        let mem = db
+            .create_memory(
+                NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some("proj_tomb".into()),
+                    session_id: None,
+                    source_client: Some("claude-code".into()),
+                    memory_type: "decision".into(),
+                    title: "Tombstone vanish sentinel".into(),
+                    summary: "Sentinel summary".into(),
+                    content: "Sentinel detailed content".into(),
+                    files: Some(vec!["src/lib.rs".into()]),
+                    tags: Some(vec!["tombstone".into()]),
+                    status: Some("pinned".into()),
+                    supersedes_id: None,
+                },
+                Some(&vec),
+            )
+            .unwrap();
+        db.record_memory_recalls(std::slice::from_ref(&mem.id), "claude-code")
+            .unwrap();
+
+        assert!(db.delete_memory(&mem.id).unwrap());
+        // Deleting a second time returns false (already a tombstone).
+        assert!(!db.delete_memory(&mem.id).unwrap());
+
+        assert!(
+            db.get_memories_by_ids(std::slice::from_ref(&mem.id))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.search_memories(
+                &SearchFilter {
+                    query: Some("Sentinel".into()),
+                    include_inactive: Some(true),
+                    ..Default::default()
+                },
+                Some(&vec)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            db.search_memories(
+                &SearchFilter {
+                    include_inactive: Some(true),
+                    ..Default::default()
+                },
+                None
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            db.build_memory_graph(
+                &SearchFilter {
+                    include_inactive: Some(true),
+                    ..Default::default()
+                },
+                50,
+                None
+            )
+            .unwrap()
+            .nodes
+            .is_empty()
+        );
+        assert!(db.memory_context(&mem.id).unwrap().is_none());
+        assert!(db.memory_timeline(&mem.id, 5, 5).unwrap().is_empty());
+
+        let summary = db
+            .usage_summary(&Settings::for_testing(), "fts_only".into())
+            .unwrap();
+        assert_eq!(summary.total_memories, 0);
+        let (briefing, count) = db.build_session_briefing(Some("proj_tomb"), 450).unwrap();
+        assert_eq!(count, 0);
+        assert!(briefing.is_empty());
+
+        db.with_conn(|conn| {
+            let (status, title, summary, content, deleted_at): (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+            ) = conn.query_row(
+                "SELECT status, title, summary, content, deleted_at FROM memories WHERE id = ?1",
+                params![mem.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            assert_eq!(status, "deleted");
+            assert!(title.is_empty());
+            assert!(summary.is_empty());
+            assert!(content.is_empty());
+            assert!(deleted_at.is_some());
+            Ok(())
+        })
+        .unwrap();
     }
 }
