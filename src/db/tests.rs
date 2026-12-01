@@ -1,0 +1,681 @@
+use super::*;
+use crate::project::ProjectIdentity;
+
+fn unit_vec(idx: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; EMBEDDING_DIM];
+    v[idx % EMBEDDING_DIM] = 1.0;
+    v
+}
+
+#[test]
+fn hybrid_fts_and_vector_rrf_plus_supersede() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let proj = ProjectIdentity {
+        id: "proj_demo".into(),
+        name: "demo".into(),
+        remote_url: Some("github.com/u/demo".into()),
+        root_path: "/tmp/demo".into(),
+        branch: Some("main".into()),
+    };
+    db.upsert_project(&proj).unwrap();
+
+    let m1 = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_demo".into()),
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "decision".into(),
+                title: "Store auth tokens in localStorage".into(),
+                summary: "Initial JWT auth decision".into(),
+                content: "Stored JWT in localStorage temporarily".into(),
+                files: Some(vec!["src/auth.ts".into()]),
+                tags: Some(vec!["auth".into()]),
+                status: None,
+                supersedes_id: None,
+            },
+            Some(&unit_vec(1)),
+        )
+        .unwrap();
+
+    let m2 = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_demo".into()),
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "decision".into(),
+                title: "Migrated session auth to httpOnly cookies".into(),
+                summary: "Replaced localStorage JWT with secure httpOnly cookies".into(),
+                content: "Switched login persistence to httpOnly cookies to prevent XSS".into(),
+                files: Some(vec!["src/auth.ts".into()]),
+                tags: Some(vec!["auth".into(), "security".into()]),
+                status: Some("pinned".into()),
+                supersedes_id: Some(m1.id.clone()),
+            },
+            Some(&unit_vec(2)),
+        )
+        .unwrap();
+
+    // Superseded memory excluded by default; vector match finds m2 even with different wording
+    let hits = db
+        .search_memories(
+            &SearchFilter {
+                query: Some("login persistence".into()),
+                project_id: Some("proj_demo".into()),
+                ..Default::default()
+            },
+            Some(&unit_vec(2)),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, m2.id);
+    assert_eq!(hits[0].source_client, "codex");
+
+    // Briefing respects compact budget and shows cross-client pinned entry
+    let (briefing, count) = db.build_session_briefing(Some("proj_demo"), 400).unwrap();
+    assert_eq!(count, 1);
+    assert!(briefing.contains("httpOnly cookies"));
+    assert!(briefing.contains(&m2.id));
+
+    // Regression test: memory_timeline must not deadlock on self.conn Mutex
+    let timeline = db.memory_timeline(&m2.id, 3, 3).unwrap();
+    assert!(timeline.iter().any(|h| h.id == m2.id));
+}
+
+#[test]
+fn onboarding_seed_auto_skips_upgrading_users_without_overwriting_explicit_false() {
+    // Fresh user stays incomplete
+    let fresh = MemoryDb::open_in_memory().unwrap();
+    assert!(!fresh.seed_onboarding_if_existing(false).unwrap());
+    assert!(!fresh.get_settings().unwrap().onboarding_completed);
+
+    // Upgrading user with detected client config (even on mismatched port) auto-skips
+    let upgraded_client = MemoryDb::open_in_memory().unwrap();
+    assert!(upgraded_client.seed_onboarding_if_existing(true).unwrap());
+    assert!(upgraded_client.get_settings().unwrap().onboarding_completed);
+
+    // Upgrading user with existing memory auto-skips
+    let upgraded_mem = MemoryDb::open_in_memory().unwrap();
+    upgraded_mem
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("ui".into()),
+                memory_type: "pattern".into(),
+                title: "Existing".into(),
+                summary: "Prior v0.1.2 memory".into(),
+                content: "Stored before onboarding existed".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(upgraded_mem.seed_onboarding_if_existing(false).unwrap());
+    assert!(upgraded_mem.get_settings().unwrap().onboarding_completed);
+
+    // Explicit onboarding_completed=false is preserved
+    let mut s = upgraded_mem.get_settings().unwrap();
+    s.onboarding_completed = false;
+    upgraded_mem.save_settings(&s).unwrap();
+    assert!(!upgraded_mem.seed_onboarding_if_existing(true).unwrap());
+    assert!(!upgraded_mem.get_settings().unwrap().onboarding_completed);
+}
+
+#[test]
+fn graph_edges_lineage_recalls_and_briefing_breakdown() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let proj = ProjectIdentity {
+        id: "proj_g".into(),
+        name: "graph-proj".into(),
+        remote_url: None,
+        root_path: "/tmp/graph-proj".into(),
+        branch: Some("main".into()),
+    };
+    db.upsert_project(&proj).unwrap();
+    let sess = db
+        .upsert_session("proj_g", "codex", "ext-sess-1", Some("main"))
+        .unwrap();
+
+    let m1 = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_g".into()),
+                session_id: Some(sess.id.clone()),
+                source_client: Some("codex".into()),
+                memory_type: "decision".into(),
+                title: "Initial auth".into(),
+                summary: "Use cookies".into(),
+                content: "Longer detail body for archive token estimation check".into(),
+                files: Some(vec!["src/auth.rs".into()]),
+                tags: Some(vec!["auth".into(), "security".into()]),
+                status: None,
+                supersedes_id: None,
+            },
+            Some(&unit_vec(10)),
+        )
+        .unwrap();
+
+    let m2 = db
+            .create_memory(
+                NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some("proj_g".into()),
+                    session_id: Some(sess.id.clone()),
+                    source_client: Some("claude-code".into()),
+                    memory_type: "decision".into(),
+                    title: "Rotated refresh tokens".into(),
+                    summary: "Added rotation to auth cookies".into(),
+                    content: "Updated src/auth.rs to rotate refresh tokens on every refresh exchange, revoking reused tokens immediately to mitigate replay attacks and token theft across sessions.".repeat(3),
+                    files: Some(vec!["src/auth.rs".into()]),
+                    tags: Some(vec!["auth".into()]),
+                    status: Some("pinned".into()),
+                    supersedes_id: Some(m1.id.clone()),
+                },
+                Some(&unit_vec(10)),
+            )
+            .unwrap();
+
+    // Record recalls and check sort filters
+    db.record_memory_recalls(std::slice::from_ref(&m2.id), "antigravity")
+        .unwrap();
+    let most_recalled = db
+        .search_memories(
+            &SearchFilter {
+                project_id: Some("proj_g".into()),
+                sort: Some("most_recalled".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(most_recalled[0].id, m2.id);
+    assert_eq!(most_recalled[0].recall_count, 1);
+    assert_eq!(most_recalled[0].last_recalled_clients, vec!["antigravity"]);
+
+    // Graph includes supersedes, same_file, same_session, semantic_similar, shared_tag
+    let graph = db
+        .build_memory_graph(
+            &SearchFilter {
+                project_id: Some("proj_g".into()),
+                include_inactive: Some(true),
+                ..Default::default()
+            },
+            50,
+            None,
+        )
+        .unwrap();
+    assert_eq!(graph.nodes.len(), 2);
+    let kinds: HashSet<&str> = graph.edges.iter().map(|e| e.kind.as_str()).collect();
+    assert!(kinds.contains("supersedes"));
+    assert!(kinds.contains("same_file"));
+    assert!(kinds.contains("same_session"));
+    assert!(kinds.contains("semantic_similar"));
+    assert!(kinds.contains("shared_tag"));
+
+    // Context returns lineage + neighbors + timeline without Mutex deadlock
+    let ctx = db.memory_context(&m2.id).unwrap().unwrap();
+    assert_eq!(ctx.lineage.len(), 2);
+    assert_eq!(ctx.lineage[0].id, m1.id);
+    assert_eq!(ctx.lineage[1].id, m2.id);
+    assert!(!ctx.neighbors.is_empty());
+
+    // Detailed briefing breakdown
+    let (preview, included) = db
+        .build_session_briefing_detailed(Some("proj_g"), 450)
+        .unwrap();
+    assert_eq!(included, vec![m2.id.clone()]);
+    assert!(!preview.sections.is_empty());
+    assert!(preview.archive_approx_tokens > preview.approx_tokens);
+}
+
+#[test]
+fn upsert_project_reuses_existing_id_when_remote_url_changes() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let p1 = db
+        .upsert_project(&ProjectIdentity {
+            id: "proj_old_remote".into(),
+            name: "nahiarhdlog".into(),
+            remote_url: Some("github.com/nahiarhd/nahiarhdlog".into()),
+            root_path: "/tmp/0x1log".into(),
+            branch: Some("main".into()),
+        })
+        .unwrap();
+    let p2 = db
+        .upsert_project(&ProjectIdentity {
+            id: "proj_new_remote".into(),
+            name: "0x1-log".into(),
+            remote_url: Some("github.com/raihan0x1/0x1-log".into()),
+            root_path: "/tmp/0x1log".into(),
+            branch: Some("main".into()),
+        })
+        .unwrap();
+
+    assert_eq!(p2.id, p1.id);
+    assert_eq!(p2.name, "0x1-log");
+    assert_eq!(
+        p2.remote_url.as_deref(),
+        Some("github.com/raihan0x1/0x1-log")
+    );
+    assert_eq!(db.list_projects().unwrap().len(), 1);
+}
+
+#[test]
+fn normalize_legacy_clients_cleans_memory_recall_stats() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_recall.db");
+    let mem_id = {
+        let db = MemoryDb::open(&db_path).unwrap();
+        let m = db
+            .create_memory(
+                NewMemoryInput {
+                    scope: Some("global".into()),
+                    project_id: None,
+                    session_id: None,
+                    source_client: Some("antigravity".into()),
+                    memory_type: "preference".into(),
+                    title: "Legacy recall test".into(),
+                    summary: "Checks recall client cleanup".into(),
+                    content: "Detail".into(),
+                    files: None,
+                    tags: None,
+                    status: None,
+                    supersedes_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+                "INSERT INTO memory_recall_stats(memory_id, recall_count, last_recalled_at, clients_json)
+                 VALUES (?1, 3, '2026-11-28T00:00:00Z', '[\"go-http-client/1.1\", \"antigravity\", \"Go-http-client/1.1\"]')",
+                params![m.id],
+            )
+            .unwrap();
+        raw.execute(
+            "DELETE FROM settings WHERE key = '_meta:clients_normalized_v2'",
+            [],
+        )
+        .unwrap();
+        m.id
+    };
+
+    let reopened = MemoryDb::open(&db_path).unwrap();
+    let loaded = reopened.get_memories_by_ids(&[mem_id]).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].recall_count, 3);
+    assert_eq!(loaded[0].last_recalled_clients, vec!["mcp", "antigravity"]);
+}
+
+#[test]
+fn update_memory_invalidates_stale_vector_and_marks_unembedded() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let mut vec = vec![0.0f32; crate::db::EMBEDDING_DIM];
+    vec[0] = 1.0;
+    let created = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("opencode".into()),
+                memory_type: "decision".into(),
+                title: "Original heading".into(),
+                summary: "Original summary".into(),
+                content: "Original body".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            Some(&vec),
+        )
+        .unwrap();
+    assert!(
+        db.memories_missing_embeddings(10, false)
+            .unwrap()
+            .is_empty()
+    );
+
+    db.update_memory(
+        &created.id,
+        UpdateMemoryInput {
+            status: None,
+            title: Some("Rewritten heading".into()),
+            summary: None,
+            content: None,
+            files: None,
+            tags: None,
+            superseded_by: None,
+        },
+    )
+    .unwrap();
+
+    let missing = db.memories_missing_embeddings(10, false).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].0, created.id);
+}
+
+#[test]
+fn delete_memory_creates_tombstone_and_hides_from_all_queries() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let proj = ProjectIdentity {
+        id: "proj_tomb".into(),
+        name: "tomb".into(),
+        remote_url: Some("github.com/u/tomb".into()),
+        root_path: "/tmp/tomb".into(),
+        branch: Some("main".into()),
+    };
+    db.upsert_project(&proj).unwrap();
+
+    let vec = unit_vec(2);
+    let mem = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_tomb".into()),
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "decision".into(),
+                title: "Tombstone vanish sentinel".into(),
+                summary: "Sentinel summary".into(),
+                content: "Sentinel detailed content".into(),
+                files: Some(vec!["src/lib.rs".into()]),
+                tags: Some(vec!["tombstone".into()]),
+                status: Some("pinned".into()),
+                supersedes_id: None,
+            },
+            Some(&vec),
+        )
+        .unwrap();
+    db.record_memory_recalls(std::slice::from_ref(&mem.id), "claude-code")
+        .unwrap();
+
+    assert!(db.delete_memory(&mem.id).unwrap());
+    // Deleting a second time returns false (already a tombstone).
+    assert!(!db.delete_memory(&mem.id).unwrap());
+
+    assert!(
+        db.get_memories_by_ids(std::slice::from_ref(&mem.id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.search_memories(
+            &SearchFilter {
+                query: Some("Sentinel".into()),
+                include_inactive: Some(true),
+                ..Default::default()
+            },
+            Some(&vec)
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        db.search_memories(
+            &SearchFilter {
+                include_inactive: Some(true),
+                ..Default::default()
+            },
+            None
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        db.build_memory_graph(
+            &SearchFilter {
+                include_inactive: Some(true),
+                ..Default::default()
+            },
+            50,
+            None
+        )
+        .unwrap()
+        .nodes
+        .is_empty()
+    );
+    assert!(db.memory_context(&mem.id).unwrap().is_none());
+    assert!(db.memory_timeline(&mem.id, 5, 5).unwrap().is_empty());
+
+    let summary = db
+        .usage_summary(&Settings::for_testing(), "fts_only".into())
+        .unwrap();
+    assert_eq!(summary.total_memories, 0);
+    let (briefing, count) = db.build_session_briefing(Some("proj_tomb"), 450).unwrap();
+    assert_eq!(count, 0);
+    assert!(briefing.is_empty());
+
+    db.with_conn(|conn| {
+        let (status, title, summary, content, deleted_at): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = conn.query_row(
+            "SELECT status, title, summary, content, deleted_at FROM memories WHERE id = ?1",
+            params![mem.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(status, "deleted");
+        assert!(title.is_empty());
+        assert!(summary.is_empty());
+        assert!(content.is_empty());
+        assert!(deleted_at.is_some());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn list_sessions_paged_hide_empty_excludes_zero_memory_and_zero_pending_sessions() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let proj = ProjectIdentity {
+        id: "proj_s".into(),
+        name: "sess-proj".into(),
+        remote_url: None,
+        root_path: "/tmp/sess-proj".into(),
+        branch: Some("main".into()),
+    };
+    db.upsert_project(&proj).unwrap();
+
+    let empty_sess = db
+        .upsert_session(&proj.id, "claude-code", "scratch-empty", Some("main"))
+        .unwrap();
+    let mem_sess = db
+        .upsert_session(&proj.id, "codex", "with-memory", Some("main"))
+        .unwrap();
+    let queued_sess = db
+        .upsert_session(&proj.id, "antigravity", "with-pending", Some("main"))
+        .unwrap();
+
+    db.create_memory(
+        NewMemoryInput {
+            scope: Some("project".into()),
+            project_id: Some(proj.id.clone()),
+            session_id: Some(mem_sess.id.clone()),
+            source_client: Some("codex".into()),
+            memory_type: "decision".into(),
+            title: "Session has memory".into(),
+            summary: "Kept when hiding empty".into(),
+            content: "Details".into(),
+            files: None,
+            tags: None,
+            status: None,
+            supersedes_id: None,
+        },
+        None,
+    )
+    .unwrap();
+    db.insert_raw_event(
+        &queued_sess.id,
+        &proj.id,
+        "antigravity",
+        "tool_use",
+        Some("run_command"),
+        "{}",
+    )
+    .unwrap();
+
+    let (all_rows, all_total) = db
+        .list_sessions_paged(Some(&proj.id), None, false, 10, 0)
+        .unwrap();
+    assert_eq!(all_total, 3);
+    assert!(all_rows.iter().any(|s| s.id == empty_sess.id));
+
+    let (filtered_rows, filtered_total) = db
+        .list_sessions_paged(Some(&proj.id), None, true, 10, 0)
+        .unwrap();
+    assert_eq!(filtered_total, 2);
+    assert!(!filtered_rows.iter().any(|s| s.id == empty_sess.id));
+    assert!(filtered_rows.iter().any(|s| s.id == mem_sess.id));
+    assert!(filtered_rows.iter().any(|s| s.id == queued_sess.id));
+}
+
+#[test]
+fn model_sig_isolates_vector_search_and_graph_and_triggers_reembed() {
+    use crate::config::Settings;
+    use crate::embed::EmbeddingVector;
+
+    let db = MemoryDb::open_in_memory().unwrap();
+    let v_local_a = EmbeddingVector {
+        values: unit_vec(0),
+        model_sig: "local_onnx:all-MiniLM-L6-v2:384".into(),
+    };
+    let v_local_b = EmbeddingVector {
+        values: unit_vec(0),
+        model_sig: "local_onnx:all-MiniLM-L6-v2:384".into(),
+    };
+
+    let m1 = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "decision".into(),
+                title: "Alpha vector note".into(),
+                summary: "Stored under local model".into(),
+                content: "Alpha body without overlap".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            Some(&v_local_a),
+        )
+        .unwrap();
+    let m2 = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "decision".into(),
+                title: "Beta vector note".into(),
+                summary: "Stored under local model".into(),
+                content: "Beta body without overlap".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            Some(&v_local_b),
+        )
+        .unwrap();
+
+    // Same model: pure semantic query (non-matching text) finds hits + graph connects semantic pair.
+    let same_hits = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("unmatchedkeywordxyz".into()),
+                ..Default::default()
+            },
+            Some(&v_local_a),
+        )
+        .unwrap();
+    assert_eq!(same_hits.len(), 2);
+    let local_graph = db
+        .build_memory_graph_with_vector(&SearchFilter::default(), 20, Some(&v_local_a))
+        .unwrap();
+    assert!(
+        local_graph
+            .edges
+            .iter()
+            .any(|e| e.kind == "semantic_similar")
+    );
+    assert_eq!(db.count_missing_embeddings(false).unwrap(), 0);
+
+    // Switch settings to Gemini API embedding -> model_sig mismatch triggers re-embed & isolates KNN/graph.
+    let gemini = Settings {
+        embedding_mode: "api".into(),
+        provider: "gemini".into(),
+        embedding_model: "gemini-embedding-2".into(),
+        ..Settings::default()
+    };
+    db.save_settings(&gemini).unwrap();
+
+    assert_eq!(db.count_missing_embeddings(false).unwrap(), 2);
+    let q_gemini = EmbeddingVector {
+        values: unit_vec(0),
+        model_sig: "api:gemini-embedding-2:384".into(),
+    };
+    let cross_hits = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("unmatchedkeywordxyz".into()),
+                ..Default::default()
+            },
+            Some(&q_gemini),
+        )
+        .unwrap();
+    assert!(cross_hits.is_empty());
+
+    let mismatched_graph = db
+        .build_memory_graph_with_vector(&SearchFilter::default(), 20, Some(&q_gemini))
+        .unwrap();
+    assert!(
+        mismatched_graph
+            .edges
+            .iter()
+            .all(|e| e.kind != "semantic_similar")
+    );
+
+    // Re-embed under the new model -> restores KNN search and semantic graph edges.
+    db.set_memory_embedding_for_model(&m1.id, &q_gemini)
+        .unwrap();
+    db.set_memory_embedding_for_model(&m2.id, &q_gemini)
+        .unwrap();
+    assert_eq!(db.count_missing_embeddings(false).unwrap(), 0);
+    let reembedded_hits = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("unmatchedkeywordxyz".into()),
+                ..Default::default()
+            },
+            Some(&q_gemini),
+        )
+        .unwrap();
+    assert_eq!(reembedded_hits.len(), 2);
+    let reembedded_graph = db
+        .build_memory_graph_with_vector(&SearchFilter::default(), 20, Some(&q_gemini))
+        .unwrap();
+    assert!(
+        reembedded_graph
+            .edges
+            .iter()
+            .any(|e| e.kind == "semantic_similar")
+    );
+}

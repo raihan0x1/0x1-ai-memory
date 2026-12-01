@@ -222,9 +222,12 @@ export function BriefingPreviewModal({
               </div>
               {sec.items.map((item) => (
                 <div key={item.id} className="briefing-item-row">
-                  <div className="tag-row" style={{ minWidth: 0 }}>
+                  <div className="briefing-item-main">
                     <span className={`tag ${item.source_client}`}>{item.source_client}</span>
-                    <span style={{ color: item.included ? 'var(--color-ink)' : 'var(--color-muted)' }}>
+                    <span
+                      className="briefing-item-title"
+                      style={{ color: item.included ? 'var(--color-ink)' : 'var(--color-muted)' }}
+                    >
                       {item.title}
                     </span>
                     {!item.included ? <span className="tag warn">budget trimmed</span> : null}

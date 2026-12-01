@@ -783,24 +783,28 @@ export function MemoryGraphCanvas({
               ? `Showing ${nodeCount.toLocaleString()} of ${total.toLocaleString()} ${total === 1 ? 'result' : 'results'} · ${edgeCount.toLocaleString()} ${edgeCount === 1 ? 'edge' : 'edges'}`
               : null}
           </span>
-          <button
-            type="button"
-            className="btn-subtle graph-ctrl-btn"
-            onClick={() => zoomBy(1.22)}
-            aria-label="Zoom in graph"
-            title="Zoom in (+)"
-          >
-            <IconZoomIn size={13} />
-          </button>
-          <button
-            type="button"
-            className="btn-subtle graph-ctrl-btn"
-            onClick={() => zoomBy(0.82)}
-            aria-label="Zoom out graph"
-            title="Zoom out (-)"
-          >
-            <IconZoomOut size={13} />
-          </button>
+          <fieldset className="seg-group" aria-label="Graph zoom controls">
+            <button
+              type="button"
+              className="seg-btn graph-ctrl-btn"
+              onClick={() => zoomBy(0.82)}
+              aria-label="Zoom out graph"
+              title="Zoom out (-)"
+            >
+              <IconZoomOut size={13} />
+              <span className="measure" aria-hidden="true">−</span>
+            </button>
+            <button
+              type="button"
+              className="seg-btn graph-ctrl-btn"
+              onClick={() => zoomBy(1.22)}
+              aria-label="Zoom in graph"
+              title="Zoom in (+)"
+            >
+              <IconZoomIn size={13} />
+              <span className="measure" aria-hidden="true">+</span>
+            </button>
+          </fieldset>
           <button
             type="button"
             className="btn-subtle graph-ctrl-btn"
@@ -954,23 +958,6 @@ export function MemoryGraphCanvas({
               : ''}
           </div>
 
-          <div className="graph-legend" aria-hidden="true">
-            {legendEntries.map(([name, color]) => (
-              <span key={name} className="graph-legend-item">
-                <span className="graph-swatch" style={{ background: color }} />
-                {name}
-              </span>
-            ))}
-            <span className="graph-legend-item">
-              <span className="graph-swatch graph-swatch--pinned" />
-              pinned
-            </span>
-            <span className="graph-legend-item">
-              <span className="graph-swatch graph-swatch--superseded" />
-              superseded
-            </span>
-          </div>
-
           {activeTooltipNode ? (
             <div className="graph-tooltip">
               <div className="tag-row">
@@ -988,6 +975,25 @@ export function MemoryGraphCanvas({
           ) : null}
         </div>
       )}
+
+      {!error && !loading && filteredData.nodes.length > 0 ? (
+        <div className="graph-legend" aria-hidden="true">
+          {legendEntries.map(([name, color]) => (
+            <span key={name} className="graph-legend-item">
+              <span className="graph-swatch" style={{ background: color }} />
+              {name}
+            </span>
+          ))}
+          <span className="graph-legend-item">
+            <span className="graph-swatch graph-swatch--pinned" />
+            pinned
+          </span>
+          <span className="graph-legend-item">
+            <span className="graph-swatch graph-swatch--superseded" />
+            superseded
+          </span>
+        </div>
+      ) : null}
     </section>
   );
 }

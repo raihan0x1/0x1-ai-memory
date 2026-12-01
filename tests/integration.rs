@@ -61,7 +61,7 @@ fn test_state(tmp: &std::path::Path) -> AppState {
         shutdown_tx,
         hook_state: HookState::default(),
         balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
-        sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        vault_sync: ox1_memory::sync::VaultSync::new(),
         port: 10101,
         data_dir: tmp.to_path_buf(),
         log_path: tmp.join("daemon.log"),

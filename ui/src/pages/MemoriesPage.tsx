@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react';
 import { api, formatLocalTime, formatUtcTime } from '../api';
 import { BriefingPreviewModal } from '../components/BriefingPreviewModal';
 import {
@@ -11,11 +11,14 @@ import {
   IconSearch,
   IconTag,
 } from '../components/Icons';
-import { MemoryGraphCanvas } from '../components/MemoryGraphCanvas';
 import { MemoryInspectorDrawer } from '../components/MemoryInspectorDrawer';
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
 import type { MemoryGraphResponse, MemoryHit, Project } from '../types';
+
+const MemoryGraphCanvas = lazy(() =>
+  import('../components/MemoryGraphCanvas').then((m) => ({ default: m.MemoryGraphCanvas })),
+);
 
 interface MemoriesPageProps {
   projects: Project[];
@@ -52,7 +55,7 @@ const CLIENT_OPTIONS = [
 ];
 
 const SORT_OPTIONS = [
-  { value: '', label: 'Best match / Recent' },
+  { value: '', label: 'Relevant / Recent' },
   { value: 'most_recalled', label: 'Most recalled' },
   { value: 'never_recalled', label: 'Never recalled' },
 ];
@@ -522,14 +525,27 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
       ) : null}
 
       {viewMode === 'graph' ? (
-        <MemoryGraphCanvas
-          graph={loading || error ? null : graphData}
-          loading={loading}
-          error={error}
-          selectedId={selectedMemoryId}
-          onSelectNode={(id) => setSelectedMemoryId(id)}
-          onRetry={reloadResults}
-        />
+        <Suspense
+          fallback={
+            <section className="panel" aria-busy="true" aria-label="Loading knowledge graph">
+              <div className="panel-body">
+                <div className="skeleton-row">
+                  <div className="skeleton-bar skeleton-bar--short" />
+                  <div className="skeleton-bar skeleton-bar--wide" />
+                </div>
+              </div>
+            </section>
+          }
+        >
+          <MemoryGraphCanvas
+            graph={loading || error ? null : graphData}
+            loading={loading}
+            error={error}
+            selectedId={selectedMemoryId}
+            onSelectNode={(id) => setSelectedMemoryId(id)}
+            onRetry={reloadResults}
+          />
+        </Suspense>
       ) : (
         <>
           {error ? (

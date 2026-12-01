@@ -10,15 +10,32 @@ pub struct ProjectIdentity {
     pub branch: Option<String>,
 }
 
+/// True for degenerate paths (empty, `.`, `..`, or filesystem roots like `/` or `C:\`)
+/// that must never be registered as a workspace project.
+pub fn is_degenerate_workspace_path(path: &Path) -> bool {
+    let s = path.as_os_str().to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let p = Path::new(trimmed);
+    p.parent().is_none() || p.file_name().is_none()
+}
+
 /// Resolves a working directory into a canonical cross-worktree, cross-agent ProjectIdentity.
 /// Reads `.git` directly without spawning a subprocess (<1ms).
 pub fn resolve_project(cwd: &Path) -> ProjectIdentity {
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let (repo_root, git_dir, common_dir) = find_git_dirs(&canonical);
+    let start_dir = if canonical.is_file() {
+        canonical.parent().unwrap_or(&canonical).to_path_buf()
+    } else {
+        canonical
+    };
+    let (repo_root, git_dir, common_dir) = find_git_dirs(&start_dir);
 
     let root_path = repo_root
         .clone()
-        .unwrap_or_else(|| canonical.clone())
+        .unwrap_or(start_dir)
         .to_string_lossy()
         .into_owned();
 
@@ -183,5 +200,32 @@ mod tests {
         assert_eq!(a, "github.com/user/0x1-ai-memory");
         assert_eq!(a, b);
         assert_eq!(b, c);
+    }
+
+    #[test]
+    fn rejects_degenerate_workspace_paths_and_resolves_file_paths() {
+        assert!(is_degenerate_workspace_path(Path::new("")));
+        assert!(is_degenerate_workspace_path(Path::new(".")));
+        assert!(is_degenerate_workspace_path(Path::new("..")));
+        assert!(is_degenerate_workspace_path(Path::new("/")));
+        assert!(is_degenerate_workspace_path(Path::new("./")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("demo-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/example/demo-repo.git\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let file = repo.join("src/lib.rs");
+        std::fs::write(&file, "pub fn ok() {}\n").unwrap();
+
+        assert!(!is_degenerate_workspace_path(&repo));
+        let from_file = resolve_project(&file);
+        let from_dir = resolve_project(&repo);
+        assert_eq!(from_file.id, from_dir.id);
+        assert_eq!(from_file.name, "demo-repo");
     }
 }

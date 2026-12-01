@@ -1,9 +1,23 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, formatLocalTime, formatUsd, formatUtcTime } from '../api';
-import { BackupSyncPanel } from '../components/BackupSyncPanel';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { api, formatLocalTime, formatPlatformName, formatUsd, formatUtcTime } from '../api';
 import { ModalDialog } from '../components/ModalDialog';
+
+const BackupSyncPanel = lazy(() =>
+  import('../components/BackupSyncPanel').then((m) => ({ default: m.BackupSyncPanel })),
+);
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
+import {
+  applyProviderPreset,
+  computeEnginePatch,
+  EMBEDDING_HINTS,
+  EMBEDDING_OPTIONS,
+  PROVIDER_OPTIONS,
+  PROVIDER_PRESETS,
+  settingsToEngineDraft,
+  validateEngineDraft,
+  type EngineDraft,
+} from '../controllers/engineModel';
 import type {
   ConnectionTestResult,
   DaemonInfo,
@@ -14,95 +28,6 @@ import type {
   UsageEntry,
   UsageSummary,
 } from '../types';
-
-const PROVIDER_PRESETS: Record<
-  string,
-  { label: string; meta: string; model: string; baseUrl: string; note: string }
-> = {
-  none: {
-    label: 'Distillation off',
-    meta: 'manual',
-    model: '',
-    baseUrl: '',
-    note: 'Save memories manually and search with the embedding mode selected below.',
-  },
-  openrouter: {
-    label: 'OpenRouter',
-    meta: 'API',
-    model: 'google/gemini-2.5-flash-lite',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    note: 'Uses the OpenRouter adapter and sends redacted turn activity to the Base URL below.',
-  },
-  gemini: {
-    label: 'Google Gemini API',
-    meta: 'API',
-    model: 'gemini-2.5-flash-lite',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    note: 'Uses the Gemini adapter and sends redacted turn activity to the Base URL below.',
-  },
-  ollama: {
-    label: 'Ollama (local LLM)',
-    meta: 'local',
-    model: 'qwen2.5-coder:7b',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    note: 'Use a loopback URL and a locally installed model for on-device distillation.',
-  },
-  openai_compatible: {
-    label: 'OpenAI-compatible endpoint',
-    meta: 'API',
-    model: 'gpt-4.1-nano',
-    baseUrl: 'https://api.openai.com/v1',
-    note: 'Redacted turn activity goes to the configured endpoint for distillation.',
-  },
-  cli_claude: {
-    label: 'Claude CLI (claude -p)',
-    meta: 'opt-in',
-    model: 'haiku',
-    baseUrl: '',
-    note: 'OPT-IN WARNING: Uses your Claude rolling quota and carries Anthropic consumer OAuth ToS caveats. Protected by OX1_MEMORY_INTERNAL=1 and disabled hooks.',
-  },
-  cli_codex: {
-    label: 'Codex CLI (codex exec)',
-    meta: 'opt-in',
-    model: '',
-    baseUrl: '',
-    note: 'OPT-IN WARNING: Uses your Codex or ChatGPT rolling quota. Runs ephemeral read-only with features.hooks=false.',
-  },
-  cli_agy: {
-    label: 'Antigravity CLI (agy -p)',
-    meta: 'opt-in',
-    model: '',
-    baseUrl: '',
-    note: 'OPT-IN WARNING: Uses Antigravity quota. Guarded by OX1_MEMORY_INTERNAL=1 recursion prevention.',
-  },
-};
-
-const PROVIDER_OPTIONS = Object.entries(PROVIDER_PRESETS).map(([value, p]) => ({
-  value,
-  label: p.label,
-  meta: p.meta,
-}));
-
-const EMBEDDING_OPTIONS = [
-  { value: 'local_onnx', label: 'Local ONNX', meta: '384d' },
-  { value: 'fts_only', label: 'Keyword search only', meta: 'FTS5' },
-  { value: 'api', label: 'API embeddings', meta: 'API' },
-];
-
-const EMBEDDING_HINTS: Record<string, string> = {
-  local_onnx: 'Keyword and meaning-based search. The model downloads once and runs on this device.',
-  fts_only: 'Matches keywords without downloading or running an embedding model.',
-  api: 'Sends global search queries and eligible memory content to the API below. Changing models requires re-embedding existing memory vectors for accurate results.',
-};
-
-function effectiveBaseUrl(provider: string, baseUrl: string) {
-  const trimmed = baseUrl.trim();
-  let end = trimmed.length;
-  while (trimmed.endsWith('/', end)) {
-    end -= 1;
-  }
-  return trimmed.slice(0, end) || PROVIDER_PRESETS[provider]?.baseUrl || 'https://api.openai.com/v1';
-}
 
 interface EnginePageProps {
   active: boolean;
@@ -178,16 +103,17 @@ export function EnginePage({
   const [stopping, setStopping] = useState(false);
 
   const syncFormFromSettings = useCallback((s: SettingsView) => {
-    setProvider(s.provider);
-    setModel(s.model);
-    setBaseUrl(s.base_url);
-    setDailyTokenCap(String(s.daily_token_cap));
-    setDailyCostCap(String(s.daily_cost_cap_usd));
-    setSessionBudget(String(s.session_start_token_budget));
-    setEmbeddingMode(s.embedding_mode);
-    setEmbeddingModel(s.embedding_model);
-    setRetentionDays(String(s.raw_event_retention_days));
-    setIdleSeconds(String(s.distill_idle_seconds));
+    const next = settingsToEngineDraft(s);
+    setProvider(next.provider);
+    setModel(next.model);
+    setBaseUrl(next.baseUrl);
+    setDailyTokenCap(next.dailyTokenCap);
+    setDailyCostCap(next.dailyCostCap);
+    setSessionBudget(next.sessionBudget);
+    setEmbeddingMode(next.embeddingMode);
+    setEmbeddingModel(next.embeddingModel);
+    setRetentionDays(next.retentionDays);
+    setIdleSeconds(next.idleSeconds);
   }, []);
 
   const loadSettings = useCallback(async () => {
@@ -278,55 +204,47 @@ export function EnginePage({
     setError(null);
   }
 
+  const engineDraft: EngineDraft = {
+    provider,
+    model,
+    baseUrl,
+    dailyTokenCap,
+    dailyCostCap,
+    sessionBudget,
+    embeddingMode,
+    embeddingModel,
+    retentionDays,
+    idleSeconds,
+  };
+
   function onProviderChange(next: string) {
     if (next === provider) return;
-    setProvider(next);
+    const updated = applyProviderPreset(engineDraft, next);
+    setProvider(updated.provider);
+    setModel(updated.model);
+    setBaseUrl(updated.baseUrl);
     setApiKeyInput('');
     clearConnectionResult();
-    const preset = PROVIDER_PRESETS[next];
-    if (preset) {
-      setModel(preset.model);
-      setBaseUrl(preset.baseUrl);
-    }
   }
 
-  const connection = { provider, model, base_url: baseUrl };
-  const draft = {
-    ...connection,
-    daily_token_cap: Number(dailyTokenCap),
-    daily_cost_cap_usd: Number(dailyCostCap),
-    session_start_token_budget: Number(sessionBudget),
-    embedding_mode: embeddingMode,
-    embedding_model: embeddingModel,
-    raw_event_retention_days: Number(retentionDays),
-    distill_idle_seconds: Number(idleSeconds),
-  };
-  const patch = Object.fromEntries(
-    Object.entries(draft).filter(([key, value]) => settings?.[key as keyof SettingsView] !== value),
+  const { connection, patch, destination, destinationChanged, hasNewKey, dirty } = computeEnginePatch(
+    settings,
+    engineDraft,
+    apiKeyInput,
   );
-  const destination = effectiveBaseUrl(provider, baseUrl);
-  const destinationChanged = provider !== settings?.provider ||
-    destination !== effectiveBaseUrl(provider, settings?.base_url ?? '');
-  const hasNewKey = apiKeyInput.trim() !== '';
-  if (destinationChanged || patch.model !== undefined || hasNewKey) Object.assign(patch, connection);
-  if (hasNewKey) patch.api_key = apiKeyInput.trim();
-  const dirty = !!settings && Object.keys(patch).length > 0;
 
   async function handleSave(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!dirty || saving || testing || autoCheckBusy) return;
-    if (!Number.isFinite(draft.daily_token_cap) || draft.daily_token_cap < 0) {
-      setError('Daily token limit must be 0 or higher.');
+    const validation = validateEngineDraft(engineDraft);
+    if (validation.error) {
+      setError(validation.error);
       return;
     }
-    if (!Number.isFinite(draft.daily_cost_cap_usd) || draft.daily_cost_cap_usd < 0) {
-      setError('Daily cost limit must be 0 or higher.');
-      return;
-    }
-    if (draft.daily_token_cap > 0 && draft.daily_token_cap < 1000) {
+    if (validation.tokenCapInvalid) {
       const input = e.currentTarget.elements.namedItem('daily_token_cap');
       if (input instanceof HTMLInputElement) {
-        input.setCustomValidity('Enter 0 for unlimited or at least 1,000 tokens.');
+        input.setCustomValidity(validation.tokenCapInvalid);
         input.reportValidity();
       }
       return;
@@ -511,15 +429,16 @@ export function EnginePage({
               <div className="metric-cell">
                 <dt className="metric-label">All-Time &amp; 30-day ledger</dt>
                 <dd>
-                  <span className="measure">{formatUsd(summary.all_time_cost_usd)}</span>
-                  <span className="metric-sub measure">
-                    {' '}
-                    · {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok across{' '}
-                    {(summary.all_time_calls ?? 0).toLocaleString()} calls
+                  <span className="measure">
+                    {formatUsd(summary.all_time_cost_usd)} ·{' '}
+                    {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok
                   </span>
                   <div className="metric-sub measure">
-                    30d: {formatUsd(summary.last_30d_cost_usd)} ·{' '}
-                    {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok
+                    <span className="nowrap">
+                      across {(summary.all_time_calls ?? 0).toLocaleString()} calls
+                    </span>{' '}
+                    · 30d {formatUsd(summary.last_30d_cost_usd)} (
+                    {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok)
                     {summary.first_usage_at ? ` · since ${formatLocalTime(summary.first_usage_at)}` : ''}
                   </div>
                 </dd>
@@ -1062,11 +981,24 @@ export function EnginePage({
         />
       </section>
 
-      <BackupSyncPanel
-        projects={projects}
-        daemonDataDir={daemon?.data_dir}
-        onDataChanged={onSaved}
-      />
+      <Suspense
+        fallback={
+          <section className="panel" aria-busy="true" aria-label="Loading backups and sync">
+            <div className="panel-body">
+              <div className="skeleton-row">
+                <div className="skeleton-bar skeleton-bar--short" />
+                <div className="skeleton-bar skeleton-bar--wide" />
+              </div>
+            </div>
+          </section>
+        }
+      >
+        <BackupSyncPanel
+          projects={projects}
+          daemonDataDir={daemon?.data_dir}
+          onDataChanged={onSaved}
+        />
+      </Suspense>
 
       <section className="panel">
         <div className="panel-header">
@@ -1191,7 +1123,9 @@ export function EnginePage({
                       disabled={autostartBusy}
                       onChange={(e) => void handleAutostartToggle(e.target.checked)}
                     />
-                    <span>Start Daemon automatically on login ({daemon.autostart.platform})</span>
+                    <span>
+                      Start Daemon automatically on login ({formatPlatformName(daemon.autostart.platform)})
+                    </span>
                   </label>
                 ) : null}
                 <p className="field-hint">{daemon.autostart.note}</p>

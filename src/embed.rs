@@ -15,6 +15,39 @@ pub enum LocalModelState {
     Failed(String),
 }
 
+/// Embedded vector tagged with the resolved model signature that produced it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddingVector {
+    pub values: Vec<f32>,
+    pub model_sig: String,
+}
+
+/// Returns the canonical embedding model signature (`<mode>:<model>:<dim>`) for active
+/// indexing, or `None` when `embedding_mode == "fts_only"`.
+pub fn active_embedding_signature(settings: &Settings) -> Option<String> {
+    let mode = settings.embedding_mode.trim();
+    match mode {
+        "fts_only" => None,
+        "api" => {
+            let model = if settings.provider == "gemini" {
+                resolve_gemini_embedding_model(&settings.embedding_model)
+            } else {
+                resolve_openai_embedding_model(&settings.embedding_model)
+            };
+            Some(format!("api:{model}:{EMBEDDING_DIM}"))
+        }
+        _ => {
+            let model = settings.embedding_model.trim();
+            let resolved = if model.is_empty() {
+                "all-MiniLM-L6-v2"
+            } else {
+                model
+            };
+            Some(format!("local_onnx:{resolved}:{EMBEDDING_DIM}"))
+        }
+    }
+}
+
 /// Pluggable embedder supporting lazy local ONNX (zero Python/Chroma), API embeddings, or FTS-only.
 #[derive(Clone)]
 pub struct Embedder {
@@ -92,6 +125,21 @@ impl Embedder {
                 LocalModelState::Failed(e) => format!("fts5 fallback ({})", truncate_err(e)),
             },
         }
+    }
+
+    /// Computes an embedding tagged with the active model signature used to produce it.
+    pub async fn embed_for_index(
+        &self,
+        text: &str,
+        settings: &Settings,
+        db: Option<&MemoryDb>,
+        allow_external_api: bool,
+    ) -> Option<EmbeddingVector> {
+        let model_sig = active_embedding_signature(settings)?;
+        let values = self
+            .embed_text(text, settings, db, allow_external_api)
+            .await?;
+        Some(EmbeddingVector { values, model_sig })
     }
 
     /// Computes a 384-dim embedding if ready/configured.
@@ -224,16 +272,7 @@ impl Embedder {
             let api_key = settings
                 .resolve_api_key()
                 .context("Missing Gemini API key for embeddings")?;
-            let model = if settings.embedding_model.trim().is_empty()
-                || settings.embedding_model == "all-MiniLM-L6-v2"
-            {
-                "text-embedding-004".to_string()
-            } else {
-                settings
-                    .embedding_model
-                    .trim_start_matches("models/")
-                    .to_string()
-            };
+            let model = resolve_gemini_embedding_model(&settings.embedding_model);
             let url = format!("{base}/models/{model}:embedContent");
             let body = json!({
                 "model": format!("models/{model}"),
@@ -267,13 +306,7 @@ impl Embedder {
         }
 
         let url = format!("{base}/embeddings");
-        let model = if settings.embedding_model.trim().is_empty()
-            || settings.embedding_model == "all-MiniLM-L6-v2"
-        {
-            "text-embedding-3-small".to_string()
-        } else {
-            settings.embedding_model.clone()
-        };
+        let model = resolve_openai_embedding_model(&settings.embedding_model);
         let mut body = json!({
             "model": model,
             "input": input_text,
@@ -305,6 +338,24 @@ impl Embedder {
         let vec = fit_to_dim(&raw, EMBEDDING_DIM)
             .context("Embedding API returned an empty or zero vector")?;
         Ok((vec, tokens))
+    }
+}
+
+fn resolve_gemini_embedding_model(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed == "all-MiniLM-L6-v2" {
+        "gemini-embedding-2".to_string()
+    } else {
+        trimmed.trim_start_matches("models/").to_string()
+    }
+}
+
+fn resolve_openai_embedding_model(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed == "all-MiniLM-L6-v2" {
+        "text-embedding-3-small".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -356,5 +407,53 @@ mod tests {
         assert_eq!(normed.len(), EMBEDDING_DIM);
         let norm: f32 = normed.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gemini_embedding_defaults_to_current_ga_model() {
+        assert_eq!(resolve_gemini_embedding_model(""), "gemini-embedding-2");
+        assert_eq!(
+            resolve_gemini_embedding_model("all-MiniLM-L6-v2"),
+            "gemini-embedding-2"
+        );
+        assert_eq!(
+            resolve_gemini_embedding_model("models/gemini-embedding-2"),
+            "gemini-embedding-2"
+        );
+    }
+
+    #[test]
+    fn active_embedding_signature_covers_all_modes() {
+        let mut settings = Settings::for_testing();
+        assert_eq!(settings.embedding_mode, "fts_only");
+        assert_eq!(active_embedding_signature(&settings), None);
+
+        settings.embedding_mode = "local_onnx".to_string();
+        settings.embedding_model = "".to_string();
+        assert_eq!(
+            active_embedding_signature(&settings).as_deref(),
+            Some("local_onnx:all-MiniLM-L6-v2:384")
+        );
+
+        settings.embedding_mode = "api".to_string();
+        settings.provider = "gemini".to_string();
+        settings.embedding_model = "models/gemini-embedding-2".to_string();
+        assert_eq!(
+            active_embedding_signature(&settings).as_deref(),
+            Some("api:gemini-embedding-2:384")
+        );
+
+        settings.provider = "openai_compatible".to_string();
+        settings.embedding_model = "all-MiniLM-L6-v2".to_string();
+        assert_eq!(
+            active_embedding_signature(&settings).as_deref(),
+            Some("api:text-embedding-3-small:384")
+        );
+
+        settings.embedding_model = "Qwen/Qwen3-Embedding-8B".to_string();
+        assert_eq!(
+            active_embedding_signature(&settings).as_deref(),
+            Some("api:Qwen/Qwen3-Embedding-8B:384")
+        );
     }
 }

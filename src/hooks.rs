@@ -2,8 +2,8 @@ use crate::clock::{generated_at_line, memory_when};
 use crate::db::MemoryDb;
 use crate::distill::DistillHandle;
 use crate::embed::Embedder;
-use crate::models::{SearchFilter, StreamEvent, normalize_client};
-use crate::project::resolve_project;
+use crate::models::{MemoryHit, Project, SearchFilter, StreamEvent, normalize_client};
+use crate::project::{is_degenerate_workspace_path, resolve_project};
 use crate::scrub::scrub_json_value;
 use chrono::Local;
 use serde_json::{Value, json};
@@ -59,33 +59,132 @@ pub async fn handle_hook(
         .unwrap_or("Unknown")
         .to_string();
 
-    let cwd = extract_cwd(&payload);
-    let project_ident = resolve_project(Path::new(&cwd));
-    let project = match db.upsert_project(&project_ident) {
-        Ok(p) => p,
-        Err(_) => return json!({}),
+    let (resolved, ext_session_id) = if let Some(cwd) = extract_cwd(&payload) {
+        let project_ident = resolve_project(Path::new(&cwd));
+        let project = match db.upsert_project(&project_ident) {
+            Ok(p) => p,
+            Err(_) => return json!({}),
+        };
+        let ext_id = extract_session_id(&payload, &project.id);
+        let session = match db.upsert_session(
+            &project.id,
+            &client,
+            &ext_id,
+            project_ident.branch.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(_) => return json!({}),
+        };
+        (Some((project, session)), ext_id)
+    } else if let Some(ext_id) = extract_raw_session_id(&payload)
+        && let Ok(Some(existing_sess)) = db.find_session_by_external_id(&client, &ext_id)
+        && let Ok(Some(existing_proj)) = db.get_project(&existing_sess.project_id)
+        && !is_legacy_unknown_project_record(&existing_proj)
+    {
+        let session = match db.upsert_session(
+            &existing_proj.id,
+            &client,
+            &ext_id,
+            existing_sess.branch.as_deref(),
+        ) {
+            Ok(s) => s,
+            Err(_) => return json!({}),
+        };
+        (Some((existing_proj, session)), ext_id)
+    } else {
+        (
+            None,
+            extract_raw_session_id(&payload).unwrap_or_else(|| "_global".into()),
+        )
     };
 
-    let ext_session_id = extract_session_id(&payload, &project.id);
-    let session = match db.upsert_session(
-        &project.id,
-        &client,
-        &ext_session_id,
-        project_ident.branch.as_deref(),
-    ) {
-        Ok(s) => s,
-        Err(_) => return json!({}),
-    };
-
-    if let Some(host) = payload
-        .get("ox1_host")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_host)
+    if let Some((_, ref session)) = resolved
+        && let Some(host) = payload
+            .get("ox1_host")
+            .and_then(|v| v.as_str())
+            .and_then(normalize_host)
     {
         let _ = db.set_session_host(&session.id, host);
     }
 
     let settings = db.get_settings().unwrap_or_default();
+
+    if matches!(event_name.as_str(), "UserPromptSubmit" | "PreInvocation") {
+        let prompt = payload
+            .get("prompt")
+            .or_else(|| payload.get("lastUserInput"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        // Antigravity PreInvocation fires before every tool-loop model call — deduplicate per turn!
+        if client == "antigravity"
+            && event_name == "PreInvocation"
+            && !hook_state.should_inject_agy_prompt(&ext_session_id, prompt)
+        {
+            return json!({});
+        }
+
+        if let Some((ref project, ref session)) = resolved
+            && project.privacy_mode != "paused"
+            && !prompt.trim().is_empty()
+        {
+            let clean = scrub_json_value(&json!({ "prompt": prompt }), 2_000);
+            if let Ok(ev) = db.insert_raw_event(
+                &session.id,
+                &project.id,
+                &client,
+                "prompt",
+                None,
+                &clean.to_string(),
+            ) {
+                let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+            }
+        }
+
+        // Ultra-fast targeted recall (FTS5 + local ONNX if already loaded; never blocks)
+        if prompt.trim().len() >= 12 {
+            let project_id = resolved.as_ref().map(|(p, _)| p.id.clone());
+            let q_vec = if settings.embedding_mode == "local_onnx" {
+                embedder
+                    .embed_for_index(prompt, &settings, None, false)
+                    .await
+            } else {
+                None
+            };
+            if let Ok(hits) = db.search_memories_with_vector(
+                &SearchFilter {
+                    query: Some(prompt.chars().take(300).collect()),
+                    scope: project_id.is_none().then(|| "global".into()),
+                    project_id,
+                    limit: Some(3),
+                    ..Default::default()
+                },
+                q_vec.as_ref(),
+            ) && !hits.is_empty()
+            {
+                let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                let _ = db.record_memory_recalls(&ids, &client);
+                if let Some((ref project, ref session)) = resolved
+                    && let Ok(ev) = db.insert_daemon_event(
+                        &session.id,
+                        &project.id,
+                        &client,
+                        "recall",
+                        &json!({ "trigger": "prompt", "memory_ids": ids }).to_string(),
+                    )
+                {
+                    let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+                }
+                let lines = format_prompt_recall_lines(&hits);
+                return format_context_injection(&client, &event_name, lines.trim(), hits.len());
+            }
+        }
+        return json!({});
+    }
+
+    let Some((project, session)) = resolved else {
+        return json!({});
+    };
     let is_paused = project.privacy_mode == "paused";
 
     match event_name.as_str() {
@@ -152,89 +251,6 @@ pub async fn handle_hook(
                 &detail.briefing,
                 detail.memory_count,
             )
-        }
-        "UserPromptSubmit" | "PreInvocation" => {
-            let prompt = payload
-                .get("prompt")
-                .or_else(|| payload.get("lastUserInput"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-
-            // Antigravity PreInvocation fires before every tool-loop model call — deduplicate per turn!
-            if client == "antigravity"
-                && event_name == "PreInvocation"
-                && !hook_state.should_inject_agy_prompt(&ext_session_id, prompt)
-            {
-                return json!({});
-            }
-
-            if !is_paused && !prompt.trim().is_empty() {
-                let clean = scrub_json_value(&json!({ "prompt": prompt }), 2_000);
-                if let Ok(ev) = db.insert_raw_event(
-                    &session.id,
-                    &project.id,
-                    &client,
-                    "prompt",
-                    None,
-                    &clean.to_string(),
-                ) {
-                    let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
-                }
-            }
-
-            // Ultra-fast targeted recall (FTS5 + local ONNX if already loaded; never blocks)
-            if prompt.trim().len() >= 12 {
-                let q_vec = if settings.embedding_mode == "local_onnx" {
-                    embedder.embed_text(prompt, &settings, None, false).await
-                } else {
-                    None
-                };
-                if let Ok(hits) = db.search_memories(
-                    &SearchFilter {
-                        query: Some(prompt.chars().take(300).collect()),
-                        project_id: Some(project.id.clone()),
-                        limit: Some(3),
-                        ..Default::default()
-                    },
-                    q_vec.as_deref(),
-                ) && !hits.is_empty()
-                {
-                    let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-                    let _ = db.record_memory_recalls(&ids, &client);
-                    if let Ok(ev) = db.insert_daemon_event(
-                        &session.id,
-                        &project.id,
-                        &client,
-                        "recall",
-                        &json!({ "trigger": "prompt", "memory_ids": ids }).to_string(),
-                    ) {
-                        let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
-                    }
-                    let now = Local::now();
-                    let mut lines = format!(
-                        "Relevant cross-agent memories (call `memory_get([id])` if needed):\n{}\n",
-                        generated_at_line(&now)
-                    );
-                    for h in &hits {
-                        lines.push_str(&format!(
-                            "- [{}|{}] {}: {} ({}; id:{})\n",
-                            h.source_client,
-                            h.memory_type,
-                            h.title,
-                            h.summary,
-                            memory_when(&h.updated_at, &now, "this recall"),
-                            h.id
-                        ));
-                    }
-                    return format_context_injection(
-                        &client,
-                        &event_name,
-                        lines.trim(),
-                        hits.len(),
-                    );
-                }
-            }
-            json!({})
         }
         "PostToolUse" | "PostToolUseFailure" => {
             if is_paused {
@@ -364,26 +380,119 @@ fn json_error_is_present(val: Option<&Value>) -> bool {
     }
 }
 
-fn extract_cwd(payload: &Value) -> String {
+fn is_legacy_unknown_project_record(project: &Project) -> bool {
+    project.name == "unknown-project"
+        && project.root_paths.len() == 1
+        && project.root_paths[0] == "/"
+}
+
+fn format_prompt_recall_lines(hits: &[MemoryHit]) -> String {
+    let now = Local::now();
+    let mut lines = format!(
+        "Relevant cross-agent memories (call `memory_get([id])` if needed):\n{}\n",
+        generated_at_line(&now)
+    );
+    for h in hits {
+        lines.push_str(&format!(
+            "- [{}|{}] {}: {} ({}; id:{})\n",
+            h.source_client,
+            h.memory_type,
+            h.title,
+            h.summary,
+            memory_when(&h.updated_at, &now, "this recall"),
+            h.id
+        ));
+    }
+    lines
+}
+
+fn is_internal_memory_path(raw: &str) -> bool {
+    let norm = raw.replace('\\', "/");
+    norm.contains("/.gemini/config/plugins")
+        || norm.ends_with("/.gemini/config/plugins")
+        || norm.contains("/.0x1-memory")
+        || norm.ends_with("/.0x1-memory")
+}
+
+fn usable_workspace_candidate(raw: &str, require_absolute: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_internal_memory_path(trimmed) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if (require_absolute && !path.is_absolute()) || is_degenerate_workspace_path(path) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_cwd(payload: &Value) -> Option<String> {
+    for key in [
+        "cwd",
+        "directory",
+        "worktree",
+        "workspaceRoot",
+        "workspace_root",
+        "project_dir",
+        "rootPath",
+    ] {
+        if let Some(s) = payload.get(key).and_then(|v| v.as_str())
+            && let Some(valid) = usable_workspace_candidate(s, false)
+        {
+            return Some(valid);
+        }
+    }
+
+    for arr_key in ["workspacePaths", "workspace_paths"] {
+        if let Some(arr) = payload.get(arr_key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && let Some(valid) = usable_workspace_candidate(s, false)
+                {
+                    return Some(valid);
+                }
+            }
+        }
+    }
+
+    let arg_objects = [
+        payload.get("tool_input"),
+        payload.get("toolCall").and_then(|tc| tc.get("args")),
+        payload.get("input"),
+    ];
+    for obj in arg_objects.into_iter().flatten() {
+        for key in [
+            "Path",
+            "path",
+            "file_path",
+            "filePath",
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchPath",
+            "cwd",
+        ] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+                && let Some(valid) = usable_workspace_candidate(s, true)
+            {
+                return Some(valid);
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_raw_session_id(payload: &Value) -> Option<String> {
     payload
-        .get("cwd")
+        .get("session_id")
+        .or_else(|| payload.get("sessionID"))
+        .or_else(|| payload.get("conversationId"))
+        .or_else(|| payload.get("thread_id"))
         .and_then(|v| v.as_str())
-        .or_else(|| payload.get("directory").and_then(|v| v.as_str()))
-        .or_else(|| payload.get("worktree").and_then(|v| v.as_str()))
-        .or_else(|| {
-            payload
-                .get("workspacePaths")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-        })
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| ".".into())
-        })
 }
 
 /// The Host that launched the hook's Client, read from the environment the Client passes to its
@@ -412,15 +521,7 @@ fn normalize_host(raw: &str) -> Option<&'static str> {
 }
 
 fn extract_session_id(payload: &Value, project_id: &str) -> String {
-    payload
-        .get("session_id")
-        .or_else(|| payload.get("sessionID"))
-        .or_else(|| payload.get("conversationId"))
-        .or_else(|| payload.get("thread_id"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("ephemeral_{project_id}"))
+    extract_raw_session_id(payload).unwrap_or_else(|| format!("ephemeral_{project_id}"))
 }
 
 fn format_context_injection(client: &str, event_name: &str, context: &str, count: usize) -> Value {
@@ -790,6 +891,307 @@ mod tests {
                 .tool_name
                 .as_deref(),
             Some("bash")
+        );
+    }
+
+    fn make_temp_git_repo(dir_name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join(dir_name);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = https://github.com/example/{dir_name}.git\n"),
+        )
+        .unwrap();
+        let file = repo.join("src/main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        (tmp, repo)
+    }
+
+    fn setup_hook_env(
+        tmp_models: &Path,
+    ) -> (
+        MemoryDb,
+        Embedder,
+        broadcast::Sender<StreamEvent>,
+        DistillHandle,
+        HookState,
+    ) {
+        let db = MemoryDb::open_in_memory().unwrap();
+        let mut s = db.get_settings().unwrap();
+        s.embedding_mode = "fts_only".into();
+        db.save_settings(&s).unwrap();
+        let embedder = Embedder::new(tmp_models.to_path_buf());
+        let (tx, _rx) = broadcast::channel(16);
+        let distill = spawn_distill_worker(
+            db.clone(),
+            embedder.clone(),
+            MemoryLlmClient::new(),
+            tx.clone(),
+        );
+        (db, embedder, tx, distill, HookState::default())
+    }
+
+    #[tokio::test]
+    async fn missing_or_root_cwd_never_creates_unknown_project_or_leaks_recalls() {
+        let (_tmp_a, repo_a) = make_temp_git_repo("alpha-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo_a);
+        let proj_a = resolve_project(&repo_a);
+        db.upsert_project(&proj_a).unwrap();
+
+        db.create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(proj_a.id.clone()),
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "decision".into(),
+                title: "Alpha secret rollout flag".into(),
+                summary: "Alpha rollout uses internal feature gate".into(),
+                content: "Project-scoped alpha rollout details".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.create_memory(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "preference".into(),
+                title: "Global rollout checklist".into(),
+                summary: "Always run smoke rollout verification".into(),
+                content: "Global preference for rollout verification".into(),
+                files: None,
+                tags: None,
+                status: None,
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        for bad_payload in [
+            json!({ "conversationId": "agy-missing" }),
+            json!({ "cwd": "/", "conversationId": "agy-root" }),
+            json!({ "cwd": ".", "conversationId": "agy-dot" }),
+            json!({ "cwd": "/Users/test/.gemini/config/plugins/0x1-memory", "conversationId": "agy-plugin" }),
+        ] {
+            let start = handle_hook(
+                "antigravity",
+                Some("SessionStart"),
+                bad_payload.clone(),
+                &db,
+                &embedder,
+                &distill,
+                &tx,
+                &state,
+            )
+            .await;
+            assert_eq!(start, json!({}));
+
+            let mut prompt_payload = bad_payload.clone();
+            prompt_payload["lastUserInput"] = json!("Check alpha rollout details and verification");
+            let pre = handle_hook(
+                "antigravity",
+                Some("PreInvocation"),
+                prompt_payload,
+                &db,
+                &embedder,
+                &distill,
+                &tx,
+                &state,
+            )
+            .await;
+            let injected = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or("");
+            assert!(!injected.contains("Alpha secret rollout flag"));
+            assert!(injected.contains("Global rollout checklist"));
+
+            let mut tool_payload = bad_payload.clone();
+            tool_payload["tool_name"] = json!("run_command");
+            tool_payload["tool_input"] = json!({ "CommandLine": "echo hi" });
+            assert_eq!(
+                handle_hook(
+                    "antigravity",
+                    Some("PostToolUse"),
+                    tool_payload,
+                    &db,
+                    &embedder,
+                    &distill,
+                    &tx,
+                    &state,
+                )
+                .await,
+                json!({})
+            );
+            assert_eq!(
+                handle_hook(
+                    "antigravity",
+                    Some("Stop"),
+                    bad_payload,
+                    &db,
+                    &embedder,
+                    &distill,
+                    &tx,
+                    &state,
+                )
+                .await,
+                json!({})
+            );
+        }
+
+        let projects = db.list_projects().unwrap();
+        assert!(!projects.iter().any(|p| p.name == "unknown-project"));
+    }
+
+    #[tokio::test]
+    async fn extracts_project_from_tool_input_path_when_cwd_missing() {
+        let (_tmp, repo) = make_temp_git_repo("tool-path-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let file_path = repo.join("src/main.rs");
+
+        handle_hook(
+            "antigravity",
+            Some("PostToolUse"),
+            json!({
+                "conversationId": "agy-tool-1",
+                "tool_name": "edit_file",
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": { "Path": file_path.to_string_lossy() }
+                },
+                "error": null
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        let projects = db.list_projects().unwrap();
+        let resolved = projects.iter().find(|p| p.name == "tool-path-repo");
+        assert!(resolved.is_some());
+        let events = db
+            .recent_raw_events(Some(&resolved.unwrap().id), Some("antigravity"), 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subsequent_hook_without_cwd_reuses_sessions_real_project() {
+        let (_tmp, repo) = make_temp_git_repo("sticky-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let expected_proj = resolve_project(&repo);
+
+        handle_hook(
+            "antigravity",
+            Some("SessionStart"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "conversationId": "agy-sticky-1"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        handle_hook(
+            "antigravity",
+            Some("Stop"),
+            json!({
+                "conversationId": "agy-sticky-1",
+                "lastAssistantMessage": "Finished implementing sticky session check."
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        let events = db
+            .recent_raw_events(Some(&expected_proj.id), Some("antigravity"), 10)
+            .unwrap();
+        assert!(events.iter().any(|e| e.event_type == "turn_stop"));
+        assert!(
+            !db.list_projects()
+                .unwrap()
+                .iter()
+                .any(|p| p.name == "unknown-project")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_unknown_project_session_upgrades_when_real_path_arrives() {
+        let (_tmp, repo) = make_temp_git_repo("reclaimed-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let legacy_unknown = crate::project::ProjectIdentity {
+            id: "proj_legacy_unknown".into(),
+            name: "unknown-project".into(),
+            remote_url: None,
+            root_path: "/".into(),
+            branch: None,
+        };
+        db.upsert_project(&legacy_unknown).unwrap();
+        let legacy_sess = db
+            .upsert_session(&legacy_unknown.id, "antigravity", "agy-legacy-1", None)
+            .unwrap();
+        db.insert_raw_event(
+            &legacy_sess.id,
+            &legacy_unknown.id,
+            "antigravity",
+            "prompt",
+            None,
+            r#"{"prompt":"early prompt"}"#,
+        )
+        .unwrap();
+
+        handle_hook(
+            "antigravity",
+            Some("PostToolUse"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "conversationId": "agy-legacy-1",
+                "tool_name": "run_command",
+                "error": null
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        let expected_proj = resolve_project(&repo);
+        let upgraded = db
+            .find_session_by_external_id("antigravity", "agy-legacy-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(upgraded.project_id, expected_proj.id);
+
+        let reclaimed_events = db
+            .recent_raw_events(Some(&expected_proj.id), Some("antigravity"), 10)
+            .unwrap();
+        assert_eq!(reclaimed_events.len(), 2);
+        assert!(
+            db.recent_raw_events(Some(&legacy_unknown.id), Some("antigravity"), 10)
+                .unwrap()
+                .is_empty()
         );
     }
 }

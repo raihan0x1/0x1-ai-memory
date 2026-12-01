@@ -264,7 +264,7 @@ async fn distill_session_pass(
                 }
                 let embed_input = format!("{}\n{}\n{}", item.title, item.summary, item.content);
                 let vec = embedder
-                    .embed_text(
+                    .embed_for_index(
                         &embed_input,
                         &settings,
                         Some(db),
@@ -285,7 +285,7 @@ async fn distill_session_pass(
                     status: Some("active".into()),
                     supersedes_id: item.supersedes_id,
                 };
-                if let Ok(mem) = db.create_memory(input, vec.as_deref()) {
+                if let Ok(mem) = db.create_memory_with_vector(input, vec.as_ref()) {
                     created += 1;
                     accepted_in_turn.push(memory_to_hit(&mem, 1.0));
                     let _ = events_tx.send(StreamEvent {
@@ -401,10 +401,10 @@ async fn run_periodic_maintenance(
             for (mem_id, proj_id, text) in missing {
                 let allow_ext = !db.is_project_local_only(proj_id.as_deref());
                 if let Some(vec) = embedder
-                    .embed_text(&text, &settings, Some(db), allow_ext)
+                    .embed_for_index(&text, &settings, Some(db), allow_ext)
                     .await
                 {
-                    let _ = db.set_memory_embedding(&mem_id, &vec);
+                    let _ = db.set_memory_embedding_for_model(&mem_id, &vec);
                 } else {
                     break;
                 }

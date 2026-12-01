@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   api,
   formatLocalClock,
@@ -22,11 +22,27 @@ import { MemoryInspectorDrawer } from '../components/MemoryInspectorDrawer';
 import { ModalDialog } from '../components/ModalDialog';
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
+import {
+  aggregateTail,
+  buildClientFilterOptions,
+  computeBudgetMeter,
+  EVENT_LABELS,
+  groupMemories,
+  MEM_PAGE_SIZE,
+  pickDefaultTargetProject,
+  PRIVACY_OPTIONS,
+  SCOPE_OPTIONS,
+  SESSIONS_PAGE_SIZE,
+  type StreamGroupMode,
+  type TailFilter,
+  TYPE_OPTIONS,
+  viaHost,
+} from '../controllers/streamModel';
+import { useStreamData } from '../controllers/useStreamData';
 import type {
   ClientConnection,
   MemoryHit,
   Project,
-  RawEventView,
   SessionSummary,
   UsageSummary,
 } from '../types';
@@ -42,82 +58,6 @@ interface StreamPageProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNavigate: (tab: Tab, queryParams?: Record<string, string>) => void;
-}
-
-const MEM_PAGE_SIZE = 10;
-const SESSIONS_PAGE_SIZE = 6;
-const TAIL_PAGE_SIZE = 20;
-const TICK_DEBOUNCE_MS = 300;
-
-function takeOver(ref: { current: AbortController | null }): AbortController {
-  ref.current?.abort();
-  const ctl = new AbortController();
-  ref.current = ctl;
-  return ctl;
-}
-
-type StreamGroupMode = 'day' | 'session' | 'flat';
-type TailFilter = 'signal' | 'distill' | 'recall' | 'all';
-
-const EVENT_LABELS: Record<string, string> = {
-  prompt: 'Prompt',
-  turn_stop: 'Turn End',
-  tool_error: 'Tool Error',
-  tool_use: 'Tool',
-  distill_result: 'Distill',
-  recall: 'Recall',
-};
-
-const HOST_LABELS: Record<string, string> = { 't3-code': 'T3 Code', orca: 'Orca', terminal: 'terminal' };
-
-const viaHost = (host: string | null) => (host ? ` via ${HOST_LABELS[host] ?? host}` : '');
-
-const PRIVACY_OPTIONS = [
-  { value: 'full', label: 'Full', meta: 'distill' },
-  { value: 'local_only', label: 'Local-only', meta: 'no API' },
-  { value: 'paused', label: 'Paused', meta: 'off' },
-];
-
-const SCOPE_OPTIONS = [
-  { value: 'project', label: 'Project (shared across all AI clients)' },
-  { value: 'global', label: 'Global (personal preference across repos)' },
-];
-
-const TYPE_OPTIONS = [
-  { value: 'decision', label: 'decision' },
-  { value: 'architecture', label: 'architecture' },
-  { value: 'bugfix', label: 'bugfix' },
-  { value: 'preference', label: 'preference' },
-  { value: 'pattern', label: 'pattern' },
-  { value: 'session_summary', label: 'session_summary' },
-];
-
-interface AggregatedTailRow {
-  key: string;
-  item: RawEventView;
-  repeatCount: number;
-}
-
-function aggregateTail(items: RawEventView[]): AggregatedTailRow[] {
-  const out: AggregatedTailRow[] = [];
-  for (const item of items) {
-    const canAggregate =
-      (item.event_type === 'tool_use' || item.event_type === 'tool_error') &&
-      Boolean(item.tool_name);
-    const prev = out[out.length - 1];
-    if (
-      canAggregate &&
-      prev &&
-      prev.item.session_id === item.session_id &&
-      prev.item.event_type === item.event_type &&
-      prev.item.tool_name === item.tool_name
-    ) {
-      prev.repeatCount += 1;
-    } else {
-      out.push({ key: item.id, item, repeatCount: 1 });
-    }
-  }
-  return out;
 }
 
 function NewItemsBanner({
@@ -160,24 +100,6 @@ export function StreamPage({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [selectedMemoryId, setSelectedMemoryId] = useState<string | null>(null);
 
-  const [memHits, setMemHits] = useState<MemoryHit[]>([]);
-  const [memTotal, setMemTotal] = useState(0);
-  const [memLoading, setMemLoading] = useState(true);
-  const [memError, setMemError] = useState<string | null>(null);
-
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [sessionsTotal, setSessionsTotal] = useState(0);
-  const [sessionsLoading, setSessionsLoading] = useState(true);
-  const [sessionsError, setSessionsError] = useState<string | null>(null);
-
-  const [rawEvents, setRawEvents] = useState<RawEventView[]>([]);
-  const [tailNextCursor, setTailNextCursor] = useState<string | null>(null);
-  const [tailTotal, setTailTotal] = useState(0);
-  const [tailLoading, setTailLoading] = useState(true);
-  const [tailLoadingMore, setTailLoadingMore] = useState(false);
-  const [tailError, setTailError] = useState<string | null>(null);
-  const [tailOlderLoaded, setTailOlderLoaded] = useState(false);
-
   const [actionNotice, setActionNotice] = useState<{ kind: 'ok' | 'danger'; text: string } | null>(
     null,
   );
@@ -187,35 +109,49 @@ export function StreamPage({
   const [distillingId, setDistillingId] = useState<string | null>(null);
   const [flushing, setFlushing] = useState(false);
   const [tailFilter, setTailFilter] = useState<TailFilter>('signal');
+  const [hideEmptySessions, setHideEmptySessions] = useState(false);
 
-  const memFilterKey = `${projectFilter}:${clientFilter}`;
-  const [memPageState, setMemPageState] = useState({ key: memFilterKey, page: 1 });
-  const memPage = memPageState.key === memFilterKey ? memPageState.page : 1;
-  const [memNewState, setMemNewState] = useState({ key: memFilterKey, value: false });
-  const memHasNew = memNewState.key === memFilterKey && memNewState.value;
-
-  const sessFilterKey = `${projectFilter}|${clientFilter}`;
-  const [sessPageState, setSessPageState] = useState({ key: sessFilterKey, page: 1 });
-  const sessionsPage = sessPageState.key === sessFilterKey ? sessPageState.page : 1;
-  const [sessNewState, setSessNewState] = useState({ key: sessFilterKey, value: false });
-  const sessionsHasNew = sessNewState.key === sessFilterKey && sessNewState.value;
-
-  const tailFilterKey = `${projectFilter}:${clientFilter}:${tailFilter}`;
-  const [tailNewState, setTailNewState] = useState({ key: tailFilterKey, value: false });
-  const tailHasNew = tailNewState.key === tailFilterKey && tailNewState.value;
-  const [tailPausedState, setTailPausedState] = useState({ key: tailFilterKey, paused: false });
-  const tailPaused = tailPausedState.key === tailFilterKey && tailPausedState.paused;
-
-  const prevMemTickRef = useRef(sseMemoryTick);
-  const prevSessTickRef = useRef(sseSessionTick);
-  const prevTailTickRef = useRef(sseTailTick);
-  const latestSessTickRef = useRef(sseSessionTick);
-  const latestTailTickRef = useRef(sseTailTick);
-  latestSessTickRef.current = sseSessionTick;
-  latestTailTickRef.current = sseTailTick;
-  const memAbortRef = useRef<AbortController | null>(null);
-  const sessAbortRef = useRef<AbortController | null>(null);
-  const tailAbortRef = useRef<AbortController | null>(null);
+  const {
+    memHits,
+    setMemHits,
+    memTotal,
+    memLoading,
+    memError,
+    memPage,
+    memHasNew,
+    setMemPage,
+    markMemNew,
+    loadMemories,
+    sessions,
+    sessionsTotal,
+    sessionsLoading,
+    sessionsError,
+    sessionsPage,
+    sessionsHasNew,
+    setSessionsPage,
+    loadSessions,
+    rawEvents,
+    tailNextCursor,
+    tailTotal,
+    tailLoading,
+    tailLoadingMore,
+    tailError,
+    tailOlderLoaded,
+    tailHasNew,
+    tailPaused,
+    toggleTailPaused,
+    loadTail,
+    loadOlderTail,
+  } = useStreamData({
+    projectFilter,
+    clientFilter,
+    hideEmptySessions,
+    tailFilter,
+    railVisible,
+    sseMemoryTick,
+    sseSessionTick,
+    sseTailTick,
+  });
 
   const [saveOpen, setSaveOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -227,178 +163,7 @@ export function StreamPage({
   const [scope, setScope] = useState<'project' | 'global'>('project');
   const [targetProject, setTargetProject] = useState('');
 
-  const loadMemories = useCallback(async () => {
-    const ctl = takeOver(memAbortRef);
-    setMemLoading(true);
-    setMemError(null);
-    try {
-      const res = await api.searchMemories({
-        project_id: projectFilter || undefined,
-        source_client: clientFilter || undefined,
-        sort: 'recent',
-        limit: MEM_PAGE_SIZE,
-        offset: (memPage - 1) * MEM_PAGE_SIZE,
-      }, ctl.signal);
-      if (res.total > 0 && (memPage - 1) * MEM_PAGE_SIZE >= res.total) {
-        setMemPageState({ key: memFilterKey, page: Math.max(1, Math.ceil(res.total / MEM_PAGE_SIZE)) });
-        return;
-      }
-      setMemHits(res.memories);
-      setMemTotal(res.total);
-    } catch (err) {
-      if (ctl.signal.aborted) return;
-      setMemError(err instanceof Error ? err.message : 'Failed to load memories');
-    } finally {
-      if (!ctl.signal.aborted) setMemLoading(false);
-    }
-  }, [projectFilter, clientFilter, memPage, memFilterKey]);
-
-  const loadSessions = useCallback(async () => {
-    const ctl = takeOver(sessAbortRef);
-    prevSessTickRef.current = latestSessTickRef.current;
-    setSessionsLoading(true);
-    setSessionsError(null);
-    try {
-      const sRes = await api.sessions({
-        project_id: projectFilter || undefined,
-        client: clientFilter || undefined,
-        limit: SESSIONS_PAGE_SIZE,
-        offset: (sessionsPage - 1) * SESSIONS_PAGE_SIZE,
-      }, ctl.signal);
-      if (sRes.total > 0 && (sessionsPage - 1) * SESSIONS_PAGE_SIZE >= sRes.total) {
-        setSessPageState({
-          key: sessFilterKey,
-          page: Math.max(1, Math.ceil(sRes.total / SESSIONS_PAGE_SIZE)),
-        });
-        return;
-      }
-      setSessions(sRes.sessions);
-      setSessionsTotal(sRes.total);
-    } catch (err) {
-      if (ctl.signal.aborted) return;
-      setSessionsError(err instanceof Error ? err.message : 'Failed to load sessions');
-    } finally {
-      if (!ctl.signal.aborted) setSessionsLoading(false);
-    }
-  }, [projectFilter, clientFilter, sessionsPage, sessFilterKey]);
-
-  const loadTail = useCallback(async () => {
-    const ctl = takeOver(tailAbortRef);
-    prevTailTickRef.current = latestTailTickRef.current;
-    setTailLoading(true);
-    setTailLoadingMore(false);
-    setTailError(null);
-    try {
-      const rRes = await api.rawEvents({
-        project_id: projectFilter || undefined,
-        client: clientFilter || undefined,
-        kind: tailFilter,
-        limit: TAIL_PAGE_SIZE,
-      }, ctl.signal);
-      setRawEvents(rRes.events);
-      setTailNextCursor(rRes.next_cursor);
-      setTailTotal(rRes.total);
-      setTailOlderLoaded(false);
-      setTailNewState({ key: tailFilterKey, value: false });
-    } catch (err) {
-      if (ctl.signal.aborted) return;
-      setTailError(err instanceof Error ? err.message : 'Failed to load event tail');
-    } finally {
-      if (!ctl.signal.aborted) setTailLoading(false);
-    }
-  }, [projectFilter, clientFilter, tailFilter, tailFilterKey]);
-
-  const loadOlderTail = useCallback(async () => {
-    if (!tailNextCursor || tailLoadingMore) return;
-    const ctl = takeOver(tailAbortRef);
-    setTailLoadingMore(true);
-    setTailError(null);
-    try {
-      const rRes = await api.rawEvents({
-        project_id: projectFilter || undefined,
-        client: clientFilter || undefined,
-        kind: tailFilter,
-        limit: TAIL_PAGE_SIZE,
-        before: tailNextCursor,
-      }, ctl.signal);
-      setRawEvents((prev) => {
-        const seen = new Set(prev.map((ev) => ev.id));
-        const older = rRes.events.filter((ev) => !seen.has(ev.id));
-        return [...prev, ...older];
-      });
-      setTailNextCursor(rRes.next_cursor);
-      setTailTotal(rRes.total);
-      setTailOlderLoaded(true);
-    } catch (err) {
-      if (ctl.signal.aborted) return;
-      setTailError(err instanceof Error ? err.message : 'Failed to load older events');
-    } finally {
-      if (!ctl.signal.aborted) setTailLoadingMore(false);
-    }
-  }, [tailNextCursor, tailLoadingMore, projectFilter, clientFilter, tailFilter]);
-
-  useEffect(() => {
-    void loadMemories();
-  }, [loadMemories]);
-
-  useEffect(() => {
-    if (!railVisible) return;
-    void loadSessions();
-  }, [railVisible, loadSessions]);
-
-  useEffect(() => {
-    if (!railVisible) return;
-    void loadTail();
-  }, [railVisible, loadTail]);
-
-  useEffect(() => {
-    if (sseMemoryTick === prevMemTickRef.current) return;
-    prevMemTickRef.current = sseMemoryTick;
-    if (memPage === 1) {
-      const t = window.setTimeout(() => void loadMemories(), TICK_DEBOUNCE_MS);
-      return () => window.clearTimeout(t);
-    }
-    setMemNewState({ key: memFilterKey, value: true });
-  }, [sseMemoryTick, memPage, memFilterKey, loadMemories]);
-
-  useEffect(() => {
-    if (!railVisible) return;
-    if (sseSessionTick === prevSessTickRef.current) return;
-    prevSessTickRef.current = sseSessionTick;
-    if (sessionsPage === 1) {
-      const t = window.setTimeout(() => void loadSessions(), TICK_DEBOUNCE_MS);
-      return () => window.clearTimeout(t);
-    }
-    setSessNewState({ key: sessFilterKey, value: true });
-  }, [railVisible, sseSessionTick, sessionsPage, sessFilterKey, loadSessions]);
-
-  useEffect(() => {
-    if (!railVisible || tailPaused) return;
-    if (sseTailTick === prevTailTickRef.current) return;
-    if (tailOlderLoaded) {
-      prevTailTickRef.current = sseTailTick;
-      setTailNewState({ key: tailFilterKey, value: true });
-      return;
-    }
-    // Mark the tick seen only when the fetch fires, so a Pause inside the window still catches up.
-    const t = window.setTimeout(() => {
-      prevTailTickRef.current = sseTailTick;
-      void loadTail();
-    }, TICK_DEBOUNCE_MS);
-    return () => window.clearTimeout(t);
-  }, [railVisible, sseTailTick, tailPaused, tailOlderLoaded, tailFilterKey, loadTail]);
-
-  const tokenPct =
-    summary && summary.daily_token_cap > 0
-      ? Math.min(100, Math.round((summary.today_total_tokens / summary.daily_token_cap) * 100))
-      : 0;
-  const costPct =
-    summary && summary.daily_cost_cap_usd > 0
-      ? Math.min(100, Math.round((summary.today_cost_usd / summary.daily_cost_cap_usd) * 100))
-      : 0;
-  const budgetPct = Math.max(tokenPct, costPct);
-  const hasDailyLimit = summary && (summary.daily_token_cap > 0 || summary.daily_cost_cap_usd > 0);
-  const meterClass = budgetPct >= 90 ? 'danger' : budgetPct >= 70 ? 'warn' : '';
+  const { budgetPct, hasDailyLimit, meterClass } = computeBudgetMeter(summary);
 
   const filtered = memHits;
 
@@ -408,32 +173,15 @@ export function StreamPage({
     return map;
   }, [sessions]);
 
-  const groupedMemories = useMemo(() => {
-    if (groupMode === 'flat') {
-      return [{ key: 'all', label: `All recent (${filtered.length})`, items: filtered }];
-    }
-    const groups = new Map<string, { label: string; items: MemoryHit[] }>();
-    for (const m of filtered) {
-      let key: string;
-      let label: string;
-      if (groupMode === 'day') {
-        key = formatLocalDayKey(m.updated_at);
-        label = formatLocalDayLabel(m.updated_at);
-      } else {
-        key = m.session_id || `manual_${m.source_client}`;
-        const sess = m.session_id ? sessionMap.get(m.session_id) : undefined;
-        label = sess
-          ? `${sess.source_client}${viaHost(sess.host)} · ${sess.project_name ?? 'project'}${sess.branch ? ` (${sess.branch})` : ''} · started ${formatLocalClock(sess.started_at)}`
-          : m.session_id
-            ? `${m.source_client} · session ${m.session_id.slice(0, 12)}`
-            : `Manual / MCP (${m.source_client})`;
-      }
-      const existing = groups.get(key);
-      if (existing) existing.items.push(m);
-      else groups.set(key, { label, items: [m] });
-    }
-    return Array.from(groups.entries()).map(([key, g]) => ({ key, ...g }));
-  }, [filtered, groupMode, sessionMap]);
+  const groupedMemories = useMemo(
+    () =>
+      groupMemories(filtered, groupMode, sessionMap, {
+        dayKey: formatLocalDayKey,
+        dayLabel: formatLocalDayLabel,
+        clock: formatLocalClock,
+      }),
+    [filtered, groupMode, sessionMap],
+  );
 
   const displayedTail = useMemo(() => aggregateTail(rawEvents), [rawEvents]);
 
@@ -442,22 +190,14 @@ export function StreamPage({
     { value: '', label: 'All projects' },
     ...projects.map((p) => ({ value: p.id, label: p.name, meta: p.privacy_mode })),
   ];
-  const clientFilterOptions = useMemo(() => {
-    const active = connections.filter(
-      (c) => c.connected || c.detected || Boolean(c.last_event_at || c.last_heartbeat_at),
-    );
-    const list = active.length > 0 ? active : connections;
-    return [
-      { value: '', label: 'All AI clients' },
-      ...list.map((c) => ({ value: c.client_id, label: c.display_name })),
-    ];
-  }, [connections]);
+  const clientFilterOptions = useMemo(() => buildClientFilterOptions(connections), [connections]);
   const hasStreamFilter = Boolean(projectFilter || clientFilter);
   const hasAnyMemories = (summary?.total_memories ?? 0) > 0;
   const clearStreamFilters = () => {
     setProjectFilter('');
     setClientFilter('');
   };
+  const defaultTargetProject = pickDefaultTargetProject(projects);
   const projectTargetOptions = projects.map((p) => ({ value: p.id, label: p.name }));
   const totalRecalls = summary?.total_recalls ?? 0;
   const hasAnyPending =
@@ -478,7 +218,7 @@ export function StreamPage({
         scope: effectiveScope,
         project_id:
           effectiveScope === 'project'
-            ? targetProject || projectFilter || projects[0]?.id || null
+            ? targetProject || projectFilter || defaultTargetProject || null
             : null,
         memory_type: memType,
         title: title.trim(),
@@ -491,7 +231,7 @@ export function StreamPage({
       setSaveOpen(false);
       await onRefresh();
       if (memPage === 1) await loadMemories();
-      else setMemNewState({ key: memFilterKey, value: true });
+      else markMemNew();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Failed to save memory');
     } finally {
@@ -635,8 +375,11 @@ export function StreamPage({
                   {summary.daily_token_cap > 0
                     ? summary.daily_token_cap.toLocaleString()
                     : 'Unlimited'}{' '}
-                  tok · All-time {formatUsd(summary.all_time_cost_usd)} (
-                  {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok)
+                  tok ·{' '}
+                  <span className="nowrap">
+                    All-time {formatUsd(summary.all_time_cost_usd)} (
+                    {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok)
+                  </span>
                 </>
               ) : loading ? (
                 'Loading telemetry…'
@@ -684,9 +427,15 @@ export function StreamPage({
             </div>
           </div>
           <span className="metric-sub measure">
-            {loading && !summary
-              ? 'Loading counts…'
-              : `${summary?.total_projects ?? 0} projects · ${totalRecalls} agent recalls · ${summary?.pending_raw_events ?? 0} queued`}
+            {loading && !summary ? (
+              'Loading counts…'
+            ) : (
+              <>
+                <span className="nowrap">{summary?.total_projects ?? 0} projects</span> ·{' '}
+                <span className="nowrap">{totalRecalls} agent recalls</span> ·{' '}
+                <span className="nowrap">{summary?.pending_raw_events ?? 0} queued</span>
+              </>
+            )}
           </span>
         </button>
       </section>
@@ -795,10 +544,7 @@ export function StreamPage({
             visible={memHasNew && memPage > 1}
             label={`New memories arrived while reading page ${memPage}.`}
             buttonText="New memories — back to page 1"
-            onBack={() => {
-              setMemNewState({ key: memFilterKey, value: false });
-              setMemPageState({ key: memFilterKey, page: 1 });
-            }}
+            onBack={() => setMemPage(1)}
           />
 
           {memError ? (
@@ -990,10 +736,7 @@ export function StreamPage({
             page={memPage}
             pageSize={MEM_PAGE_SIZE}
             total={memTotal}
-            onPageChange={(nextPage) => {
-              setMemNewState({ key: memFilterKey, value: false });
-              setMemPageState({ key: memFilterKey, page: nextPage });
-            }}
+            onPageChange={setMemPage}
           />
         </section>
 
@@ -1002,27 +745,34 @@ export function StreamPage({
             <section className="panel">
               <div className="panel-header">
                 <h2 className="panel-title">Sessions &amp; queue ({sessionsTotal})</h2>
-                {hasAnyPending && !isZeroLlm ? (
+                <div className="head-actions">
                   <button
                     type="button"
                     className="btn-subtle"
-                    disabled={flushing}
-                    onClick={() => void handleFlushPending()}
+                    aria-pressed={hideEmptySessions}
+                    onClick={() => setHideEmptySessions((prev) => !prev)}
                   >
-                    <IconBolt size={12} />
-                    {flushing ? 'Flushing...' : 'Flush pending'}
+                    Hide empty
                   </button>
-                ) : null}
+                  {hasAnyPending && !isZeroLlm ? (
+                    <button
+                      type="button"
+                      className="btn-subtle"
+                      disabled={flushing}
+                      onClick={() => void handleFlushPending()}
+                    >
+                      <IconBolt size={12} />
+                      {flushing ? 'Flushing...' : 'Flush pending'}
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
               <NewItemsBanner
                 visible={sessionsHasNew && sessionsPage > 1}
                 label={`New activity while on page ${sessionsPage}.`}
                 buttonText="New activity — back to page 1"
-                onBack={() => {
-                  setSessNewState({ key: sessFilterKey, value: false });
-                  setSessPageState({ key: sessFilterKey, page: 1 });
-                }}
+                onBack={() => setSessionsPage(1)}
               />
 
               {sessionsError ? (
@@ -1053,11 +803,28 @@ export function StreamPage({
                 </div>
               ) : sessionsError && sessions.length === 0 ? null : sessions.length === 0 ? (
                 <div className="empty-state" style={{ paddingBlock: 'var(--space-lg)' }}>
-                  <p>{hasStreamFilter ? 'No results for this filter.' : 'No sessions captured yet.'}</p>
-                  {hasStreamFilter ? (
-                    <button type="button" className="btn" onClick={clearStreamFilters}>
-                      Clear filters
-                    </button>
+                  <p>
+                    {hasStreamFilter || hideEmptySessions
+                      ? 'No sessions match the current filters.'
+                      : 'No sessions captured yet.'}
+                  </p>
+                  {hasStreamFilter || hideEmptySessions ? (
+                    <div className="head-actions">
+                      {hideEmptySessions ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => setHideEmptySessions(false)}
+                        >
+                          Show empty sessions
+                        </button>
+                      ) : null}
+                      {hasStreamFilter ? (
+                        <button type="button" className="btn" onClick={clearStreamFilters}>
+                          Clear filters
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
               ) : (
@@ -1082,14 +849,21 @@ export function StreamPage({
 
                       <div className="session-row-meta">
                         <span className="field-hint measure">
-                          {s.pending_events} queued · {s.memory_count} mem · started{' '}
-                          <time dateTime={s.started_at} title={formatUtcTime(s.started_at)}>
-                            {formatLocalClock(s.started_at)}
-                          </time>{' '}
-                          · last{' '}
-                          <time dateTime={s.last_turn_at} title={formatUtcTime(s.last_turn_at)}>
-                            {formatLocalClock(s.last_turn_at)}
-                          </time>
+                          <span className="nowrap">{s.pending_events} queued</span> ·{' '}
+                          <span className="nowrap">{s.memory_count} mem</span> ·{' '}
+                          <span className="nowrap">
+                            started{' '}
+                            <time dateTime={s.started_at} title={formatUtcTime(s.started_at)}>
+                              {formatLocalClock(s.started_at)}
+                            </time>
+                          </span>{' '}
+                          ·{' '}
+                          <span className="nowrap">
+                            last{' '}
+                            <time dateTime={s.last_turn_at} title={formatUtcTime(s.last_turn_at)}>
+                              {formatLocalClock(s.last_turn_at)}
+                            </time>
+                          </span>
                         </span>
                         {s.pending_events > 0 && !isZeroLlm ? (
                           <button
@@ -1113,10 +887,7 @@ export function StreamPage({
                 page={sessionsPage}
                 pageSize={SESSIONS_PAGE_SIZE}
                 total={sessionsTotal}
-                onPageChange={(nextPage) => {
-                  setSessNewState({ key: sessFilterKey, value: false });
-                  setSessPageState({ key: sessFilterKey, page: nextPage });
-                }}
+                onPageChange={setSessionsPage}
               />
             </section>
 
@@ -1127,12 +898,7 @@ export function StreamPage({
                   type="button"
                   className="btn-subtle"
                   aria-pressed={tailPaused}
-                  onClick={() =>
-                    setTailPausedState((prev) => ({
-                      key: tailFilterKey,
-                      paused: !(prev.key === tailFilterKey && prev.paused),
-                    }))
-                  }
+                  onClick={toggleTailPaused}
                 >
                   {tailPaused ? <IconPlay size={12} /> : <IconPause size={12} />}
                   {tailPaused ? 'Resume' : 'Pause'}
@@ -1351,7 +1117,7 @@ export function StreamPage({
                 id="sm-project"
                 ariaLabel="Target project"
                 fullWidth
-                value={targetProject || projectFilter || projects[0]?.id || ''}
+                value={targetProject || projectFilter || defaultTargetProject}
                 options={projectTargetOptions}
                 onChange={setTargetProject}
               />

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "lint": "biome lint src ../npm/bin/0x1-memory.mjs",
+    "test": "node --test tests/controllers.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

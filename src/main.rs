@@ -21,9 +21,9 @@ use ox1_memory::mcp::handle_rpc;
 use ox1_memory::models::{SearchFilter, StreamEvent};
 use ox1_memory::server::{AppState, build_router};
 use ox1_memory::sync::{
-    SyncConfigPatch, SyncInitOptions, SyncRunOptions, ensure_key_outside_vault, generate_age_key,
-    import_age_key, init_sync, inspect_sync_status, load_sync_config, run_sync, update_sync_config,
-    verify_vault,
+    SyncConfigPatch, SyncInitOptions, SyncRunOptions, VaultSync, ensure_key_outside_vault,
+    generate_age_key, import_age_key, init_sync, inspect_sync_status, load_sync_config, run_sync,
+    update_sync_config, verify_vault,
 };
 use ox1_memory::updater::UpdateManager;
 use serde_json::{Value, json};
@@ -557,7 +557,7 @@ async fn run_serve(
         shutdown_tx: shutdown_tx.clone(),
         hook_state: HookState::default(),
         balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
-        sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        vault_sync: VaultSync::new(),
         port,
         data_dir: paths.data_dir.clone(),
         log_path: paths.log_path.clone(),

@@ -250,6 +250,15 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.metrics-strip--4 .metric-value {
+  font-size: clamp(1.05rem, 1.5vw, var(--text-xl));
+  overflow-wrap: anywhere;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
 .metric-cell {
   padding: var(--space-md) var(--space-lg);
   background: var(--color-paper-2);
@@ -1016,6 +1025,11 @@ button.metric-cell:hover {
   margin: 0;
 }
 
+.engine-usage-grid .metric-cell {
+  justify-content: flex-start;
+  gap: var(--space-xs);
+}
+
 .engine-usage-grid dd,
 .engine-balance-grid dd {
   margin: 0;
@@ -1329,10 +1343,11 @@ dialog::backdrop {
 
 .onboarding-step-btn:hover {
   background: var(--color-paper-3);
-  color: var(--color-ink);
+  color: var(--color-ink-2);
 }
 
-.onboarding-step-btn[aria-current="step"] {
+.onboarding-step-btn[aria-current="step"],
+.onboarding-step-btn[aria-current="step"]:hover {
   background: var(--color-paper-3);
   color: var(--color-ink);
   border-bottom-color: var(--color-accent);
@@ -1351,6 +1366,15 @@ dialog::backdrop {
 .onboarding-step-label {
   font-size: var(--text-sm);
   font-weight: var(--display-weight);
+  color: var(--color-muted);
+}
+
+.onboarding-step-btn[aria-current="step"] .onboarding-step-label {
+  color: var(--color-ink);
+}
+
+.onboarding-step-btn:not([aria-current="step"]):hover .onboarding-step-label {
+  color: var(--color-ink-2);
 }
 
 .onboarding-fieldset {
@@ -1497,6 +1521,8 @@ dialog::backdrop {
 }
 
 .connections-grid .panel-body {
+  display: flex;
+  flex-direction: column;
   flex: 1;
 }
 
@@ -1765,10 +1791,18 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   gap: var(--space-xs);
+  flex: 1;
   min-width: 0;
+  text-align: start;
+}
+
+.group-head-left > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .group-chevron {
+  flex-shrink: 0;
   color: var(--color-muted);
   transition: transform var(--dur-micro) var(--ease-out);
 }
@@ -2038,19 +2072,15 @@ dialog.inspector-drawer {
 }
 
 .graph-legend {
-  position: absolute;
-  left: var(--space-sm);
-  bottom: var(--space-sm);
-  padding: var(--space-xs) var(--space-sm);
-  border: var(--rule-hair) solid var(--color-rule);
-  background: color-mix(in oklab, var(--color-paper) 92%, transparent);
+  padding: var(--space-xs) var(--space-md);
+  border-top: var(--rule-hair) solid var(--color-rule-2);
+  background: var(--color-paper-2);
   display: flex;
   align-items: center;
   gap: var(--space-sm);
   flex-wrap: wrap;
   font-size: var(--text-xs);
   color: var(--color-muted);
-  pointer-events: none;
 }
 
 .graph-legend-item {
@@ -2125,6 +2155,23 @@ dialog.inspector-drawer {
   padding: 6px var(--space-sm);
   border-bottom: var(--rule-hair) solid var(--color-rule-2);
   font-size: var(--text-xs);
+}
+
+.briefing-item-main {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+  min-width: 0;
+  flex: 1;
+}
+
+.briefing-item-main .tag {
+  flex-shrink: 0;
+}
+
+.briefing-item-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .briefing-item-row:last-child {

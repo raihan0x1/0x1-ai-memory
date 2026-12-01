@@ -14,10 +14,7 @@ use crate::mcp::handle_rpc;
 use crate::models::{
     NewMemoryInput, ProviderBalanceView, SearchFilter, StreamEvent, UpdateMemoryInput,
 };
-use crate::sync::{
-    SyncConfigPatch, SyncRunOptions, generate_age_key, import_age_key, inspect_sync_status,
-    load_sync_config, run_sync, update_sync_config, verify_vault,
-};
+use crate::sync::{SyncConfigPatch, SyncRunOptions, VaultSync};
 use crate::updater::UpdateManager;
 use axum::{
     Json, Router,
@@ -65,7 +62,7 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub hook_state: HookState,
     pub balance_cache: BalanceCache,
-    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub vault_sync: VaultSync,
     pub port: u16,
     pub data_dir: PathBuf,
     pub log_path: PathBuf,
@@ -359,7 +356,7 @@ async fn api_search_memories(
     let offset = filter.offset.unwrap_or(0);
     let (hits, total) = st
         .db
-        .search_memories_paged(&filter, q_vec.as_deref())
+        .search_memories_paged_with_vector(&filter, q_vec.as_ref())
         .map_err(internal_err)?;
     Ok(Json(json!({
         "count": hits.len(),
@@ -373,7 +370,7 @@ async fn api_search_memories(
 async fn memory_query_embedding(
     st: &AppState,
     filter: &SearchFilter,
-) -> Result<Option<Vec<f32>>, (StatusCode, String)> {
+) -> Result<Option<crate::embed::EmbeddingVector>, (StatusCode, String)> {
     let Some(query) = filter.query.as_deref().filter(|q| !q.trim().is_empty()) else {
         return Ok(None);
     };
@@ -381,7 +378,7 @@ async fn memory_query_embedding(
     let allow_ext = !st.db.is_project_local_only(filter.project_id.as_deref());
     Ok(st
         .embedder
-        .embed_text(query, &settings, Some(&st.db), allow_ext)
+        .embed_for_index(query, &settings, Some(&st.db), allow_ext)
         .await)
 }
 
@@ -397,11 +394,11 @@ async fn api_create_memory(
     let embed_text = format!("{}\n{}\n{}", input.title, input.summary, input.content);
     let vec = st
         .embedder
-        .embed_text(&embed_text, &settings, Some(&st.db), allow_ext)
+        .embed_for_index(&embed_text, &settings, Some(&st.db), allow_ext)
         .await;
     let mem = st
         .db
-        .create_memory(input, vec.as_deref())
+        .create_memory_with_vector(input, vec.as_ref())
         .map_err(internal_err)?;
     let _ = st.events_tx.send(StreamEvent {
         kind: "memory_created".into(),
@@ -441,10 +438,10 @@ async fn api_update_memory(
                 let text = format!("{}\n{}\n{}", m.title, m.summary, m.content);
                 if let Some(vec) = st
                     .embedder
-                    .embed_text(&text, &settings, Some(&st.db), allow_ext)
+                    .embed_for_index(&text, &settings, Some(&st.db), allow_ext)
                     .await
                 {
-                    let _ = st.db.set_memory_embedding(&m.id, &vec);
+                    let _ = st.db.set_memory_embedding_for_model(&m.id, &vec);
                 }
             }
             let _ = st.events_tx.send(StreamEvent {
@@ -499,7 +496,7 @@ async fn api_memory_graph(
     let limit = filter.limit.unwrap_or(180);
     let graph = st
         .db
-        .build_memory_graph(&filter, limit, q_vec.as_deref())
+        .build_memory_graph_with_vector(&filter, limit, q_vec.as_ref())
         .map_err(internal_err)?;
     Ok(Json(serde_json::to_value(graph).unwrap_or_default()))
 }
@@ -508,6 +505,7 @@ async fn api_memory_graph(
 struct SessionsQuery {
     project_id: Option<String>,
     client: Option<String>,
+    hide_empty: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -523,6 +521,7 @@ async fn api_list_sessions(
         .list_sessions_paged(
             q.project_id.as_deref().filter(|s| !s.is_empty()),
             q.client.as_deref().filter(|s| !s.is_empty()),
+            q.hide_empty.unwrap_or(false),
             limit,
             offset,
         )
@@ -1139,7 +1138,9 @@ async fn api_import_bundle(
 
 async fn api_sync_status(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let status = inspect_sync_status(&st.db, &paths)
+    let status = st
+        .vault_sync
+        .status(&st.db, &paths)
         .await
         .map_err(internal_err)?;
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
@@ -1149,9 +1150,10 @@ async fn api_sync_config(
     State(st): State<AppState>,
     Json(patch): Json<SyncConfigPatch>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let _guard = st.sync_lock.lock().await;
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let status = update_sync_config(&st.db, &paths, patch)
+    let status = st
+        .vault_sync
+        .update_config(&st.db, &paths, patch)
         .await
         .map_err(bad_request)?;
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
@@ -1180,20 +1182,21 @@ async fn api_sync_run(
     let dry_run = req_body.dry_run.unwrap_or(false);
     let remap_projects = req_body.remap_projects.unwrap_or_default();
 
-    let _guard = st.sync_lock.lock().await;
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let report = run_sync(
-        &st.db,
-        &paths,
-        SyncRunOptions {
-            pull,
-            push,
-            dry_run,
-            remap_projects,
-        },
-    )
-    .await
-    .map_err(bad_request)?;
+    let report = st
+        .vault_sync
+        .run(
+            &st.db,
+            &paths,
+            SyncRunOptions {
+                pull,
+                push,
+                dry_run,
+                remap_projects,
+            },
+        )
+        .await
+        .map_err(bad_request)?;
 
     if !report.dry_run
         && let Some(ref imp) = report.import_report
@@ -1215,9 +1218,12 @@ async fn api_sync_run(
 }
 
 async fn api_sync_verify(State(st): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
-    let _guard = st.sync_lock.lock().await;
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let report = verify_vault(&st.db, &paths).await.map_err(internal_err)?;
+    let report = st
+        .vault_sync
+        .verify(&st.db, &paths)
+        .await
+        .map_err(internal_err)?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
@@ -1237,30 +1243,17 @@ async fn api_sync_key_generate(
         serde_json::from_slice(&body)
             .map_err(|e| bad_request(format!("Invalid keygen JSON: {e}")))?
     };
-    let _guard = st.sync_lock.lock().await;
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let db = st.db.clone();
-    let force = req_body.force.unwrap_or(false);
-    let custom_key = req_body.key_path;
-
-    let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut cfg = load_sync_config(&db, &paths)?;
-        let kp = custom_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&cfg.encryption_key_path));
-        let vd = PathBuf::from(&cfg.vault_dir);
-        let gen_k = generate_age_key(&kp, &vd, force)?;
-        cfg.encryption_key_path = gen_k.key_path.clone();
-        cfg.encryption_recipient = Some(gen_k.public_key.clone());
-        crate::sync::save_sync_config(&db, &cfg)?;
-        Ok(gen_k)
-    })
-    .await
-    .map_err(|e| internal_err(e.into()))?
-    .map_err(bad_request)?;
+    let generated = st
+        .vault_sync
+        .generate_key_and_save(
+            &st.db,
+            &paths,
+            req_body.key_path,
+            req_body.force.unwrap_or(false),
+        )
+        .await
+        .map_err(bad_request)?;
 
     Ok(Json(serde_json::to_value(generated).unwrap_or_default()))
 }
@@ -1275,30 +1268,11 @@ async fn api_sync_key_import(
     State(st): State<AppState>,
     Json(body): Json<ImportKeyBody>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let _guard = st.sync_lock.lock().await;
     let paths = AppPaths::from_dir(st.data_dir.clone());
-    let db = st.db.clone();
-
-    let (key_path, public_key) =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
-            let mut cfg = load_sync_config(&db, &paths)?;
-            let kp = body
-                .key_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&cfg.encryption_key_path));
-            let vd = PathBuf::from(&cfg.vault_dir);
-            let public_key = import_age_key(&kp, &vd, &body.secret_key)?;
-            let kp_str = kp.display().to_string();
-            cfg.encryption_key_path = kp_str.clone();
-            cfg.encryption_recipient = Some(public_key.clone());
-            crate::sync::save_sync_config(&db, &cfg)?;
-            Ok((kp_str, public_key))
-        })
+    let (key_path, public_key) = st
+        .vault_sync
+        .import_key_and_save(&st.db, &paths, body.secret_key, body.key_path)
         .await
-        .map_err(|e| internal_err(e.into()))?
         .map_err(bad_request)?;
 
     Ok(Json(json!({

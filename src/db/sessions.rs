@@ -1,0 +1,807 @@
+use super::MemoryDb;
+use crate::models::*;
+use crate::project::ProjectIdentity;
+use crate::scrub::{scrub_and_truncate, scrub_json_bounded};
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+impl MemoryDb {
+    // --- Projects & Sessions ---
+
+    pub fn upsert_project(&self, ident: &ProjectIdentity) -> Result<Project> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+
+        struct ExistingProject {
+            id: String,
+            remote_url: Option<String>,
+            paths_json: String,
+            privacy_mode: String,
+            created_at: String,
+        }
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ExistingProject> {
+            Ok(ExistingProject {
+                id: r.get(0)?,
+                remote_url: r.get(1)?,
+                paths_json: r.get(2)?,
+                privacy_mode: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        };
+
+        let existing_by_id = conn
+            .query_row(
+                "SELECT id, remote_url, root_paths_json, privacy_mode, created_at FROM projects WHERE id = ?1",
+                params![ident.id],
+                map_row,
+            )
+            .optional()?;
+        let existing = match existing_by_id {
+            Some(found) => Some(found),
+            None => conn
+                .query_row(
+                    "SELECT id, remote_url, root_paths_json, privacy_mode, created_at FROM projects
+                     WHERE EXISTS (
+                         SELECT 1 FROM json_each(CASE WHEN json_valid(root_paths_json) THEN root_paths_json END)
+                         WHERE type = 'text' AND value = ?1
+                     )
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![ident.root_path],
+                    map_row,
+                )
+                .optional()?,
+        };
+
+        if let Some(proj) = existing {
+            let mut paths: Vec<String> = serde_json::from_str(&proj.paths_json).unwrap_or_default();
+            if !paths.iter().any(|p| p == &ident.root_path) {
+                paths.push(ident.root_path.clone());
+            }
+            let updated_json = serde_json::to_string(&paths)?;
+            conn.execute(
+                "UPDATE projects SET name = ?2, remote_url = COALESCE(?3, remote_url),
+                 root_paths_json = ?4, updated_at = ?5 WHERE id = ?1",
+                params![proj.id, ident.name, ident.remote_url, updated_json, now],
+            )?;
+            Ok(Project {
+                id: proj.id,
+                name: ident.name.clone(),
+                remote_url: ident.remote_url.clone().or(proj.remote_url),
+                root_paths: paths,
+                privacy_mode: proj.privacy_mode,
+                created_at: proj.created_at,
+                updated_at: now,
+            })
+        } else {
+            let paths = vec![ident.root_path.clone()];
+            let paths_json = serde_json::to_string(&paths)?;
+            conn.execute(
+                "INSERT INTO projects(id, name, remote_url, root_paths_json, privacy_mode, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'full', ?5, ?5)",
+                params![ident.id, ident.name, ident.remote_url, paths_json, now],
+            )?;
+            Ok(Project {
+                id: ident.id.clone(),
+                name: ident.name.clone(),
+                remote_url: ident.remote_url.clone(),
+                root_paths: paths,
+                privacy_mode: "full".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+        }
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, remote_url, root_paths_json, privacy_mode, created_at, updated_at
+             FROM projects ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let paths_json: String = r.get(3)?;
+            Ok(Project {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                remote_url: r.get(2)?,
+                root_paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                privacy_mode: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, remote_url, root_paths_json, privacy_mode, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![id],
+            |r| {
+                let paths_json: String = r.get(3)?;
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    remote_url: r.get(2)?,
+                    root_paths: serde_json::from_str(&paths_json).unwrap_or_default(),
+                    privacy_mode: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_project_privacy(&self, project_id: &str, mode: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let normalized = normalize_privacy_mode(mode);
+        let now = Utc::now().to_rfc3339();
+        let rows = conn.execute(
+            "UPDATE projects SET privacy_mode = ?2, updated_at = ?3 WHERE id = ?1",
+            params![project_id, normalized, now],
+        )?;
+        Ok(rows > 0)
+    }
+
+    pub fn is_project_local_only(&self, project_id: Option<&str>) -> bool {
+        project_id.is_some_and(|pid| {
+            self.get_project(pid)
+                .ok()
+                .flatten()
+                .is_none_or(|p| p.privacy_mode == "local_only")
+        })
+    }
+
+    pub fn find_session_by_external_id(
+        &self,
+        source_client: &str,
+        external_session_id: &str,
+    ) -> Result<Option<Session>> {
+        let conn = self.conn.lock().unwrap();
+        let client = normalize_client(Some(source_client));
+        conn.query_row(
+            "SELECT id, project_id, source_client, external_session_id, branch, started_at, ended_at, last_turn_at, status
+             FROM sessions WHERE source_client = ?1 AND external_session_id = ?2",
+            params![client, external_session_id],
+            row_to_session,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn upsert_session(
+        &self,
+        project_id: &str,
+        source_client: &str,
+        external_session_id: &str,
+        branch: Option<&str>,
+    ) -> Result<Session> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let client = normalize_client(Some(source_client));
+
+        let existing: Option<Session> = conn
+            .query_row(
+                "SELECT id, project_id, source_client, external_session_id, branch, started_at, ended_at, last_turn_at, status
+                 FROM sessions WHERE source_client = ?1 AND external_session_id = ?2",
+                params![client, external_session_id],
+                row_to_session,
+            )
+            .optional()?;
+
+        if let Some(mut s) = existing {
+            let upgraded_project = s.project_id != project_id
+                && is_legacy_unknown_project(&conn, &s.project_id)
+                && !is_legacy_unknown_project(&conn, project_id);
+            if upgraded_project {
+                let old_project_id = s.project_id.clone();
+                conn.execute(
+                    "UPDATE sessions SET project_id = ?2, last_turn_at = ?3, branch = COALESCE(?4, branch), status = 'active' WHERE id = ?1",
+                    params![s.id, project_id, now, branch],
+                )?;
+                conn.execute(
+                    "UPDATE raw_events SET project_id = ?2 WHERE session_id = ?1 AND project_id = ?3 AND distilled = 0",
+                    params![s.id, project_id, old_project_id],
+                )?;
+                s.project_id = project_id.to_string();
+            } else {
+                conn.execute(
+                    "UPDATE sessions SET last_turn_at = ?2, branch = COALESCE(?3, branch), status = 'active' WHERE id = ?1",
+                    params![s.id, now, branch],
+                )?;
+            }
+            s.last_turn_at = now;
+            if let Some(b) = branch {
+                s.branch = Some(b.to_string());
+            }
+            s.status = "active".into();
+            return Ok(s);
+        }
+
+        let id = format!("sess_{}", Uuid::now_v7().simple());
+        conn.execute(
+            "INSERT INTO sessions(id, project_id, source_client, external_session_id, branch, started_at, last_turn_at, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 'active')",
+            params![id, project_id, client, external_session_id, branch, now],
+        )?;
+        Ok(Session {
+            id,
+            project_id: project_id.to_string(),
+            source_client: client,
+            external_session_id: external_session_id.to_string(),
+            branch: branch.map(ToOwned::to_owned),
+            started_at: now.clone(),
+            ended_at: None,
+            last_turn_at: now,
+            status: "active".into(),
+        })
+    }
+
+    pub fn set_session_host(&self, session_id: &str, host: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET host = ?2 WHERE id = ?1 AND host IS NOT ?2",
+            params![session_id, host],
+        )?;
+        Ok(())
+    }
+
+    pub fn end_session(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE sessions SET status = 'ended', ended_at = ?2 WHERE id = ?1",
+            params![session_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions_paged(
+        &self,
+        project_id: Option<&str>,
+        client: Option<&str>,
+        hide_empty: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<SessionSummary>, usize)> {
+        let limit = limit.clamp(1, 100) as i64;
+        let offset = offset as i64;
+        let hide_empty_flag = hide_empty as i64;
+        let client = client.map(|c| normalize_client(Some(c)));
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions s
+             WHERE (?1 IS NULL OR s.project_id = ?1)
+               AND (?2 IS NULL OR s.source_client = ?2)
+               AND (?3 = 0
+                    OR EXISTS (SELECT 1 FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
+                    OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0))",
+            params![project_id, client, hide_empty_flag],
+            |r| r.get(0),
+        )?;
+        // Select the page first so the per-session counts run only for its rows.
+        let mut stmt = conn.prepare(
+            "WITH page AS (
+                SELECT * FROM sessions s
+                WHERE (?1 IS NULL OR s.project_id = ?1)
+                  AND (?2 IS NULL OR s.source_client = ?2)
+                  AND (?3 = 0
+                       OR EXISTS (SELECT 1 FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
+                       OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0))
+                ORDER BY s.last_turn_at DESC, s.id
+                LIMIT ?4 OFFSET ?5
+             )
+             SELECT s.id, s.project_id, p.name, s.source_client, s.host, s.branch,
+                    s.started_at, s.ended_at, s.last_turn_at,
+                    CASE WHEN s.ended_at IS NOT NULL OR s.status = 'ended' THEN 'ended'
+                         WHEN s.last_turn_at >= ?6 THEN 'active' ELSE 'idle' END,
+                    (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0),
+                    (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
+             FROM page s
+             LEFT JOIN projects p ON p.id = s.project_id
+             ORDER BY s.last_turn_at DESC, s.id",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                project_id,
+                client,
+                hide_empty_flag,
+                limit,
+                offset,
+                active_cutoff()
+            ],
+            |r| {
+                Ok(SessionSummary {
+                    id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    project_name: r.get(2)?,
+                    source_client: r.get(3)?,
+                    host: r.get(4)?,
+                    branch: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
+                    last_turn_at: r.get(8)?,
+                    status: r.get(9)?,
+                    pending_events: r.get(10)?,
+                    memory_count: r.get(11)?,
+                })
+            },
+        )?;
+        Ok((rows.filter_map(Result::ok).collect(), total.max(0) as usize))
+    }
+
+    // --- Raw Events (0-token capture) ---
+
+    pub fn insert_raw_event(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        source_client: &str,
+        event_type: &str,
+        tool_name: Option<&str>,
+        payload_json: &str,
+    ) -> Result<RawEvent> {
+        self.insert_event(
+            session_id,
+            project_id,
+            source_client,
+            event_type,
+            tool_name,
+            payload_json,
+            false,
+        )
+    }
+
+    /// An event the Daemon produced itself (ADR 0003): stored already distilled, so it is never
+    /// Distillation input, and it never touches the session's last activity.
+    pub fn insert_daemon_event(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        source_client: &str,
+        event_type: &str,
+        payload_json: &str,
+    ) -> Result<RawEvent> {
+        self.insert_event(
+            session_id,
+            project_id,
+            source_client,
+            event_type,
+            None,
+            payload_json,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_event(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        source_client: &str,
+        event_type: &str,
+        tool_name: Option<&str>,
+        payload_json: &str,
+        daemon: bool,
+    ) -> Result<RawEvent> {
+        let conn = self.conn.lock().unwrap();
+        let id = format!("evt_{}", Uuid::now_v7().simple());
+        let now = Utc::now().to_rfc3339();
+        let client = normalize_client(Some(source_client));
+        // Truncate per field so a stored payload stays valid JSON and previews keep working.
+        let clean_payload = match serde_json::from_str::<serde_json::Value>(payload_json) {
+            Ok(v) => scrub_json_bounded(&v, 6_000),
+            Err(_) => scrub_and_truncate(payload_json, 6_000),
+        };
+        conn.execute(
+            "INSERT INTO raw_events(id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, session_id, project_id, client, event_type, tool_name, clean_payload, daemon, now],
+        )?;
+        if !daemon {
+            conn.execute(
+                "UPDATE sessions SET last_turn_at = ?2 WHERE id = ?1",
+                params![session_id, now],
+            )?;
+        }
+        Ok(RawEvent {
+            id,
+            session_id: session_id.to_string(),
+            project_id: project_id.to_string(),
+            source_client: client,
+            event_type: event_type.to_string(),
+            tool_name: tool_name.map(ToOwned::to_owned),
+            payload_json: clean_payload,
+            distilled: daemon,
+            created_at: now,
+        })
+    }
+
+    pub fn pending_events_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RawEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at
+             FROM raw_events WHERE session_id = ?1 AND distilled = 0
+             ORDER BY created_at ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], row_to_raw_event)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn sessions_with_idle_pending_events(&self, idle_seconds: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = (Utc::now() - chrono::Duration::seconds(idle_seconds)).to_rfc3339();
+        let mut stmt = conn.prepare(
+            "SELECT r.session_id
+             FROM raw_events r
+             WHERE r.distilled = 0
+             GROUP BY r.session_id
+             HAVING MAX(r.created_at) <= ?1
+             LIMIT 10",
+        )?;
+        let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn sessions_with_any_pending_events(&self, limit: usize) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let limit = limit.clamp(1, 50) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT r.session_id
+             FROM raw_events r
+             WHERE r.distilled = 0
+             GROUP BY r.session_id
+             ORDER BY MAX(r.created_at) DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn recent_raw_events(
+        &self,
+        project_id: Option<&str>,
+        client: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RawEventView>> {
+        self.recent_raw_events_paged(project_id, client, None, limit.clamp(1, 100), None)
+            .map(|(events, _, _)| events)
+    }
+
+    pub fn recent_raw_events_paged(
+        &self,
+        project_id: Option<&str>,
+        client: Option<&str>,
+        kind: Option<&str>,
+        limit: usize,
+        before: Option<&str>,
+    ) -> Result<(Vec<RawEventView>, usize, Option<String>)> {
+        let limit = limit.clamp(1, 200);
+        let norm_client = client.map(|c| normalize_client(Some(c)));
+        let (before_ts, before_id) = match before
+            .and_then(|c| c.split_once('~'))
+            .filter(|(ts, id)| !ts.is_empty() && !id.is_empty())
+        {
+            Some((ts, id)) => (Some(ts), Some(id)),
+            None => (None, None),
+        };
+        let kind_clause = match kind.map(str::trim) {
+            Some("signal") => {
+                "AND r.event_type IN ('prompt', 'turn_stop', 'tool_error', 'distill_result', 'recall')"
+            }
+            Some("prompts") => "AND r.event_type = 'prompt'",
+            Some("tools") => "AND r.event_type IN ('tool_use', 'tool_error')",
+            Some("turn_end") => "AND r.event_type = 'turn_stop'",
+            Some("distill") => "AND r.event_type = 'distill_result'",
+            Some("recall") => "AND r.event_type = 'recall'",
+            _ => "",
+        };
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM raw_events r
+             WHERE (?1 IS NULL OR r.project_id = ?1)
+               AND (?2 IS NULL OR r.source_client = ?2)
+               {kind_clause}"
+        );
+        let total: i64 =
+            tx.query_row(&count_sql, params![project_id, norm_client], |r| r.get(0))?;
+        let query_sql = format!(
+            "SELECT r.id, r.session_id, r.project_id, p.name, r.source_client,
+                    r.event_type, r.tool_name, r.payload_json, r.distilled, r.created_at
+             FROM raw_events r
+             LEFT JOIN projects p ON p.id = r.project_id
+             WHERE (?1 IS NULL OR r.project_id = ?1)
+               AND (?2 IS NULL OR r.source_client = ?2)
+               {kind_clause}
+               AND (?3 IS NULL OR r.created_at < ?3 OR (r.created_at = ?3 AND r.id < ?4))
+             ORDER BY r.created_at DESC, r.id DESC
+             LIMIT ?5"
+        );
+        let mut items: Vec<RawEventView> = {
+            let mut stmt = tx.prepare(&query_sql)?;
+            stmt.query_map(
+                params![
+                    project_id,
+                    norm_client,
+                    before_ts,
+                    before_id,
+                    (limit + 1) as i64
+                ],
+                |r| {
+                    let event_type: String = r.get(5)?;
+                    let tool_name: Option<String> = r.get(6)?;
+                    let payload_json: String = r.get(7)?;
+                    Ok(RawEventView {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        project_id: r.get(2)?,
+                        project_name: r.get(3)?,
+                        source_client: r.get(4)?,
+                        preview: summarize_raw_payload(
+                            &event_type,
+                            tool_name.as_deref(),
+                            &payload_json,
+                        ),
+                        event_type,
+                        tool_name,
+                        distilled: r.get::<_, i64>(8)? != 0,
+                        created_at: r.get(9)?,
+                    })
+                },
+            )?
+            .filter_map(Result::ok)
+            .collect()
+        };
+        tx.commit()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| format!("{}~{}", r.created_at, r.id))
+        } else {
+            None
+        };
+        Ok((items, total.max(0) as usize, next_cursor))
+    }
+
+    pub fn mark_events_distilled(&self, event_ids: &[String]) -> Result<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        for id in event_ids {
+            tx.execute(
+                "UPDATE raw_events SET distilled = 1 WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prune_old_raw_events(&self, retention_days: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff_distilled =
+            (Utc::now() - chrono::Duration::days(retention_days.max(1))).to_rfc3339();
+        let cutoff_stale =
+            (Utc::now() - chrono::Duration::days((retention_days * 2).max(2))).to_rfc3339();
+        let n1 = conn.execute(
+            "DELETE FROM raw_events WHERE distilled = 1 AND created_at < ?1",
+            params![cutoff_distilled],
+        )?;
+        let n2 = conn.execute(
+            "DELETE FROM raw_events WHERE created_at < ?1",
+            params![cutoff_stale],
+        )?;
+        Ok(n1 + n2)
+    }
+}
+
+/// An unended session is an Active Session when its last activity is within this window.
+pub(super) const ACTIVE_SESSION_MINUTES: i64 = 30;
+
+pub(super) fn active_cutoff() -> String {
+    (Utc::now() - chrono::Duration::minutes(ACTIVE_SESSION_MINUTES)).to_rfc3339()
+}
+
+pub fn display_client_name(id: &str) -> &str {
+    match id {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "opencode" => "OpenCode",
+        "mcp" => "MCP",
+        "ui" => "Manual UI",
+        other => other,
+    }
+}
+
+pub fn display_host_name(host: &str) -> &str {
+    match host {
+        "t3-code" => "T3 Code",
+        "orca" => "Orca",
+        "terminal" => "terminal",
+        other => other,
+    }
+}
+
+/// Broadcasts a `raw_event` SSE message with a short server-built preview, never the raw payload.
+pub fn raw_event_stream_event(ev: &RawEvent) -> StreamEvent {
+    let view = RawEventView {
+        id: ev.id.clone(),
+        session_id: ev.session_id.clone(),
+        project_id: ev.project_id.clone(),
+        project_name: None,
+        source_client: ev.source_client.clone(),
+        event_type: ev.event_type.clone(),
+        tool_name: ev.tool_name.clone(),
+        preview: summarize_raw_payload(&ev.event_type, ev.tool_name.as_deref(), &ev.payload_json),
+        distilled: ev.distilled,
+        created_at: ev.created_at.clone(),
+    };
+    StreamEvent {
+        kind: "raw_event".into(),
+        timestamp: Utc::now().to_rfc3339(),
+        payload: serde_json::to_value(view).unwrap_or_default(),
+    }
+}
+
+pub fn summarize_raw_payload(
+    event_type: &str,
+    tool_name: Option<&str>,
+    payload_json: &str,
+) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(payload_json).unwrap_or_default();
+    let snippet = match event_type {
+        "prompt" => parsed
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        "turn_stop" => parsed
+            .get("assistant")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Turn finished")
+            .to_string(),
+        "distill_result" => {
+            let count = |key: &str, one: &str, many: &str| {
+                let n = parsed.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+                format!("{n} {}", if n == 1 { one } else { many })
+            };
+            match parsed.get("error").and_then(|v| v.as_str()) {
+                Some(err) => format!("Failed: {err}"),
+                None => format!(
+                    "{} from {}",
+                    count("memories_created", "memory", "memories"),
+                    count("events", "event", "events")
+                ),
+            }
+        }
+        "recall" => {
+            let mem_count = parsed
+                .get("memory_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mem_label = format!(
+                "{mem_count} {}",
+                if mem_count == 1 { "memory" } else { "memories" }
+            );
+            let sources = parsed
+                .get("handoff_sources")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty());
+            if let Some(sources) = sources {
+                let first = &sources[0];
+                let client = first
+                    .get("client")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mcp");
+                let via = first
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!(" via {}", display_host_name(h)))
+                    .unwrap_or_default();
+                let extra = if sources.len() > 1 {
+                    format!(" (+{} more)", sources.len() - 1)
+                } else {
+                    String::new()
+                };
+                if mem_count > 0 {
+                    format!(
+                        "picked up from {}{via}{extra} · {mem_label}",
+                        display_client_name(client)
+                    )
+                } else {
+                    format!("picked up from {}{via}{extra}", display_client_name(client))
+                }
+            } else {
+                let prefix = match parsed.get("trigger").and_then(|v| v.as_str()) {
+                    Some("session_start") => "Briefing",
+                    _ => "Prompt recall",
+                };
+                format!("{prefix} · {mem_label}")
+            }
+        }
+        _ => {
+            let input = parsed.get("input");
+            let detail = input
+                .and_then(|v| {
+                    v.get("CommandLine")
+                        .or_else(|| v.get("command"))
+                        .or_else(|| v.get("Path"))
+                        .or_else(|| v.get("file_path"))
+                        .or_else(|| v.get("TargetFile"))
+                })
+                .and_then(|v| v.as_str())
+                .or_else(|| parsed.get("output").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            let tool = tool_name.unwrap_or("tool");
+            if detail.is_empty() {
+                tool.to_string()
+            } else {
+                format!("{tool}: {detail}")
+            }
+        }
+    };
+    let clean: String = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut truncated: String = clean.chars().take(120).collect();
+    if clean.chars().count() > 120 {
+        truncated.push_str("...");
+    }
+    truncated
+}
+
+pub(super) fn is_legacy_unknown_project(conn: &Connection, project_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM projects WHERE id = ?1 AND name = 'unknown-project' AND root_paths_json = '[\"/\"]'",
+        params![project_id],
+        |_| Ok(true),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+pub(super) fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        source_client: r.get(2)?,
+        external_session_id: r.get(3)?,
+        branch: r.get(4)?,
+        started_at: r.get(5)?,
+        ended_at: r.get(6)?,
+        last_turn_at: r.get(7)?,
+        status: r.get(8)?,
+    })
+}
+
+pub(super) fn row_to_raw_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEvent> {
+    Ok(RawEvent {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        project_id: r.get(2)?,
+        source_client: r.get(3)?,
+        event_type: r.get(4)?,
+        tool_name: r.get(5)?,
+        payload_json: r.get(6)?,
+        distilled: r.get::<_, i64>(7)? != 0,
+        created_at: r.get(8)?,
+    })
+}

@@ -214,7 +214,9 @@ async fn execute_tool_call(
             let allow_ext = !db.is_project_local_only(project_id.as_deref());
             let q_vec = match query.as_deref() {
                 Some(q) if !q.trim().is_empty() => {
-                    embedder.embed_text(q, &settings, Some(db), allow_ext).await
+                    embedder
+                        .embed_for_index(q, &settings, Some(db), allow_ext)
+                        .await
                 }
                 _ => None,
             };
@@ -242,7 +244,7 @@ async fn execute_tool_call(
                 ..Default::default()
             };
             let hits = db
-                .search_memories(&filter, q_vec.as_deref())
+                .search_memories_with_vector(&filter, q_vec.as_ref())
                 .map_err(|e| (-32603, e.to_string()))?;
             if !hits.is_empty() {
                 let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
@@ -316,7 +318,7 @@ async fn execute_tool_call(
             let allow_ext = !db.is_project_local_only(project_id.as_deref());
             let embed_input = format!("{title}\n{summary}\n{content}");
             let vec = embedder
-                .embed_text(&embed_input, &settings, Some(db), allow_ext)
+                .embed_for_index(&embed_input, &settings, Some(db), allow_ext)
                 .await;
             let input = NewMemoryInput {
                 scope: args
@@ -351,7 +353,7 @@ async fn execute_tool_call(
                     .map(ToOwned::to_owned),
             };
             let mem = db
-                .create_memory(input, vec.as_deref())
+                .create_memory_with_vector(input, vec.as_ref())
                 .map_err(|e| (-32603, e.to_string()))?;
             let _ = db.touch_client_activity(&mem.source_client, true);
             let _ = events_tx.send(StreamEvent {
@@ -400,10 +402,10 @@ async fn execute_tool_call(
                     let allow_ext = !db.is_project_local_only(mem.project_id.as_deref());
                     let text = format!("{}\n{}\n{}", mem.title, mem.summary, mem.content);
                     if let Some(vec) = embedder
-                        .embed_text(&text, &settings, Some(db), allow_ext)
+                        .embed_for_index(&text, &settings, Some(db), allow_ext)
                         .await
                     {
-                        let _ = db.set_memory_embedding(&mem.id, &vec);
+                        let _ = db.set_memory_embedding_for_model(&mem.id, &vec);
                     }
                 }
                 let _ = events_tx.send(StreamEvent {

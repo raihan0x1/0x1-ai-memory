@@ -83,8 +83,8 @@ python3 -B scripts/test_sonar_guard.py
 python3 -B scripts/sonar-guard.py
 
 if [[ "$SKIP_UI" -eq 0 ]]; then
-  echo "==> Linting & building embedded UI"
-  (cd ui && pnpm lint && pnpm build)
+  echo "==> Linting, testing & building embedded UI"
+  (cd ui && pnpm lint && pnpm test && pnpm build)
 fi
 
 echo "==> Checking Rust formatting, Clippy, and tests (offline ONNX)"

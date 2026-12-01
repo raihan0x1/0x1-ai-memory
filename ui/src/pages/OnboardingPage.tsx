@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, DEFAULT_DAEMON_PORT } from '../api';
+import { api, DEFAULT_DAEMON_PORT, formatPlatformName } from '../api';
 import { ModalDialog } from '../components/ModalDialog';
 import type {
   ClientConnection,
@@ -838,14 +838,20 @@ export function OnboardingPage({
                 <span className="metric-value">
                   {daemon?.autostart.enabled ? 'ON' : daemon?.autostart.supported ? 'OFF' : 'Manual'}
                 </span>
-                <span className="metric-sub">{daemon?.autostart.platform ?? 'local'}</span>
+                <span className="metric-sub">{formatPlatformName(daemon?.autostart.platform)}</span>
               </div>
             </div>
 
             <div className="panel">
               <div className="panel-header">
                 <h2 className="panel-title">Start Daemon automatically on login (optional)</h2>
-                <span className="tag">{daemon?.autostart.supported ? 'Opt-in' : 'Manual'}</span>
+                <span className={`tag ${daemon?.autostart.enabled ? 'ok' : ''}`}>
+                  {daemon?.autostart.enabled
+                    ? 'Enabled'
+                    : daemon?.autostart.supported
+                      ? 'Opt-in'
+                      : 'Manual'}
+                </span>
               </div>
               <div className="panel-body stack-sm">
                 {daemonLoading && !daemon ? (
@@ -865,7 +871,9 @@ export function OnboardingPage({
                           disabled={autostartBusy}
                           onChange={(e) => void handleToggleAutostart(e.target.checked)}
                         />
-                        <span>Enable Auto-Start after reboot ({daemon.autostart.platform})</span>
+                        <span>
+                          Enable Auto-Start after reboot ({formatPlatformName(daemon.autostart.platform)})
+                        </span>
                       </label>
                     ) : null}
                     <p className="field-hint">{daemon.autostart.note}</p>

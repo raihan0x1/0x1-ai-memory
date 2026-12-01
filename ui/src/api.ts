@@ -90,7 +90,13 @@ export const api = {
       body: JSON.stringify({ privacy_mode }),
     }),
   sessions: (
-    params: { project_id?: string; client?: string; limit?: number; offset?: number } = {},
+    params: {
+      project_id?: string;
+      client?: string;
+      hide_empty?: boolean;
+      limit?: number;
+      offset?: number;
+    } = {},
     signal?: AbortSignal,
   ) =>
     req<{ sessions: SessionSummary[]; total: number; limit: number; offset: number }>(
@@ -359,4 +365,17 @@ export function formatLocalDayLabel(iso: string): string {
 export function formatLocalDayKey(iso: string): string {
   const d = parseUtcDate(iso);
   return d ? localDayKey(d) : 'unknown';
+}
+
+export function formatPlatformName(platform?: string | null): string {
+  switch (platform?.trim().toLowerCase()) {
+    case 'macos':
+      return 'macOS';
+    case 'linux':
+      return 'Linux';
+    case 'windows':
+      return 'Windows';
+    default:
+      return platform?.trim() || 'local';
+  }
 }

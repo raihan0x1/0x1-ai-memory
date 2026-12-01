@@ -227,20 +227,39 @@ export function ConnectionsPage({
                   <div className="callout warn">{c.manual_step_hint}</div>
                 ) : null}
 
-                <div className="stack-sm" style={{ gap: 'var(--space-2xs)' }}>
-                  <span
-                    className="field-hint measure"
-                    title={c.last_heartbeat_at ? formatUtcTime(c.last_heartbeat_at) : undefined}
-                  >
-                    Heartbeat: {formatLocalTime(c.last_heartbeat_at)}
-                  </span>
-                  <span
-                    className="field-hint measure"
-                    title={c.last_event_at ? formatUtcTime(c.last_event_at) : undefined}
-                  >
-                    Last event: {formatLocalTime(c.last_event_at)}
-                  </span>
-                </div>
+                {(() => {
+                  const hbFormatted = formatLocalTime(c.last_heartbeat_at);
+                  const evFormatted = formatLocalTime(c.last_event_at);
+                  if (hbFormatted === evFormatted) {
+                    const iso = c.last_event_at ?? c.last_heartbeat_at;
+                    return (
+                      <div className="stack-sm" style={{ gap: 'var(--space-2xs)' }}>
+                        <span
+                          className="field-hint measure"
+                          title={iso ? formatUtcTime(iso) : undefined}
+                        >
+                          Last activity: {evFormatted}
+                        </span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="stack-sm" style={{ gap: 'var(--space-2xs)' }}>
+                      <span
+                        className="field-hint measure"
+                        title={c.last_heartbeat_at ? formatUtcTime(c.last_heartbeat_at) : undefined}
+                      >
+                        Heartbeat: {hbFormatted}
+                      </span>
+                      <span
+                        className="field-hint measure"
+                        title={c.last_event_at ? formatUtcTime(c.last_event_at) : undefined}
+                      >
+                        Last event: {evFormatted}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 <div className="head-actions card-actions" style={{ width: '100%' }}>
                   {!c.connected ? (

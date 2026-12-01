@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { api, DEFAULT_DAEMON_PORT } from './api';
 import {
   IconClose,
@@ -10,11 +10,33 @@ import {
   IconSun,
 } from './components/Icons';
 import { UpdateModal, WhatsNewModal } from './components/UpdateModals';
-import { ConnectionsPage } from './pages/ConnectionsPage';
-import { EnginePage } from './pages/EnginePage';
-import { MemoriesPage } from './pages/MemoriesPage';
-import { OnboardingPage } from './pages/OnboardingPage';
 import { StreamPage } from './pages/StreamPage';
+
+const ConnectionsPage = lazy(() =>
+  import('./pages/ConnectionsPage').then((m) => ({ default: m.ConnectionsPage })),
+);
+const EnginePage = lazy(() =>
+  import('./pages/EnginePage').then((m) => ({ default: m.EnginePage })),
+);
+const MemoriesPage = lazy(() =>
+  import('./pages/MemoriesPage').then((m) => ({ default: m.MemoriesPage })),
+);
+const OnboardingPage = lazy(() =>
+  import('./pages/OnboardingPage').then((m) => ({ default: m.OnboardingPage })),
+);
+
+function TabFallback({ label }: { label: string }) {
+  return (
+    <section className="panel" aria-busy="true" aria-label={label}>
+      <div className="panel-body">
+        <div className="skeleton-row">
+          <div className="skeleton-bar skeleton-bar--short" />
+          <div className="skeleton-bar skeleton-bar--wide" />
+        </div>
+      </div>
+    </section>
+  );
+}
 import type {
   ClientConnection,
   DaemonInfo,
@@ -513,13 +535,15 @@ export function App() {
             </div>
           ) : null}
 
-          <OnboardingPage
-            daemon={daemon}
-            daemonLoading={loading}
-            settings={settings}
-            onRefresh={refresh}
-            onComplete={completeOnboarding}
-          />
+          <Suspense fallback={<TabFallback label="Loading onboarding" />}>
+            <OnboardingPage
+              daemon={daemon}
+              daemonLoading={loading}
+              settings={settings}
+              onRefresh={refresh}
+              onComplete={completeOnboarding}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -663,37 +687,43 @@ export function App() {
           />
         ) : null}
         {tab === 'memories' ? (
-          <MemoriesPage projects={projects} onChanged={refresh} />
+          <Suspense fallback={<TabFallback label="Loading memories" />}>
+            <MemoriesPage projects={projects} onChanged={refresh} />
+          </Suspense>
         ) : null}
         {tab === 'connections' ? (
-          <ConnectionsPage
-            activePort={daemon?.port ?? DEFAULT_DAEMON_PORT}
-            onRunOnboarding={() => setTab('onboarding')}
-          />
+          <Suspense fallback={<TabFallback label="Loading connections" />}>
+            <ConnectionsPage
+              activePort={daemon?.port ?? DEFAULT_DAEMON_PORT}
+              onRunOnboarding={() => setTab('onboarding')}
+            />
+          </Suspense>
         ) : null}
         {tab === 'engine' || engineVisited ? (
           <div hidden={tab !== 'engine'}>
-            <EnginePage
-              active={tab === 'engine'}
-              sseUsageTick={sseUsageTick}
-              projects={projects}
-              summary={summary}
-              daemon={daemon}
-              daemonLoading={loading}
-              updateStatus={updateStatus}
-              onCheckUpdates={handleCheckUpdates}
-              onOpenUpdateModal={() => {
-                setUpdateModalAuto(false);
-                setUpdateModalOpen(true);
-              }}
-              onOpenWhatsNew={() => void handleOpenWhatsNew()}
-              onSaved={refresh}
-              onDaemonStopped={() => {
-                setDaemonStopped(true);
-                setSseConnected(false);
-                setError(null);
-              }}
-            />
+            <Suspense fallback={<TabFallback label="Loading engine settings" />}>
+              <EnginePage
+                active={tab === 'engine'}
+                sseUsageTick={sseUsageTick}
+                projects={projects}
+                summary={summary}
+                daemon={daemon}
+                daemonLoading={loading}
+                updateStatus={updateStatus}
+                onCheckUpdates={handleCheckUpdates}
+                onOpenUpdateModal={() => {
+                  setUpdateModalAuto(false);
+                  setUpdateModalOpen(true);
+                }}
+                onOpenWhatsNew={() => void handleOpenWhatsNew()}
+                onSaved={refresh}
+                onDaemonStopped={() => {
+                  setDaemonStopped(true);
+                  setSseConnected(false);
+                  setError(null);
+                }}
+              />
+            </Suspense>
           </div>
         ) : null}
       </main>
