@@ -485,6 +485,7 @@ impl MemoryDb {
         query: &str,
         query_embedding: Option<(&[f32], Option<&str>)>,
     ) -> Result<Vec<GraphNodeRecord>> {
+        const RRF_K: f64 = 20.0;
         let include_inactive = filter.include_inactive.unwrap_or(false);
         let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
 
@@ -503,7 +504,7 @@ impl MemoryDb {
                 )?
                 .filter_map(Result::ok);
             for (rank, rowid) in rows.enumerate() {
-                *rrf_scores.entry(rowid).or_insert(0.0) += 1.0 / (60.0 + (rank as f64) + 1.0);
+                *rrf_scores.entry(rowid).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
             }
         }
 
@@ -529,11 +530,16 @@ impl MemoryDb {
                 memory_filter_params_with_sig(bytes, filter, include_inactive, &sig),
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
             ) {
-                for (rank, item) in rows.filter_map(Result::ok).enumerate() {
-                    let (rowid, distance) = item;
-                    if distance < 0.85 {
-                        *rrf_scores.entry(rowid).or_insert(0.0) +=
-                            1.0 / (60.0 + (rank as f64) + 1.0);
+                let knn_rows: Vec<(i64, f64)> = rows.filter_map(Result::ok).collect();
+                if let Some(&(_, best_dist)) = knn_rows.first()
+                    && best_dist < 0.85
+                {
+                    let max_dist = (best_dist + 0.22).min(0.85);
+                    for (rank, (rowid, distance)) in knn_rows.into_iter().enumerate() {
+                        if distance < 0.85 && distance <= max_dist {
+                            *rrf_scores.entry(rowid).or_insert(0.0) +=
+                                1.05 / (RRF_K + (rank as f64) + 1.0);
+                        }
                     }
                 }
             }
@@ -559,7 +565,7 @@ impl MemoryDb {
                 })?
                 .filter_map(Result::ok);
             for (rank, rowid) in rows.enumerate() {
-                *rrf_scores.entry(rowid).or_insert(0.0) += 0.5 / (60.0 + (rank as f64) + 1.0);
+                *rrf_scores.entry(rowid).or_insert(0.0) += 0.5 / (RRF_K + (rank as f64) + 1.0);
             }
         }
 
@@ -2203,18 +2209,175 @@ fn query_timeline_side(
     Ok(rows.filter_map(Result::ok).collect())
 }
 
-fn sanitize_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
+const FTS_STOPWORDS: &[&str] = &[
+    // English function words
+    "a",
+    "an",
+    "the",
+    "in",
+    "on",
+    "at",
+    "to",
+    "for",
+    "of",
+    "by",
+    "as",
+    "is",
+    "be",
+    "are",
+    "was",
+    "were",
+    "or",
+    "and",
+    "not",
+    "no",
+    "if",
+    "it",
+    "its",
+    "this",
+    "that",
+    "from",
+    "with",
+    "into",
+    "onto",
+    "about",
+    "how",
+    "what",
+    "when",
+    "where",
+    "why",
+    "who",
+    "which",
+    "can",
+    "does",
+    "do",
+    "did",
+    "should",
+    "must",
+    "vs",
+    "via",
+    "per",
+    "all",
+    "any",
+    "some",
+    "only",
+    "just",
+    "also",
+    "then",
+    "than",
+    "still",
+    "instead", // Indonesian function words
+    "di",
+    "ke",
+    "dari",
+    "yang",
+    "dan",
+    "atau",
+    "ini",
+    "itu",
+    "untuk",
+    "pada",
+    "dengan",
+    "tidak",
+    "tak",
+    "gak",
+    "ga",
+    "ngga",
+    "nggak",
+    "bisa",
+    "jadi",
+    "ada",
+    "apa",
+    "kenapa",
+    "gimana",
+    "bagaimana",
+    "kapan",
+    "dimana",
+    "kalau",
+    "kalo",
+    "jika",
+    "pas",
+    "saat",
+    "waktu",
+    "mau",
+    "maunya",
+    "harus",
+    "biar",
+    "agar",
+    "supaya",
+    "nya",
+    "kok",
+    "sih",
+    "aja",
+    "saja",
+    "lagi",
+    "masih",
+    "sudah",
+    "udah",
+    "belum",
+    "akan",
+    "terus",
+    "sama",
+    "buat",
+    "lewat",
+    "seperti",
+    "lebih",
+    "paling",
+    "semua",
+    "setiap",
+    "tiap",
+    "hanya",
+    "cuma",
+    "dulu",
+    "sekarang",
+    "tadi",
+    "nanti",
+    "ya",
+    "yah",
+    "kan",
+    "dong",
+    "deh",
+];
+
+pub(super) fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let mut seen_all = std::collections::HashSet::new();
+    let mut deduped: Vec<&str> = Vec::new();
+    for tok in raw
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|t| !t.is_empty())
-        .take(12)
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
+    {
+        if seen_all.insert(tok.to_ascii_lowercase()) {
+            deduped.push(tok);
+        }
     }
+    if deduped.is_empty() {
+        return None;
+    }
+    let filtered: Vec<&str> = deduped
+        .iter()
+        .copied()
+        .filter(|t| {
+            let low = t.to_ascii_lowercase();
+            !FTS_STOPWORDS.contains(&low.as_str())
+        })
+        .collect();
+    let selected = if filtered.is_empty() {
+        deduped
+    } else {
+        filtered
+    };
+    let tokens: Vec<String> = selected
+        .into_iter()
+        .take(12)
+        .map(|t| {
+            if t.chars().count() >= 4 {
+                format!("\"{t}\"*")
+            } else {
+                format!("\"{t}\"")
+            }
+        })
+        .collect();
+    Some(tokens.join(" OR "))
 }
 
 fn vec_to_le_bytes(vec: &[f32]) -> Vec<u8> {

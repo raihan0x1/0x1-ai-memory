@@ -215,7 +215,7 @@ async fn execute_tool_call(
             let q_vec = match query.as_deref() {
                 Some(q) if !q.trim().is_empty() => {
                     embedder
-                        .embed_for_index(q, &settings, Some(db), allow_ext)
+                        .embed_query(q, &settings, Some(db), allow_ext)
                         .await
                 }
                 _ => None,

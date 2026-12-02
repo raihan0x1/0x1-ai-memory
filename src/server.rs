@@ -378,7 +378,7 @@ async fn memory_query_embedding(
     let allow_ext = !st.db.is_project_local_only(filter.project_id.as_deref());
     Ok(st
         .embedder
-        .embed_for_index(query, &settings, Some(&st.db), allow_ext)
+        .embed_query(query, &settings, Some(&st.db), allow_ext)
         .await)
 }
 

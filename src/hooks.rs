@@ -141,19 +141,34 @@ pub async fn handle_hook(
             }
         }
 
-        // Ultra-fast targeted recall (FTS5 + local ONNX if already loaded; never blocks)
-        if prompt.trim().len() >= 12 {
+        // Bounded targeted recall: FTS5 + local ONNX or 350ms-capped cached API query embedding
+        let recall_query: String = prompt.trim().chars().take(300).collect();
+        if recall_query.len() >= 12 {
             let project_id = resolved.as_ref().map(|(p, _)| p.id.clone());
-            let q_vec = if settings.embedding_mode == "local_onnx" {
-                embedder
-                    .embed_for_index(prompt, &settings, None, false)
+            let is_paused = resolved
+                .as_ref()
+                .is_some_and(|(p, _)| p.privacy_mode == "paused");
+            let allow_ext = !is_paused && !db.is_project_local_only(project_id.as_deref());
+            let q_vec = match settings.embedding_mode.as_str() {
+                "local_onnx" => {
+                    embedder
+                        .embed_query(&recall_query, &settings, None, false)
+                        .await
+                }
+                "api" if allow_ext || settings.is_local_embedding_base_url() => {
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(350),
+                        embedder.embed_query(&recall_query, &settings, Some(db), allow_ext),
+                    )
                     .await
-            } else {
-                None
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
             };
             if let Ok(hits) = db.search_memories_with_vector(
                 &SearchFilter {
-                    query: Some(prompt.chars().take(300).collect()),
+                    query: Some(recall_query),
                     scope: project_id.is_none().then(|| "global".into()),
                     project_id,
                     limit: Some(3),
@@ -1192,6 +1207,173 @@ mod tests {
             db.recent_raw_events(Some(&legacy_unknown.id), Some("antigravity"), 10)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn api_prompt_hook_semantic_recall_timeout_and_local_only_guard() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let (_tmp, repo) = make_temp_git_repo("hook-semantic-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let proj = resolve_project(&repo);
+        db.upsert_project(&proj).unwrap();
+
+        let mut vec_hit = vec![0.0f32; crate::config::EMBEDDING_DIM];
+        vec_hit[0] = 1.0;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let slow_mode = Arc::new(AtomicBool::new(false));
+        let calls_srv = calls.clone();
+        let slow_srv = slow_mode.clone();
+
+        let router = axum::Router::new().route(
+            "/embeddings",
+            axum::routing::post(move || {
+                let c = calls_srv.clone();
+                let slow = slow_srv.clone();
+                let v = vec_hit.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    if slow.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                    }
+                    axum::Json(json!({
+                        "data": [{ "index": 0, "embedding": v }],
+                        "usage": { "total_tokens": 6 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut settings = db.get_settings().unwrap();
+        settings.embedding_mode = "api".into();
+        settings.embedding_model = "ads-embedding".into();
+        settings.embedding_base_url = format!("http://{addr}");
+        db.save_settings(&settings).unwrap();
+
+        let mut unit = vec![0.0f32; crate::config::EMBEDDING_DIM];
+        unit[0] = 1.0;
+        let sem_mem = db
+            .create_memory_with_vector(
+                crate::models::NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some(proj.id.clone()),
+                    session_id: None,
+                    source_client: Some("codex".into()),
+                    memory_type: "decision".into(),
+                    title: "Chronological timeline direction".into(),
+                    summary: "Render milestones earliest first".into(),
+                    content: "Order career entries zero to one".into(),
+                    files: None,
+                    tags: None,
+                    status: Some("active".into()),
+                    supersedes_id: None,
+                },
+                Some(&crate::embed::EmbeddingVector {
+                    values: unit,
+                    model_sig: "api:ads-embedding:384".into(),
+                }),
+            )
+            .unwrap();
+
+        // 1. Cross-lingual prompt with no keyword overlap finds semantic hit and warms LRU cache.
+        let out1 = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "sess-hook-sem",
+                "prompt": "urutan riwayat pekerjaan awal karir"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(
+            out1["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|s| s.contains(&sem_mem.id))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Identical prompt reuses LRU cache (zero extra HTTP calls).
+        let out2 = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "sess-hook-sem",
+                "prompt": "urutan riwayat pekerjaan awal karir"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(
+            out2["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|s| s.contains(&sem_mem.id))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Slow gateway exceeds 350ms budget -> times out cleanly and falls back to FTS5 hit.
+        slow_mode.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        let out_slow = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "sess-hook-sem",
+                "prompt": "milestones earliest chronological"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+        assert!(
+            out_slow["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|s| s.contains(&sem_mem.id))
+        );
+
+        // 4. External URL + local_only privacy never leaves host and still resolves via FTS5.
+        db.set_project_privacy(&proj.id, "local_only").unwrap();
+        settings.embedding_base_url = "https://external.example/v1".into();
+        db.save_settings(&settings).unwrap();
+        let out_local = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "sess-hook-sem",
+                "prompt": "Chronological timeline direction"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(
+            out_local["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|s| s.contains(&sem_mem.id))
         );
     }
 }

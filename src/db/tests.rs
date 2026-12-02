@@ -1,4 +1,5 @@
 use super::*;
+use crate::embed::EmbeddingVector;
 use crate::project::ProjectIdentity;
 
 fn unit_vec(idx: usize) -> Vec<f32> {
@@ -678,4 +679,99 @@ fn model_sig_isolates_vector_search_and_graph_and_triggers_reembed() {
             .iter()
             .any(|e| e.kind == "semantic_similar")
     );
+}
+
+#[test]
+fn sanitize_fts_query_drops_stopwords_and_short_wildcards() {
+    assert_eq!(memories::sanitize_fts_query("   !!!  "), None);
+    assert_eq!(
+        memories::sanitize_fts_query("aturan urutan di portofolio dan API api k8s s3 portofolio")
+            .as_deref(),
+        Some("\"aturan\"* OR \"urutan\"* OR \"portofolio\"* OR \"API\" OR \"k8s\" OR \"s3\"")
+    );
+    // All-stopword queries fall back cleanly to deduplicated tokens rather than returning None.
+    assert_eq!(
+        memories::sanitize_fts_query("di ke dan atau").as_deref(),
+        Some("\"di\" OR \"ke\" OR \"dan\" OR \"atau\"*")
+    );
+}
+
+#[test]
+fn hybrid_search_adaptive_knn_cutoff_filters_distant_noise() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let q_sig = "api:test-qwen:384";
+
+    let mut target_vec = vec![0.0f32; EMBEDDING_DIM];
+    target_vec[0] = 0.96;
+    target_vec[1] = (1.0f32 - 0.96 * 0.96).sqrt();
+
+    // High-baseline unrelated vector (~0.50 cosine similarity => distance ~0.50 < 0.85,
+    // which used to pass static <0.85 and stack with weak FTS noise).
+    let mut noise_vec = vec![0.0f32; EMBEDDING_DIM];
+    noise_vec[0] = 0.50;
+    noise_vec[2] = (1.0f32 - 0.25f32).sqrt();
+
+    let target = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "decision".into(),
+                title: "Career timeline chronological ordering".into(),
+                summary: "Display experience chronologically from start".into(),
+                content: "Start career timeline from the earliest role forward".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            Some(&EmbeddingVector {
+                values: target_vec,
+                model_sig: q_sig.into(),
+            }),
+        )
+        .unwrap();
+
+    let _noise = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "pattern".into(),
+                title: "Display dashboard metrics endpoint".into(),
+                summary: "Queue analytics job".into(),
+                content: " unrelated filler without matching intent ".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            Some(&EmbeddingVector {
+                values: noise_vec,
+                model_sig: q_sig.into(),
+            }),
+        )
+        .unwrap();
+
+    // Query contains Indonesian stopword "di" (formerly wildcard `"di"*` matching "display" / "dashboard").
+    let q_vec = EmbeddingVector {
+        values: unit_vec(0),
+        model_sig: q_sig.into(),
+    };
+    let hits = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("aturan urutan pengalaman di awal karir".into()),
+                ..Default::default()
+            },
+            Some(&q_vec),
+        )
+        .unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, target.id);
 }

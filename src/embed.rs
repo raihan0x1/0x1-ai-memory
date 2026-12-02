@@ -4,8 +4,12 @@ use crate::scrub::redact_secrets;
 use anyhow::{Context, Result};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+const QUERY_CACHE_CAP: usize = 64;
+type QueryEmbedCache = Arc<Mutex<VecDeque<(String, Vec<f32>)>>>;
 
 #[derive(Debug, Clone)]
 pub enum LocalModelState {
@@ -56,6 +60,7 @@ pub struct Embedder {
     local_model: Arc<Mutex<Option<TextEmbedding>>>,
     local_state: Arc<Mutex<LocalModelState>>,
     http: ProviderHttp,
+    query_cache: QueryEmbedCache,
 }
 
 impl Embedder {
@@ -65,6 +70,7 @@ impl Embedder {
             local_model: Arc::new(Mutex::new(None)),
             local_state: Arc::new(Mutex::new(LocalModelState::Idle)),
             http: ProviderHttp::new(std::time::Duration::from_secs(15)),
+            query_cache: Arc::new(Mutex::new(VecDeque::with_capacity(QUERY_CACHE_CAP))),
         }
     }
 
@@ -140,6 +146,47 @@ impl Embedder {
         let values = self
             .embed_text(text, settings, db, allow_external_api)
             .await?;
+        Some(EmbeddingVector { values, model_sig })
+    }
+
+    /// Computes a search query embedding backed by a bounded in-memory LRU cache (`QUERY_CACHE_CAP`),
+    /// redacting secrets and enforcing privacy checks before cache lookup or network calls.
+    pub async fn embed_query(
+        &self,
+        text: &str,
+        settings: &Settings,
+        db: Option<&MemoryDb>,
+        allow_external_api: bool,
+    ) -> Option<EmbeddingVector> {
+        let model_sig = active_embedding_signature(settings)?;
+        let scrubbed = redact_secrets(text);
+        let trimmed = scrubbed.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if settings.embedding_mode == "api"
+            && !allow_external_api
+            && !settings.is_local_embedding_base_url()
+        {
+            tracing::info!("Skipping external API query embedding for local_only project");
+            return None;
+        }
+        let endpoint = if settings.embedding_mode == "api" {
+            settings.effective_embedding_base_url()
+        } else {
+            String::new()
+        };
+        let cache_key = format!("{model_sig}\0{endpoint}\0{trimmed}");
+        if let Some(cached) = cache_get_mru(&self.query_cache, &cache_key) {
+            return Some(EmbeddingVector {
+                values: cached,
+                model_sig,
+            });
+        }
+        let values = self
+            .embed_text(trimmed, settings, db, allow_external_api)
+            .await?;
+        cache_insert_mru(&self.query_cache, cache_key, values.clone());
         Some(EmbeddingVector { values, model_sig })
     }
 
@@ -392,6 +439,24 @@ fn fit_to_dim(raw: &[f32], dim: usize) -> Option<Vec<f32>> {
     Some(out)
 }
 
+fn cache_get_mru(cache: &Mutex<VecDeque<(String, Vec<f32>)>>, key: &str) -> Option<Vec<f32>> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let (k, v) = guard.remove(pos)?;
+    guard.push_back((k, v.clone()));
+    Some(v)
+}
+
+fn cache_insert_mru(cache: &Mutex<VecDeque<(String, Vec<f32>)>>, key: String, val: Vec<f32>) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(pos);
+    } else if guard.len() >= QUERY_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, val));
+}
+
 fn truncate_err(s: &str) -> String {
     s.chars().take(60).collect()
 }
@@ -477,6 +542,79 @@ mod tests {
         assert_eq!(
             active_embedding_signature(&settings).as_deref(),
             Some("api:text-embedding-3-small:384")
+        );
+    }
+
+    #[test]
+    fn query_cache_hits_isolates_model_sig_and_evicts_lru() {
+        let cache = Mutex::new(VecDeque::with_capacity(QUERY_CACHE_CAP));
+        for i in 0..QUERY_CACHE_CAP {
+            cache_insert_mru(&cache, format!("sig_a\0\0q{i}"), vec![i as f32; 4]);
+        }
+        // Promote q0 to MRU so q1 becomes the LRU victim when inserting a new entry.
+        assert_eq!(cache_get_mru(&cache, "sig_a\0\0q0"), Some(vec![0.0; 4]));
+        cache_insert_mru(&cache, "sig_b\0\0q0".into(), vec![99.0; 4]);
+
+        assert_eq!(cache.lock().unwrap().len(), QUERY_CACHE_CAP);
+        assert_eq!(cache_get_mru(&cache, "sig_a\0\0q1"), None);
+        assert_eq!(cache_get_mru(&cache, "sig_a\0\0q0"), Some(vec![0.0; 4]));
+        assert_eq!(cache_get_mru(&cache, "sig_b\0\0q0"), Some(vec![99.0; 4]));
+    }
+
+    #[tokio::test]
+    async fn embed_query_caches_loopback_hits_and_blocks_private_external() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let router = axum::Router::new().route(
+            "/embeddings",
+            axum::routing::post(move || {
+                let c = calls_srv.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let mut v = vec![0.0f32; EMBEDDING_DIM];
+                    v[0] = 1.0;
+                    axum::Json(json!({
+                        "data": [{ "index": 0, "embedding": v }],
+                        "usage": { "total_tokens": 5 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = MemoryDb::open_in_memory().unwrap();
+        let embedder = Embedder::new(tmp.path().join("models"));
+        let settings = Settings {
+            embedding_mode: "api".into(),
+            embedding_model: "ads-embedding".into(),
+            embedding_base_url: format!("http://{addr}"),
+            ..Settings::for_testing()
+        };
+
+        let first = embedder
+            .embed_query("how auth works", &settings, Some(&db), true)
+            .await
+            .unwrap();
+        let second = embedder
+            .embed_query("how auth works", &settings, Some(&db), true)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Changing endpoint must isolate cache key, while non-local + allow_external_api=false is blocked.
+        let mut ext_settings = settings.clone();
+        ext_settings.embedding_base_url = "https://external.example/v1".into();
+        assert!(
+            embedder
+                .embed_query("how auth works", &ext_settings, Some(&db), false)
+                .await
+                .is_none()
         );
     }
 }
