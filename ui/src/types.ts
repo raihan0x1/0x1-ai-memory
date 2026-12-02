@@ -223,6 +223,9 @@ export interface SettingsView {
   session_start_token_budget: number;
   embedding_mode: string;
   embedding_model: string;
+  embedding_base_url: string;
+  embedding_api_key_masked: string;
+  has_embedding_api_key: boolean;
   raw_event_retention_days: number;
   distill_idle_seconds: number;
   onboarding_completed: boolean;

@@ -29,11 +29,12 @@ pub fn active_embedding_signature(settings: &Settings) -> Option<String> {
     match mode {
         "fts_only" => None,
         "api" => {
-            let model = if settings.provider == "gemini" {
-                resolve_gemini_embedding_model(&settings.embedding_model)
-            } else {
-                resolve_openai_embedding_model(&settings.embedding_model)
-            };
+            let model =
+                if settings.provider == "gemini" && !settings.has_custom_embedding_endpoint() {
+                    resolve_gemini_embedding_model(&settings.embedding_model)
+                } else {
+                    resolve_openai_embedding_model(&settings.embedding_model)
+                };
             Some(format!("api:{model}:{EMBEDDING_DIM}"))
         }
         _ => {
@@ -159,7 +160,7 @@ impl Embedder {
         match settings.embedding_mode.as_str() {
             "fts_only" => None,
             "api" => {
-                if !allow_external_api && !settings.is_local_base_url() {
+                if !allow_external_api && !settings.is_local_embedding_base_url() {
                     tracing::info!("Skipping external API embedding for local_only project");
                     return None;
                 }
@@ -171,9 +172,10 @@ impl Embedder {
                         return None;
                     }
                 };
+                let provider_label = settings.embedding_provider_label();
                 if summary.budget_exhausted {
                     let _ = ledger_db.record_usage(
-                        &settings.provider,
+                        provider_label,
                         &settings.embedding_model,
                         "embed",
                         0,
@@ -186,14 +188,18 @@ impl Embedder {
                     return None;
                 }
                 match self.embed_via_api(trimmed, settings).await {
-                    Ok((vec, tokens)) => {
-                        let cost = if settings.is_local_base_url() {
-                            0.0
-                        } else {
-                            (tokens as f64 / 1_000_000.0) * 0.02
-                        };
+                    Ok((vec, tokens, reported_cost)) => {
+                        let cost = reported_cost.unwrap_or_else(|| {
+                            if settings.is_local_embedding_base_url()
+                                || settings.has_custom_embedding_endpoint()
+                            {
+                                0.0
+                            } else {
+                                (tokens as f64 / 1_000_000.0) * 0.02
+                            }
+                        });
                         let _ = ledger_db.record_usage(
-                            &settings.provider,
+                            provider_label,
                             &settings.embedding_model,
                             "embed",
                             tokens,
@@ -208,7 +214,7 @@ impl Embedder {
                     Err(e) => {
                         let msg = e.to_string();
                         let _ = ledger_db.record_usage(
-                            &settings.provider,
+                            provider_label,
                             &settings.embedding_model,
                             "embed",
                             0,
@@ -263,14 +269,18 @@ impl Embedder {
         }
     }
 
-    async fn embed_via_api(&self, text: &str, settings: &Settings) -> Result<(Vec<f32>, i64)> {
-        let base = settings.effective_base_url();
+    async fn embed_via_api(
+        &self,
+        text: &str,
+        settings: &Settings,
+    ) -> Result<(Vec<f32>, i64, Option<f64>)> {
+        let base = settings.effective_embedding_base_url();
         let input_text = text.chars().take(4000).collect::<String>();
         let est_tokens = (input_text.len() / 4).max(1) as i64;
 
-        if settings.provider == "gemini" {
+        if settings.provider == "gemini" && !settings.has_custom_embedding_endpoint() {
             let api_key = settings
-                .resolve_api_key()
+                .resolve_embedding_api_key()
                 .context("Missing Gemini API key for embeddings")?;
             let model = resolve_gemini_embedding_model(&settings.embedding_model);
             let url = format!("{base}/models/{model}:embedContent");
@@ -281,7 +291,7 @@ impl Embedder {
             });
             let resp = self
                 .http
-                .for_settings(settings)
+                .for_embedding_settings(settings)
                 .post(&url)
                 .header("x-goog-api-key", api_key)
                 .json(&body)
@@ -302,7 +312,7 @@ impl Embedder {
                 .collect();
             let vec = fit_to_dim(&raw, EMBEDDING_DIM)
                 .context("Gemini embedding response was empty or all-zero")?;
-            return Ok((vec, est_tokens));
+            return Ok((vec, est_tokens, None));
         }
 
         let url = format!("{base}/embeddings");
@@ -314,8 +324,12 @@ impl Embedder {
         if model.contains("text-embedding-3") {
             body["dimensions"] = json!(EMBEDDING_DIM);
         }
-        let mut req = self.http.for_settings(settings).post(&url).json(&body);
-        if let Some(key) = settings.resolve_api_key() {
+        let mut req = self
+            .http
+            .for_embedding_settings(settings)
+            .post(&url)
+            .json(&body);
+        if let Some(key) = settings.resolve_embedding_api_key() {
             req = req.bearer_auth(key);
         }
         let resp = req.send().await.context("Embedding HTTP request failed")?;
@@ -331,13 +345,14 @@ impl Embedder {
             .as_i64()
             .filter(|tokens| *tokens >= 0)
             .unwrap_or(est_tokens);
+        let reported_cost = val["usage"]["cost"].as_f64().filter(|cost| *cost >= 0.0);
         let raw: Vec<f32> = arr
             .iter()
             .filter_map(|v| v.as_f64().map(|f| f as f32))
             .collect();
         let vec = fit_to_dim(&raw, EMBEDDING_DIM)
             .context("Embedding API returned an empty or zero vector")?;
-        Ok((vec, tokens))
+        Ok((vec, tokens, reported_cost))
     }
 }
 
@@ -454,6 +469,14 @@ mod tests {
         assert_eq!(
             active_embedding_signature(&settings).as_deref(),
             Some("api:Qwen/Qwen3-Embedding-8B:384")
+        );
+
+        settings.provider = "gemini".to_string();
+        settings.embedding_base_url = "https://gateway.example/v1".to_string();
+        settings.embedding_model = "all-MiniLM-L6-v2".to_string();
+        assert_eq!(
+            active_embedding_signature(&settings).as_deref(),
+            Some("api:text-embedding-3-small:384")
         );
     }
 }

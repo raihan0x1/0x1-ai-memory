@@ -4,6 +4,7 @@ import {
   applyProviderPreset,
   computeEnginePatch,
   effectiveBaseUrl,
+  effectiveEmbeddingBaseUrl,
   settingsToEngineDraft,
   validateEngineDraft,
 } from '../src/controllers/engineModel.ts';
@@ -67,6 +68,9 @@ function makeSettings(overrides = {}) {
     session_start_token_budget: 450,
     embedding_mode: 'local_onnx',
     embedding_model: 'all-MiniLM-L6-v2',
+    embedding_base_url: '',
+    embedding_api_key_masked: '',
+    has_embedding_api_key: false,
     raw_event_retention_days: 14,
     distill_idle_seconds: 120,
     onboarding_completed: true,
@@ -212,4 +216,31 @@ test('computeEnginePatch bundles connection fields on destination or key changes
     validateEngineDraft({ ...baseDraft, dailyCostCap: '-1' }).error ?? '',
     /0 or higher/,
   );
+});
+
+test('effectiveEmbeddingBaseUrl & computeEnginePatch keep custom embedding endpoint and key independent from LLM', () => {
+  const settings = makeSettings();
+  assert.equal(
+    effectiveEmbeddingBaseUrl('openrouter', settings.base_url, ''),
+    'https://openrouter.ai/api/v1',
+  );
+  assert.equal(
+    effectiveEmbeddingBaseUrl('openrouter', settings.base_url, 'https://embed.example/v1///'),
+    'https://embed.example/v1',
+  );
+
+  const draft = {
+    ...settingsToEngineDraft(settings),
+    embeddingMode: 'api',
+    embeddingModel: 'ads-embedding',
+    embeddingBaseUrl: 'https://embed.example/v1',
+  };
+  const patchRes = computeEnginePatch(settings, draft, '', 'emb-key-test');
+  assert.equal(patchRes.dirty, true);
+  assert.equal(patchRes.destinationChanged, false);
+  assert.equal(patchRes.embeddingDestination, 'https://embed.example/v1');
+  assert.equal(patchRes.embeddingDestinationChanged, true);
+  assert.equal(patchRes.patch.embedding_base_url, 'https://embed.example/v1');
+  assert.equal(patchRes.patch.embedding_api_key, 'emb-key-test');
+  assert.equal(patchRes.patch.api_key, undefined);
 });

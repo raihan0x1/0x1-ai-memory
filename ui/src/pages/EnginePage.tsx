@@ -85,6 +85,9 @@ export function EnginePage({
   const [sessionBudget, setSessionBudget] = useState('450');
   const [embeddingMode, setEmbeddingMode] = useState('local_onnx');
   const [embeddingModel, setEmbeddingModel] = useState('all-MiniLM-L6-v2');
+  const [embeddingBaseUrl, setEmbeddingBaseUrl] = useState('');
+  const [embeddingApiKeyInput, setEmbeddingApiKeyInput] = useState('');
+  const [showEmbeddingKey, setShowEmbeddingKey] = useState(false);
   const [retentionDays, setRetentionDays] = useState('14');
   const [idleSeconds, setIdleSeconds] = useState('120');
 
@@ -112,6 +115,7 @@ export function EnginePage({
     setSessionBudget(next.sessionBudget);
     setEmbeddingMode(next.embeddingMode);
     setEmbeddingModel(next.embeddingModel);
+    setEmbeddingBaseUrl(next.embeddingBaseUrl);
     setRetentionDays(next.retentionDays);
     setIdleSeconds(next.idleSeconds);
   }, []);
@@ -213,6 +217,7 @@ export function EnginePage({
     sessionBudget,
     embeddingMode,
     embeddingModel,
+    embeddingBaseUrl,
     retentionDays,
     idleSeconds,
   };
@@ -227,11 +232,15 @@ export function EnginePage({
     clearConnectionResult();
   }
 
-  const { connection, patch, destination, destinationChanged, hasNewKey, dirty } = computeEnginePatch(
-    settings,
-    engineDraft,
-    apiKeyInput,
-  );
+  const {
+    connection,
+    patch,
+    destinationChanged,
+    embeddingDestination,
+    embeddingDestinationChanged,
+    hasNewKey,
+    dirty,
+  } = computeEnginePatch(settings, engineDraft, apiKeyInput, embeddingApiKeyInput);
 
   async function handleSave(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -257,6 +266,7 @@ export function EnginePage({
       setSettings(updated);
       syncFormFromSettings(updated);
       setApiKeyInput('');
+      setEmbeddingApiKeyInput('');
       setTestResult(null);
       setSaveNotice('Settings saved for new work.');
       await Promise.all([onSaved(), loadBalance(true)]);
@@ -273,6 +283,7 @@ export function EnginePage({
     if (tokenInput instanceof HTMLInputElement) tokenInput.setCustomValidity('');
     syncFormFromSettings(settings);
     setApiKeyInput('');
+    setEmbeddingApiKeyInput('');
     setSaveNotice(null);
     clearConnectionResult();
   }
@@ -828,22 +839,75 @@ export function EnginePage({
                   </div>
                 </div>
                 {embeddingMode === 'api' ? (
-                  <div className="field">
-                    <label htmlFor="eng-emb-model">API embedding model</label>
-                    <input
-                      id="eng-emb-model"
-                      name="embedding_model"
-                      className="input input--mono"
-                      aria-describedby="eng-emb-model-hint"
-                      value={embeddingModel}
-                      spellCheck={false}
-                      onChange={(e) => setEmbeddingModel(e.target.value)}
-                    />
-                    <span className="field-hint" id="eng-emb-model-hint">
-                      Endpoint <span className="measure engine-model">{destination}</span>.
-                      The vector index stores 384 dimensions.
-                    </span>
-                  </div>
+                  <>
+                    <div className="field">
+                      <label htmlFor="eng-emb-model">API embedding model</label>
+                      <input
+                        id="eng-emb-model"
+                        name="embedding_model"
+                        className="input input--mono"
+                        aria-describedby="eng-emb-model-hint"
+                        value={embeddingModel}
+                        spellCheck={false}
+                        onChange={(e) => setEmbeddingModel(e.target.value)}
+                      />
+                      <span className="field-hint" id="eng-emb-model-hint">
+                        Endpoint <span className="measure engine-model">{embeddingDestination}</span>.
+                        The vector index stores 384 dimensions.
+                      </span>
+                    </div>
+                    <div className="grid-2">
+                      <div className="field">
+                        <label htmlFor="eng-emb-url">Embedding Base URL (optional)</label>
+                        <input
+                          id="eng-emb-url"
+                          name="embedding_base_url"
+                          className="input input--mono"
+                          placeholder="Leave blank to reuse the LLM Base URL"
+                          aria-describedby="eng-emb-url-hint"
+                          value={embeddingBaseUrl}
+                          spellCheck={false}
+                          onChange={(e) => setEmbeddingBaseUrl(e.target.value)}
+                        />
+                        <span className="field-hint" id="eng-emb-url-hint">
+                          Override endpoint for OpenAI-compatible <code>/embeddings</code> (for example a dedicated vLLM or proxy gateway).
+                        </span>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="eng-emb-key">Embedding API key (optional)</label>
+                        <div className="key-row">
+                          <input
+                            id="eng-emb-key"
+                            name="embedding_api_key"
+                            type={showEmbeddingKey ? 'text' : 'password'}
+                            className="input input--mono"
+                            autoComplete="off"
+                            aria-describedby="eng-emb-key-hint"
+                            value={embeddingApiKeyInput}
+                            onChange={(e) => setEmbeddingApiKeyInput(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn"
+                            aria-pressed={showEmbeddingKey}
+                            aria-controls="eng-emb-key"
+                            onClick={() => setShowEmbeddingKey((prev) => !prev)}
+                          >
+                            {showEmbeddingKey ? 'Hide' : 'Show'}
+                          </button>
+                        </div>
+                        <span className="field-hint" id="eng-emb-key-hint">
+                          {embeddingBaseUrl.trim() === ''
+                            ? 'Optional: when Embedding Base URL is blank, reuses your LLM API key unless set.'
+                            : embeddingDestinationChanged
+                              ? 'Enter credentials for the custom embedding endpoint.'
+                              : settings?.has_embedding_api_key
+                                ? `Blank keeps the current embedding key (${settings.embedding_api_key_masked || 'from env'}).`
+                                : 'Enter an API key or env:VAR reference for this custom embedding endpoint.'}
+                        </span>
+                      </div>
+                    </div>
+                  </>
                 ) : null}
               </fieldset>
 

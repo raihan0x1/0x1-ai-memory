@@ -128,6 +128,8 @@ pub struct Settings {
     pub session_start_token_budget: usize,
     pub embedding_mode: String,
     pub embedding_model: String,
+    pub embedding_base_url: String,
+    pub embedding_api_key: String,
     pub raw_event_retention_days: i64,
     pub distill_idle_seconds: i64,
     pub onboarding_completed: bool,
@@ -146,6 +148,8 @@ impl Default for Settings {
             session_start_token_budget: 450,
             embedding_mode: "local_onnx".into(),
             embedding_model: "all-MiniLM-L6-v2".into(),
+            embedding_base_url: String::new(),
+            embedding_api_key: String::new(),
             raw_event_retention_days: 14,
             distill_idle_seconds: 120,
             onboarding_completed: false,
@@ -195,6 +199,12 @@ impl Settings {
         if let Some(v) = map.get("embedding_model") {
             s.embedding_model = v.clone();
         }
+        if let Some(v) = map.get("embedding_base_url") {
+            s.embedding_base_url = v.clone();
+        }
+        if let Some(v) = map.get("embedding_api_key") {
+            s.embedding_api_key = v.clone();
+        }
         if let Some(v) = map
             .get("raw_event_retention_days")
             .and_then(|x| x.parse().ok())
@@ -230,6 +240,8 @@ impl Settings {
         );
         m.insert("embedding_mode".into(), self.embedding_mode.clone());
         m.insert("embedding_model".into(), self.embedding_model.clone());
+        m.insert("embedding_base_url".into(), self.embedding_base_url.clone());
+        m.insert("embedding_api_key".into(), self.embedding_api_key.clone());
         m.insert(
             "raw_event_retention_days".into(),
             self.raw_event_retention_days.to_string(),
@@ -277,14 +289,8 @@ impl Settings {
 
     /// Resolves an explicit key first. Implicit provider env keys apply only to the default endpoint.
     pub fn resolve_api_key(&self) -> Option<String> {
-        let raw = self.api_key.trim();
-        if let Some(env_name) = raw.strip_prefix("env:") {
-            return std::env::var(env_name.trim())
-                .ok()
-                .filter(|v| !v.trim().is_empty());
-        }
-        if !raw.is_empty() {
-            return Some(raw.to_string());
+        if let Some(explicit) = resolve_secret_input(&self.api_key) {
+            return Some(explicit);
         }
         if self.effective_base_url() != self.default_base_url() {
             return None;
@@ -300,6 +306,42 @@ impl Settings {
             .filter(|v| !v.trim().is_empty())
     }
 
+    pub fn has_custom_embedding_endpoint(&self) -> bool {
+        !self.embedding_base_url.trim().is_empty()
+    }
+
+    pub fn effective_embedding_base_url(&self) -> String {
+        let custom = self.embedding_base_url.trim().trim_end_matches('/');
+        if !custom.is_empty() {
+            custom.to_string()
+        } else {
+            self.effective_base_url()
+        }
+    }
+
+    /// Resolves an explicit embedding key first, isolating custom embedding endpoints from LLM credentials.
+    pub fn resolve_embedding_api_key(&self) -> Option<String> {
+        if let Some(explicit) = resolve_secret_input(&self.embedding_api_key) {
+            return Some(explicit);
+        }
+        if self.has_custom_embedding_endpoint() {
+            return None;
+        }
+        self.resolve_api_key()
+    }
+
+    pub fn is_local_embedding_base_url(&self) -> bool {
+        is_loopback_http_url(&self.effective_embedding_base_url())
+    }
+
+    pub fn embedding_provider_label(&self) -> &str {
+        if self.has_custom_embedding_endpoint() {
+            "openai_compatible"
+        } else {
+            self.provider.as_str()
+        }
+    }
+
     /// True if dispatching to the active provider sends data off-machine (APIs or CLI tools).
     pub fn is_external_destination(&self) -> bool {
         match self.provider.as_str() {
@@ -310,47 +352,24 @@ impl Settings {
     }
 
     pub fn is_local_base_url(&self) -> bool {
-        reqwest::Url::parse(&self.effective_base_url()).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        })
+        is_loopback_http_url(&self.effective_base_url())
     }
 
     pub fn redacted(&self) -> SettingsView {
-        let has_key = self.resolve_api_key().is_some();
-        let trimmed = self.api_key.trim();
-        let char_count = trimmed.chars().count();
-        let masked = if trimmed.starts_with("env:") {
-            trimmed.to_string()
-        } else if char_count >= 8 {
-            let prefix: String = trimmed.chars().take(4).collect();
-            let suffix: String = trimmed
-                .chars()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("{prefix}...{suffix}")
-        } else if !trimmed.is_empty() {
-            "••••••••".into()
-        } else {
-            String::new()
-        };
         SettingsView {
             provider: self.provider.clone(),
             model: self.model.clone(),
             base_url: self.base_url.clone(),
-            api_key_masked: masked,
-            has_api_key: has_key,
+            api_key_masked: mask_secret_key(&self.api_key),
+            has_api_key: self.resolve_api_key().is_some(),
             daily_token_cap: self.daily_token_cap,
             daily_cost_cap_usd: self.daily_cost_cap_usd,
             session_start_token_budget: self.session_start_token_budget,
             embedding_mode: self.embedding_mode.clone(),
             embedding_model: self.embedding_model.clone(),
+            embedding_base_url: self.embedding_base_url.clone(),
+            embedding_api_key_masked: mask_secret_key(&self.embedding_api_key),
+            has_embedding_api_key: self.resolve_embedding_api_key().is_some(),
             raw_event_retention_days: self.raw_event_retention_days,
             distill_idle_seconds: self.distill_idle_seconds,
             onboarding_completed: self.onboarding_completed,
@@ -358,6 +377,52 @@ impl Settings {
             zero_silent_fallback: true,
         }
     }
+}
+
+fn resolve_secret_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(env_name) = trimmed.strip_prefix("env:") {
+        return std::env::var(env_name.trim())
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+    }
+    if !trimmed.is_empty() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn mask_secret_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let char_count = trimmed.chars().count();
+    if trimmed.starts_with("env:") {
+        trimmed.to_string()
+    } else if char_count >= 8 {
+        let prefix: String = trimmed.chars().take(4).collect();
+        let suffix: String = trimmed
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("{prefix}...{suffix}")
+    } else if !trimmed.is_empty() {
+        "••••••••".into()
+    } else {
+        String::new()
+    }
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +437,9 @@ pub struct SettingsView {
     pub session_start_token_budget: usize,
     pub embedding_mode: String,
     pub embedding_model: String,
+    pub embedding_base_url: String,
+    pub embedding_api_key_masked: String,
+    pub has_embedding_api_key: bool,
     pub raw_event_retention_days: i64,
     pub distill_idle_seconds: i64,
     pub onboarding_completed: bool,
@@ -391,6 +459,8 @@ pub struct SettingsPatch {
     pub session_start_token_budget: Option<usize>,
     pub embedding_mode: Option<String>,
     pub embedding_model: Option<String>,
+    pub embedding_base_url: Option<String>,
+    pub embedding_api_key: Option<String>,
     pub raw_event_retention_days: Option<i64>,
     pub distill_idle_seconds: Option<i64>,
     pub onboarding_completed: Option<bool>,
@@ -404,6 +474,10 @@ impl Settings {
             .as_deref()
             .is_some_and(|provider| provider != self.provider);
         let previous_base_url = patch.base_url.as_ref().map(|_| self.effective_base_url());
+        let previous_emb_url = patch
+            .embedding_base_url
+            .as_ref()
+            .map(|_| self.effective_embedding_base_url());
         if let Some(v) = patch.provider {
             self.provider = v;
         }
@@ -442,6 +516,16 @@ impl Settings {
         }
         if let Some(v) = patch.embedding_model {
             self.embedding_model = v;
+        }
+        if let Some(v) = patch.embedding_base_url {
+            self.embedding_base_url = v;
+        }
+        if let Some(v) = patch.embedding_api_key {
+            self.embedding_api_key = v;
+        } else if previous_emb_url
+            .is_some_and(|previous| previous != self.effective_embedding_base_url())
+        {
+            self.embedding_api_key.clear();
         }
         if let Some(v) = patch.raw_event_retention_days {
             self.raw_event_retention_days = v.clamp(1, 365);
@@ -482,6 +566,14 @@ impl ProviderHttp {
 
     pub(crate) fn for_settings(&self, settings: &Settings) -> &reqwest::Client {
         if settings.is_local_base_url() {
+            &self.loopback
+        } else {
+            &self.remote
+        }
+    }
+
+    pub(crate) fn for_embedding_settings(&self, settings: &Settings) -> &reqwest::Client {
+        if settings.is_local_embedding_base_url() {
             &self.loopback
         } else {
             &self.remote
@@ -665,6 +757,8 @@ mod tests {
             session_start_token_budget: None,
             embedding_mode: None,
             embedding_model: None,
+            embedding_base_url: None,
+            embedding_api_key: None,
             raw_event_retention_days: None,
             distill_idle_seconds: None,
             onboarding_completed: Some(true),
@@ -710,5 +804,71 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "daily_cost_cap_usd": 0.0 })).unwrap(),
         );
         assert_eq!(s.daily_cost_cap_usd, 0.0);
+    }
+
+    #[test]
+    fn custom_embedding_endpoint_isolates_credentials_and_clears_on_change() {
+        let mut s = Settings {
+            provider: "openrouter".into(),
+            api_key: "synthetic-llm-secret".into(),
+            embedding_mode: "api".into(),
+            embedding_model: "ads-embedding".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.effective_embedding_base_url(),
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(
+            s.resolve_embedding_api_key().as_deref(),
+            Some("synthetic-llm-secret")
+        );
+
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({
+                "embedding_base_url": "https://embed.example/v1/"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(s.effective_embedding_base_url(), "https://embed.example/v1");
+        assert!(s.has_custom_embedding_endpoint());
+        assert_eq!(s.embedding_provider_label(), "openai_compatible");
+        // Never leak the LLM key to a different embedding host.
+        assert!(s.resolve_embedding_api_key().is_none());
+
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({
+                "embedding_api_key": "synthetic-emb-1234"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            s.resolve_embedding_api_key().as_deref(),
+            Some("synthetic-emb-1234")
+        );
+        assert_eq!(s.redacted().embedding_api_key_masked, "synt...1234");
+        assert!(s.redacted().has_embedding_api_key);
+
+        // Saving LLM model leaves custom embedding key intact, while changing embedding URL clears it.
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({
+                "model": "deepseek/deepseek-v4.1-flash-1017",
+                "embedding_base_url": "https://embed.example/v1"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            s.resolve_embedding_api_key().as_deref(),
+            Some("synthetic-emb-1234")
+        );
+
+        s.apply_patch(
+            serde_json::from_value(serde_json::json!({
+                "embedding_base_url": "http://127.0.0.1:8080/v1"
+            }))
+            .unwrap(),
+        );
+        assert!(s.embedding_api_key.is_empty());
+        assert!(s.is_local_embedding_base_url());
     }
 }

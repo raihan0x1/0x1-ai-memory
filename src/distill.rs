@@ -389,7 +389,8 @@ async fn run_periodic_maintenance(
 
     // 2. Backfill missing vectors (skip local_only rows when external API is enabled, avoid retry storms).
     if settings.embedding_mode != "fts_only" {
-        let exclude_local_only = settings.embedding_mode == "api" && !settings.is_local_base_url();
+        let exclude_local_only =
+            settings.embedding_mode == "api" && !settings.is_local_embedding_base_url();
         let budget_blocked = settings.embedding_mode == "api"
             && db
                 .usage_summary(&settings, embedder.status_label(&settings))

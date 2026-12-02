@@ -89,17 +89,34 @@ export interface EngineDraft {
   sessionBudget: string;
   embeddingMode: string;
   embeddingModel: string;
+  embeddingBaseUrl: string;
   retentionDays: string;
   idleSeconds: string;
 }
 
-export function effectiveBaseUrl(provider: string, baseUrl: string): string {
-  const trimmed = baseUrl.trim();
+function trimTrailingSlashes(raw: string): string {
+  const trimmed = raw.trim();
   let end = trimmed.length;
   while (trimmed.endsWith('/', end)) {
     end -= 1;
   }
-  return trimmed.slice(0, end) || PROVIDER_PRESETS[provider]?.baseUrl || 'https://api.openai.com/v1';
+  return trimmed.slice(0, end);
+}
+
+export function effectiveBaseUrl(provider: string, baseUrl: string): string {
+  return (
+    trimTrailingSlashes(baseUrl) ||
+    PROVIDER_PRESETS[provider]?.baseUrl ||
+    'https://api.openai.com/v1'
+  );
+}
+
+export function effectiveEmbeddingBaseUrl(
+  provider: string,
+  baseUrl: string,
+  embeddingBaseUrl: string,
+): string {
+  return trimTrailingSlashes(embeddingBaseUrl) || effectiveBaseUrl(provider, baseUrl);
 }
 
 export function settingsToEngineDraft(settings: SettingsView): EngineDraft {
@@ -112,6 +129,7 @@ export function settingsToEngineDraft(settings: SettingsView): EngineDraft {
     sessionBudget: String(settings.session_start_token_budget),
     embeddingMode: settings.embedding_mode,
     embeddingModel: settings.embedding_model,
+    embeddingBaseUrl: settings.embedding_base_url ?? '',
     retentionDays: String(settings.raw_event_retention_days),
     idleSeconds: String(settings.distill_idle_seconds),
   };
@@ -131,6 +149,7 @@ export function computeEnginePatch(
   settings: SettingsView | null,
   draft: EngineDraft,
   apiKeyInput: string,
+  embeddingApiKeyInput = '',
 ) {
   const connection = { provider: draft.provider, model: draft.model, base_url: draft.baseUrl };
   const numericDraft = {
@@ -140,6 +159,7 @@ export function computeEnginePatch(
     session_start_token_budget: Number(draft.sessionBudget),
     embedding_mode: draft.embeddingMode,
     embedding_model: draft.embeddingModel,
+    embedding_base_url: draft.embeddingBaseUrl,
     raw_event_retention_days: Number(draft.retentionDays),
     distill_idle_seconds: Number(draft.idleSeconds),
   };
@@ -157,8 +177,35 @@ export function computeEnginePatch(
     Object.assign(patch, connection);
   }
   if (hasNewKey) patch.api_key = apiKeyInput.trim();
+
+  const embeddingDestination = effectiveEmbeddingBaseUrl(
+    draft.provider,
+    draft.baseUrl,
+    draft.embeddingBaseUrl,
+  );
+  const savedEmbeddingDestination = settings
+    ? effectiveEmbeddingBaseUrl(settings.provider, settings.base_url, settings.embedding_base_url)
+    : '';
+  const embeddingDestinationChanged =
+    Boolean(settings) && embeddingDestination !== savedEmbeddingDestination;
+  const hasNewEmbeddingKey = embeddingApiKeyInput.trim() !== '';
+  if (hasNewEmbeddingKey) {
+    patch.embedding_base_url = draft.embeddingBaseUrl;
+    patch.embedding_api_key = embeddingApiKeyInput.trim();
+  }
+
   const dirty = Boolean(settings) && Object.keys(patch).length > 0;
-  return { connection, patch, destination, destinationChanged, hasNewKey, dirty };
+  return {
+    connection,
+    patch,
+    destination,
+    destinationChanged,
+    embeddingDestination,
+    embeddingDestinationChanged,
+    hasNewKey,
+    hasNewEmbeddingKey,
+    dirty,
+  };
 }
 
 export interface EngineValidationResult {
