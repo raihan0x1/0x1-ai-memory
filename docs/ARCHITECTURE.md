@@ -53,7 +53,7 @@ Primary research backing every integration detail:
  │                                                                         │
  │  ┌──────────────┐  ┌─────────────────────┐  ┌────────────────────────┐ │
  │  │ Secret Scrub │─►│ SQLite (WAL)        │◄─│ Async Distill Worker   │ │
- │  │ & Truncator  │  │  • 7 core tables    │  │  • Per-turn batching   │ │
+ │  │ & Truncator  │  │  • 9 core tables    │  │  • Per-turn batching   │ │
  │  └──────────────┘  │  • FTS5 (BM25)      │  │  • Budget Guardrail    │ │
  │                    │  • sqlite-vec (384) │  │  • OpenRouter/Gemini/  │ │
  │                    │  • fastembed (ONNX) │  │    Ollama/Opt-in CLI   │ │
@@ -66,7 +66,7 @@ Primary research backing every integration detail:
 
 ---
 
-## 3. SQLite Storage Schema (8 Core Tables + 2 Search Indexes)
+## 3. SQLite Storage Schema (9 Core Tables + 2 Search Indexes)
 
 Designed to stay clean and cloud-sync-ready (UUIDv7/ULID-friendly string IDs, explicit timestamps, soft lifecycle states):
 
@@ -75,11 +75,11 @@ Designed to stay clean and cloud-sync-ready (UUIDv7/ULID-friendly string IDs, ex
 3. **`raw_events`**: `id`, `session_id`, `project_id`, `source_client`, `event_type` (`prompt|tool_use|tool_error|turn_stop`), `tool_name`, `payload_json` (redacted & truncated), `distilled` (`0|1`), `created_at`. Processed events expire after `raw_event_retention_days` (default 14). Pending events can stay for twice that duration.
 4. **`memories`**: `id`, `scope` (`project|global`), `project_id`, `session_id`, `source_client`, `memory_type` (`decision|bugfix|architecture|preference|pattern|session_summary`), `title`, `summary`, `content`, `files_json`, `tags_json`, `status` (`active|pinned|superseded|archived|deleted`), `superseded_by`, `created_at`, `updated_at`, `deleted_at`. Deleting a memory records a cleared tombstone (`status = 'deleted'`, `deleted_at` timestamp, dropped vector & FTS text) so deletions replicate safely without resurrecting deleted entries during multi-device sync.
    - **`memories_fts`**: FTS5 (`unicode61`) virtual table synced via triggers on `title`, `summary`, `content`, `tags_json`, `files_json`.
-   - **`memories_vec`**: `sqlite-vec` `vec0` virtual table storing `float[384]` embeddings (`AllMiniLML6V2Q` / `BGESmallENV15Q` via `fastembed`, or API embeddings).
-   - **Hybrid Ranking:** Reciprocal Rank Fusion (`RRF(k=60)`) combining BM25 rank + cosine vector distance, boosted for `pinned` status and recency, excluding `superseded`/`archived` by default.
+   - **`memories_vec`**: `sqlite-vec` `vec0` virtual table storing `float[384]` embeddings (`AllMiniLML6V2Q` via `fastembed` local ONNX, or OpenAI-compatible/Gemini API embeddings truncated & L2-normalized to 384d MRL via `fit_to_dim`), backed by a 64-entry LRU query cache and `350 ms`-bounded semantic prompt-hook recall.
+   - **Hybrid Ranking (`src/db/search.rs`)**: Reciprocal Rank Fusion (`RRF_K = 20.0`) fusing BM25 rank (with EN/ID stopword filtering + exact quoting for tokens `< 4` chars) + adaptive `sqlite-vec` KNN (`distance <= min(0.85, best_dist + 0.22)` isolated to active `model_sig`), boosted for `pinned` status and recency, excluding `superseded`/`archived` by default (`--explain` / `?explain=true` exposes per-hit rank breakdown).
 5. **`usage_ledger`**: `id`, `provider`, `model`, `operation` (`distill|embed|test`), `input_tokens`, `output_tokens`, `estimated_cost_usd`, `session_id`, `status` (`ok|error|budget_blocked`), `error_message`, `created_at`.
 6. **`client_connections`**: `client_id` (`claude-code|codex|antigravity`; other names are not Clients and get no row), `detected`, `connected`, `needs_manual_step`, `manual_step_hint`, `config_backup_path`, `last_heartbeat_at`, `last_event_at`, `updated_at`.
-7. **`settings`**: Key-value table for ~12 essential settings:
+7. **`settings`**: Key-value table for core engine settings:
    - `provider` (`none|openrouter|gemini|openai_compatible|ollama|cli_claude|cli_codex|cli_agy`)
    - `model` (e.g. `google/gemini-2.5-flash-lite` or `qwen2.5-coder:7b`)
    - `base_url`
@@ -89,10 +89,12 @@ Designed to stay clean and cloud-sync-ready (UUIDv7/ULID-friendly string IDs, ex
    - `session_start_token_budget` (default `450`, approximate size of the memory briefing injected at session start)
    - `embedding_mode` (`local_onnx|fts_only|api`)
    - `embedding_model`
+   - `embedding_base_url` & `embedding_api_key` (optional isolated gateway/credentials strictly for `api` embeddings)
    - `raw_event_retention_days` (default `14`)
    - `distill_idle_seconds` (default `120`, pending sessions become eligible for recovery after this idle period without a turn-end signal)
    - `onboarding_completed` (`true|false`, auto-seeded `true` once for upgraded installs with existing data or client configs)
 8. **`memory_recall_stats`**: `memory_id`, `recall_count`, `last_recalled_at`, `clients_json` — lightweight cross-agent recall telemetry incremented only when `SessionStart`, `UserPromptSubmit`/`PreInvocation`, `memory_search`, or `memory_get` serves a memory.
+9. **`memory_embeddings_meta`**: `memory_rowid`, `model_sig`, `embedded_at` — isolates KNN search and semantic graph edges (`src/db/graph.rs`) to vectors produced by the active embedding model signature (`<mode>:<model>:384`) and drives background backfill of stale rows.
 
 ---
 
@@ -141,10 +143,10 @@ Total tool definition footprint kept under ~550 tokens:
 - `0x1-memory autostart <enable|disable|status>` — Opt-in login Auto-Start (`launchd` on macOS, `systemd --user` on Linux).
 - `0x1-memory serve [--port 10101] [--open] [--foreground]` — Run Daemon in foreground (HTTP API + MCP + SSE + embedded Web UI + background distillation worker).
 - `0x1-memory setup [--client all|claude-code|codex|antigravity] [--yes]` — CLI Setup with diff preview & backup.
-- `0x1-memory status` — Show Daemon health, Auto-Start, connected/mismatched clients, memory count, and today's token/cost usage.
+- `0x1-memory status [--json]` — Show Daemon health, Auto-Start, embedding signature coverage, connected/mismatched clients, memory count, and today's token/cost usage (`--json` emits structured output including per-operation ledger stats).
 - `0x1-memory hook <claude|codex|antigravity> [event]` — Ultra-fast (<5ms) stdin→HTTP→stdout hook shim with `OX1_MEMORY_INTERNAL=1` recursion guard.
 - `0x1-memory mcp-stdio` — Optional stdio MCP bridge forwarding JSON-RPC to the local Daemon (or direct SQLite fallback).
-- `0x1-memory search <query>` — Quick terminal hybrid search.
+- `0x1-memory search <query> [--explain]` — Quick terminal hybrid search (`--explain` prints FTS5/KNN rank & boost breakdown).
 - `0x1-memory backup [--output <path>] [--keep 10] [--list]` — Create or list atomic SQLite `VACUUM INTO` backups (`0600` permissions) with rotation.
 - `0x1-memory export -o <path.json|path.jsonl|-> [--project <id>] [--no-recall-stats] [--include-tombstones] [--include-local-only]` — Export portable `schema_version: 1` bundle (excludes `settings`, `raw_events`, `memories_vec`, `client_connections`; re-scrubs secrets).
 - `0x1-memory import <path|-> [--dry-run] [--remap-project <old=new>] [--no-backup]` — Create pre-import `VACUUM INTO` snapshot, remap projects by normalized Git `remote_url`, merge memories deterministically (LWW), and let the background worker rebuild vectors.

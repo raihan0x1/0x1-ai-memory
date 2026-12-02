@@ -61,10 +61,15 @@ if [[ "$BRANCH" != "main" ]] && [[ "$ALLOW_NON_MAIN" -eq 0 ]]; then
   exit 1
 fi
 
-if [[ -n "$(git status --porcelain)" ]]; then
-  echo "ERROR: Working tree has uncommitted changes. Commit or stash them first." >&2
-  git status -s >&2
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "ERROR: Working tree has uncommitted tracked changes. Commit or stash them first." >&2
+  git status -s --untracked-files=no >&2
   exit 1
+fi
+UNTRACKED_NOTES="$(git status --porcelain=v1 | grep '^??' || true)"
+if [[ -n "$UNTRACKED_NOTES" ]]; then
+  echo "==> Note: untracked files present (ignored for clean release tree):"
+  printf '%s\n' "$UNTRACKED_NOTES"
 fi
 
 echo "==> Syncing tags from origin"
@@ -223,7 +228,25 @@ if [[ "$AUTO_YES" -eq 0 ]]; then
 fi
 
 if [[ "$SKIP_CHECKS" -eq 0 ]]; then
-  ./scripts/check.sh
+  HEAD_TREE="$(git rev-parse 'HEAD^{tree}')"
+  LAST_CHECK_FILE="$(git rev-parse --git-dir)/.ox1-last-check"
+  REUSE_CHECK=0
+  if [[ -f "$LAST_CHECK_FILE" ]]; then
+    read -r STAMP_TREE STAMP_MODE STAMP_TS < "$LAST_CHECK_FILE" || true
+    NOW_TS="$(date +%s)"
+    if [[ "${STAMP_TREE:-}" == "$HEAD_TREE" ]] && [[ -n "${STAMP_TS:-}" ]] && (( NOW_TS - STAMP_TS <= 900 )); then
+      if [[ "${STAMP_MODE:-}" == "full" ]]; then
+        REUSE_CHECK=1
+      elif [[ "${STAMP_MODE:-}" == "skip-ui" ]] && ! git diff --name-only "origin/${BRANCH}..HEAD" 2>/dev/null | grep -qE '^(ui|npm)/'; then
+        REUSE_CHECK=1
+      fi
+    fi
+  fi
+  if [[ "$REUSE_CHECK" -eq 1 ]]; then
+    echo "==> Reusing recent verified ./scripts/check.sh (${STAMP_MODE}) for tree ${HEAD_TREE:0:7}"
+  else
+    ./scripts/check.sh
+  fi
   CODE_HEAD_SHA="$(git rev-parse HEAD)"
   if [[ "$AHEAD" -gt 0 ]]; then
     echo "==> Pushing ${AHEAD} commit(s) to origin/${BRANCH} for SonarCloud analysis"

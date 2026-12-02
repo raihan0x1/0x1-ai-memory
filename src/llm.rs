@@ -825,6 +825,7 @@ mod tests {
                 last_recalled_clients: Vec::new(),
                 updated_at: "2026-11-28T00:00:00Z".into(),
                 score: 1.0,
+                explain: None,
             })
             .collect();
         let events = vec![RawEvent {

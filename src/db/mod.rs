@@ -1,5 +1,7 @@
+mod graph;
 mod memories;
 mod portable;
+mod search;
 mod sessions;
 mod usage;
 

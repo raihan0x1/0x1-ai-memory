@@ -92,4 +92,15 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 OX1_MEMORY_DISABLE_ONNX=1 cargo test --all-targets
 
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_DIR="$(git rev-parse --git-dir)"
+  CHECK_MODE="full"
+  if [[ "$SKIP_UI" -eq 1 ]]; then
+    CHECK_MODE="skip-ui"
+  fi
+  if git diff --quiet 2>/dev/null && TREE_HASH="$(git write-tree 2>/dev/null)"; then
+    printf '%s %s %s\n' "$TREE_HASH" "$CHECK_MODE" "$(date +%s)" > "${GIT_DIR}/.ox1-last-check"
+  fi
+fi
+
 echo "All checks passed."

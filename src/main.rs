@@ -14,11 +14,11 @@ use ox1_memory::daemon::{
 };
 use ox1_memory::db::MemoryDb;
 use ox1_memory::distill::spawn_distill_worker_with_shutdown;
-use ox1_memory::embed::Embedder;
+use ox1_memory::embed::{Embedder, active_embedding_signature};
 use ox1_memory::hooks::HookState;
 use ox1_memory::llm::MemoryLlmClient;
 use ox1_memory::mcp::handle_rpc;
-use ox1_memory::models::{SearchFilter, StreamEvent};
+use ox1_memory::models::{MemoryHit, SearchExplain, SearchFilter, StreamEvent};
 use ox1_memory::server::{AppState, build_router};
 use ox1_memory::sync::{
     SyncConfigPatch, SyncInitOptions, SyncRunOptions, VaultSync, ensure_key_outside_vault,
@@ -165,6 +165,9 @@ enum Commands {
     Status {
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
+        /// Emit structured JSON summary (including embedding & per-operation stats)
+        #[arg(long)]
+        json: bool,
     },
     /// Ultra-fast (<5ms) lifecycle hook shim called by Claude Code, Codex, Antigravity, or OpenCode
     Hook {
@@ -185,6 +188,9 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Show FTS5/KNN rank & boost breakdown per match
+        #[arg(long)]
+        explain: bool,
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
     },
@@ -356,9 +362,14 @@ async fn async_main(cmd: Commands) -> Result<()> {
             yes,
             disconnect,
         } => run_setup(paths, &client, port, yes, disconnect),
-        Commands::Status { port } => run_status(paths, port).await,
+        Commands::Status { port, json } => run_status(paths, port, json).await,
         Commands::McpStdio { port } => run_mcp_stdio(paths, port).await,
-        Commands::Search { query, limit, port } => run_search(paths, &query, limit, port).await,
+        Commands::Search {
+            query,
+            limit,
+            explain,
+            port,
+        } => run_search(paths, &query, limit, explain, port).await,
         Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list),
         Commands::Export {
             output,
@@ -778,10 +789,11 @@ fn run_setup(
     Ok(())
 }
 
-async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
+async fn run_status(paths: AppPaths, port: u16, json_out: bool) -> Result<()> {
     let db = MemoryDb::open(&paths.db_path)?;
     let settings = db.get_settings()?;
-    let summary = db.usage_summary(&settings, settings.embedding_mode.clone())?;
+    let emb_label = active_embedding_signature(&settings).unwrap_or_else(|| "fts_only".into());
+    let summary = db.usage_summary(&settings, emb_label)?;
     let home = dirs::home_dir().context("Home directory unavailable")?;
     let bin_path = std::env::current_exe().unwrap_or_else(|_| "0x1-memory".into());
     let mgr = ConnectorManager::new(
@@ -796,8 +808,31 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
 
     let health = fetch_daemon_health(port).await;
     let current_ver = env!("CARGO_PKG_VERSION");
+    let outdated = health
+        .as_ref()
+        .is_some_and(|h| daemon_needs_upgrade(h.version.as_deref(), current_ver));
+    let sync_cfg = load_sync_config(&db, &paths).ok();
+
+    if json_out {
+        let payload = json!({
+            "daemon": {
+                "running": health.is_some(),
+                "port": port,
+                "version": health.as_ref().and_then(|h| h.version.clone()),
+                "binary_version": current_ver,
+                "outdated": outdated,
+            },
+            "autostart": autostart,
+            "summary": summary,
+            "clients": conns,
+            "sync": sync_cfg,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
     let daemon_label = match health {
-        Some(ref h) if daemon_needs_upgrade(h.version.as_deref(), current_ver) => {
+        Some(ref h) if outdated => {
             let old = h.version.as_deref().unwrap_or("unknown");
             format!(
                 "RUNNING v{old} [OUTDATED: binary is v{current_ver} — run `0x1-memory restart`]"
@@ -822,9 +857,26 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
         "Engine     : {} / {} (Zero silent fallback: ON)",
         summary.active_provider, summary.active_model
     );
+    let emb_breakdown = if summary.embeddings_by_sig.is_empty() {
+        "none".to_string()
+    } else {
+        summary
+            .embeddings_by_sig
+            .iter()
+            .map(|e| format!("{}[{}]={}", e.model_sig, e.status, e.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     println!(
-        "Memories   : {} active across {} project(s) | {} pending raw events",
-        summary.total_memories, summary.total_projects, summary.pending_raw_events
+        "Embeddings : {} | {emb_breakdown}",
+        summary.embedding_status
+    );
+    println!(
+        "Memories   : {} active across {} project(s) ({} local_only) | {} pending raw events",
+        summary.total_memories,
+        summary.total_projects,
+        summary.local_only_projects,
+        summary.pending_raw_events
     );
     let token_cap = if summary.daily_token_cap > 0 {
         format!("{} tok", summary.daily_token_cap)
@@ -848,7 +900,7 @@ async fn run_status(paths: AppPaths, port: u16) -> Result<()> {
         summary.last_30d_total_tokens,
         summary.last_30d_cost_usd,
     );
-    if let Ok(sync_cfg) = load_sync_config(&db, &paths)
+    if let Some(ref sync_cfg) = sync_cfg
         && (sync_cfg.enabled || !sync_cfg.remote_url.is_empty())
     {
         let mode = if sync_cfg.encryption_enabled {
@@ -925,40 +977,71 @@ async fn run_mcp_stdio(paths: AppPaths, port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn run_search(paths: AppPaths, query: &str, limit: usize, port: u16) -> Result<()> {
-    // Prefer running daemon for instant hybrid FTS5 + ONNX vector search; fallback to direct SQLite FTS5.
+fn format_explain_line(score: f64, exp: &SearchExplain) -> String {
+    let fts = exp.fts_rank.map_or_else(|| "-".into(), |r| format!("#{r}"));
+    let knn = match (exp.knn_rank, exp.knn_distance) {
+        (Some(r), Some(d)) => format!("#{r} (dist={d:.3})"),
+        _ => "-".into(),
+    };
+    let like = exp
+        .like_rank
+        .map_or_else(|| "-".into(), |r| format!("#{r}"));
+    let sig = exp.model_sig.as_deref().unwrap_or("-");
+    format!(
+        "  explain: score={score:.5} fts={fts} knn={knn} like={like} pin={:.3} rec={:.5} sig={sig}",
+        exp.pin_boost, exp.recency_boost
+    )
+}
+
+fn print_search_hit(h: &MemoryHit, explain: bool) {
+    println!(
+        "[{}|{}|{}] {} — {} ({})",
+        h.source_client, h.memory_type, h.status, h.title, h.summary, h.id
+    );
+    if explain && let Some(ref exp) = h.explain {
+        println!("{}", format_explain_line(h.score, exp));
+    }
+}
+
+async fn run_search(
+    paths: AppPaths,
+    query: &str,
+    limit: usize,
+    explain: bool,
+    port: u16,
+) -> Result<()> {
+    // Prefer running daemon for instant hybrid FTS5 + vector search; fallback to direct SQLite FTS5.
     let http = reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_millis(250))
         .timeout(Duration::from_secs(3))
         .build()
         .ok();
-    if let Some(client) = http
-        && let Ok(resp) = client
+    if let Some(client) = http {
+        let mut params = vec![("query", query.to_string()), ("limit", limit.to_string())];
+        if explain {
+            params.push(("explain", "true".into()));
+        }
+        if let Ok(resp) = client
             .get(format!("http://127.0.0.1:{port}/api/memories"))
-            .query(&[("query", query), ("limit", &limit.to_string())])
+            .query(&params)
             .send()
             .await
-        && resp.status().is_success()
-        && let Ok(val) = resp.json::<Value>().await
-        && let Some(arr) = val.get("memories").and_then(|v| v.as_array())
-    {
-        if arr.is_empty() {
-            println!("No matching memories.");
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+            && let Some(arr) = val.get("memories").and_then(|v| v.as_array())
+        {
+            if arr.is_empty() {
+                println!("No matching memories.");
+                return Ok(());
+            }
+            for raw in arr {
+                if let Ok(hit) = serde_json::from_value::<MemoryHit>(raw.clone()) {
+                    print_search_hit(&hit, explain);
+                }
+            }
             return Ok(());
         }
-        for h in arr {
-            println!(
-                "[{}|{}|{}] {} — {} ({})",
-                h["source_client"].as_str().unwrap_or("?"),
-                h["memory_type"].as_str().unwrap_or("?"),
-                h["status"].as_str().unwrap_or("?"),
-                h["title"].as_str().unwrap_or(""),
-                h["summary"].as_str().unwrap_or(""),
-                h["id"].as_str().unwrap_or(""),
-            );
-        }
-        return Ok(());
     }
 
     let db = MemoryDb::open(&paths.db_path)?;
@@ -966,6 +1049,7 @@ async fn run_search(paths: AppPaths, query: &str, limit: usize, port: u16) -> Re
         &SearchFilter {
             query: Some(query.to_string()),
             limit: Some(limit),
+            explain: explain.then_some(true),
             ..Default::default()
         },
         None,
@@ -974,11 +1058,8 @@ async fn run_search(paths: AppPaths, query: &str, limit: usize, port: u16) -> Re
         println!("No matching memories.");
         return Ok(());
     }
-    for h in hits {
-        println!(
-            "[{}|{}|{}] {} — {} ({})",
-            h.source_client, h.memory_type, h.status, h.title, h.summary, h.id
-        );
+    for h in &hits {
+        print_search_hit(h, explain);
     }
     Ok(())
 }
@@ -1502,6 +1583,18 @@ mod tests {
                 }),
                 ..
             })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "status", "--json"])
+                .unwrap()
+                .command,
+            Some(Commands::Status { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "search", "auth", "--explain"])
+                .unwrap()
+                .command,
+            Some(Commands::Search { explain: true, .. })
         ));
     }
 }

@@ -1,7 +1,7 @@
 use super::MemoryDb;
 use super::sessions::active_cutoff;
 use crate::config::{Settings, ensure_parent_dir};
-use crate::models::{UsageEntry, UsageSummary};
+use crate::models::{EmbeddingSigStat, OperationUsageStat, UsageEntry, UsageSummary};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
@@ -217,6 +217,54 @@ impl MemoryDb {
             params![active_cutoff()],
             |r| r.get(0),
         )?;
+        let local_only_projects: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM projects WHERE privacy_mode = 'local_only'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut emb_stmt = conn.prepare(
+            "SELECT COALESCE(em.model_sig, 'unembedded'), m.status, COUNT(*)
+             FROM memories m
+             LEFT JOIN memory_embeddings_meta em ON em.memory_rowid = m.rowid
+             WHERE m.deleted_at IS NULL
+             GROUP BY COALESCE(em.model_sig, 'unembedded'), m.status
+             ORDER BY COUNT(*) DESC, 1 ASC, 2 ASC",
+        )?;
+        let embeddings_by_sig: Vec<EmbeddingSigStat> = emb_stmt
+            .query_map([], |r| {
+                Ok(EmbeddingSigStat {
+                    model_sig: r.get(0)?,
+                    status: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut op_stmt = conn.prepare(
+            "SELECT operation, status, COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM usage_ledger
+             WHERE created_at >= ?1 AND created_at < ?2
+             GROUP BY operation, status
+             ORDER BY operation ASC, status ASC",
+        )?;
+        let today_usage_by_op: Vec<OperationUsageStat> = op_stmt
+            .query_map(params![start, end], |r| {
+                Ok(OperationUsageStat {
+                    operation: r.get(0)?,
+                    status: r.get(1)?,
+                    calls: r.get(2)?,
+                    input_tokens: r.get(3)?,
+                    output_tokens: r.get(4)?,
+                    cost_usd: r.get(5)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
 
         let total_tokens = in_tok + out_tok;
         let budget_exhausted = (settings.daily_token_cap > 0
@@ -244,6 +292,9 @@ impl MemoryDb {
             pending_raw_events,
             total_recalls,
             active_sessions,
+            local_only_projects,
+            embeddings_by_sig,
+            today_usage_by_op,
             daily_token_cap: settings.daily_token_cap,
             daily_cost_cap_usd: settings.daily_cost_cap_usd,
             budget_exhausted,

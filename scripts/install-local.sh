@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+PORT="${OX1_MEMORY_PORT:-10101}"
+BIN_HOME="${HOME}/.0x1-memory/bin/0x1-memory"
+BIN_LOCAL="${HOME}/.local/bin/0x1-memory"
+
+echo "==> Building embedded Web UI"
+(cd ui && pnpm build)
+
+echo "==> Building release binary (0x1-memory)"
+cargo build --release --bin 0x1-memory
+
+if [[ -x "$BIN_HOME" ]]; then
+  echo "==> Stopping existing daemon on port ${PORT}"
+  "$BIN_HOME" stop --port "$PORT" || true
+fi
+
+install_atomic() {
+  local src="$1"
+  local dst="$2"
+  local dir base tmp
+  dir="$(dirname "$dst")"
+  base="$(basename "$dst")"
+  mkdir -p "$dir"
+  tmp="${dir}/.${base}.ox1-tmp.$$"
+  install -m 755 "$src" "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+echo "==> Atomically installing 0x1-memory to ${BIN_HOME} and ${BIN_LOCAL}"
+install_atomic "target/release/0x1-memory" "$BIN_HOME"
+install_atomic "target/release/0x1-memory" "$BIN_LOCAL"
+
+echo "==> Starting daemon on port ${PORT}"
+"$BIN_HOME" start --port "$PORT"
+
+echo "==> Verifying http://127.0.0.1:${PORT}/health"
+python3 - "$PORT" <<'PY'
+import json, sys, time, urllib.request
+
+port = sys.argv[1]
+url = f"http://127.0.0.1:{port}/health"
+last_err = None
+for _ in range(15):
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            body = json.loads(r.read().decode())
+            if body.get("ok"):
+                print("Health OK:", body)
+                raise SystemExit(0)
+    except Exception as exc:
+        last_err = exc
+        time.sleep(0.2)
+raise SystemExit(f"Daemon health check failed at {url}: {last_err}")
+PY

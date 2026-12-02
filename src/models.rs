@@ -63,6 +63,17 @@ pub struct Memory {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SearchExplain {
+    pub fts_rank: Option<usize>,
+    pub knn_rank: Option<usize>,
+    pub knn_distance: Option<f64>,
+    pub like_rank: Option<usize>,
+    pub model_sig: Option<String>,
+    pub pin_boost: f64,
+    pub recency_boost: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryHit {
     pub id: String,
@@ -88,6 +99,8 @@ pub struct MemoryHit {
     pub last_recalled_clients: Vec<String>,
     pub updated_at: String,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<SearchExplain>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +141,8 @@ pub struct SearchFilter {
     pub file: Option<String>,
     pub sort: Option<String>,
     pub include_inactive: Option<bool>,
+    #[serde(default)]
+    pub explain: Option<bool>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -260,6 +275,23 @@ pub struct UsageEntry {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmbeddingSigStat {
+    pub model_sig: String,
+    pub status: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OperationUsageStat {
+    pub operation: String,
+    pub status: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub today_input_tokens: i64,
@@ -293,6 +325,12 @@ pub struct UsageSummary {
     pub total_recalls: i64,
     #[serde(default)]
     pub active_sessions: i64,
+    #[serde(default)]
+    pub local_only_projects: i64,
+    #[serde(default)]
+    pub embeddings_by_sig: Vec<EmbeddingSigStat>,
+    #[serde(default)]
+    pub today_usage_by_op: Vec<OperationUsageStat>,
     pub daily_token_cap: i64,
     pub daily_cost_cap_usd: f64,
     pub budget_exhausted: bool,

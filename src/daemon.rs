@@ -308,7 +308,7 @@ impl AutoStartManager {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonHealth {
     pub ok: bool,
     pub version: Option<String>,

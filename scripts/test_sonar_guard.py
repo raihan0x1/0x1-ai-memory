@@ -81,6 +81,51 @@ class SonarGuardTests(unittest.TestCase):
             )
             self.assertEqual(guard.check_installer(good), [])
 
+    def test_check_leaked_secrets_flags_real_tokens_tailscale_and_private_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            priv = root / "private.patterns"
+            priv.write_text("# comment\ninternal\\.corp\\.example\n", encoding="utf-8")
+
+            bad = root / "bad.md"
+            secret_tok = "sk-or-v1-" + "aabbccddeeff00112233445566778899"
+            tailscale_ip = "100." + "118.164.6"
+            bad.write_text(
+                f"key={secret_tok}\n"
+                f"ip={tailscale_ip}\n"
+                "host=https://internal.corp.example/api\n",
+                encoding="utf-8",
+            )
+            errs = guard.check_leaked_secrets([bad], priv)
+            self.assertEqual(len(errs), 3, errs)
+
+            ok = root / "ok.rs"
+            ok.write_text(
+                'let sample = "sk-or-v1-1234567890abcdef1234567890abcdef";\n'
+                'let fixture = "Bearer abcdefghijklmnopqrstuvwxyz123456"; // sonar-guard: allow-fixture\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.check_leaked_secrets([ok], priv), [])
+
+    def test_check_launcher_and_api_enforces_fixed_bins_and_same_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "npm/bin").mkdir(parents=True)
+            (root / "ui/src/pages").mkdir(parents=True)
+
+            (root / "npm/bin/0x1-memory.mjs").write_text(
+                "spawnSync('tar', ['-xzf', x]);\n", encoding="utf-8"
+            )
+            (root / "ui/src/api.ts").write_text(
+                "export async function req(p) { return fetch(p); }\n", encoding="utf-8"
+            )
+            (root / "ui/src/pages/BadPage.tsx").write_text(
+                "export function x() { return fetch('/api/summary'); }\n", encoding="utf-8"
+            )
+
+            errs = guard.check_launcher_and_api(root)
+            self.assertEqual(len(errs), 4, errs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -683,15 +683,15 @@ fn model_sig_isolates_vector_search_and_graph_and_triggers_reembed() {
 
 #[test]
 fn sanitize_fts_query_drops_stopwords_and_short_wildcards() {
-    assert_eq!(memories::sanitize_fts_query("   !!!  "), None);
+    assert_eq!(search::sanitize_fts_query("   !!!  "), None);
     assert_eq!(
-        memories::sanitize_fts_query("aturan urutan di portofolio dan API api k8s s3 portofolio")
+        search::sanitize_fts_query("aturan urutan di portofolio dan API api k8s s3 portofolio")
             .as_deref(),
         Some("\"aturan\"* OR \"urutan\"* OR \"portofolio\"* OR \"API\" OR \"k8s\" OR \"s3\"")
     );
     // All-stopword queries fall back cleanly to deduplicated tokens rather than returning None.
     assert_eq!(
-        memories::sanitize_fts_query("di ke dan atau").as_deref(),
+        search::sanitize_fts_query("di ke dan atau").as_deref(),
         Some("\"di\" OR \"ke\" OR \"dan\" OR \"atau\"*")
     );
 }
@@ -774,4 +774,145 @@ fn hybrid_search_adaptive_knn_cutoff_filters_distant_noise() {
 
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, target.id);
+    // explain omitted unless requested
+    assert!(hits[0].explain.is_none());
+    assert!(
+        !serde_json::to_string(&hits[0])
+            .unwrap()
+            .contains("\"explain\"")
+    );
+
+    // explain=true returns rank breakdown without changing score or ranking
+    let explained = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("aturan urutan pengalaman di awal karir".into()),
+                explain: Some(true),
+                ..Default::default()
+            },
+            Some(&q_vec),
+        )
+        .unwrap();
+    let exp = explained[0].explain.as_ref().expect("explain breakdown");
+    assert_eq!(exp.knn_rank, Some(1));
+    assert_eq!(exp.model_sig.as_deref(), Some(q_sig));
+    assert!(exp.knn_distance.is_some_and(|d| d < 0.30));
+    assert!(exp.recency_boost > 0.0);
+    assert_eq!(exp.fts_rank, None);
+    assert_eq!(exp.like_rank, None);
+}
+
+#[test]
+fn usage_summary_reports_embedding_sigs_today_ops_and_local_only_projects() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let p_full = ProjectIdentity {
+        id: "proj_full".into(),
+        name: "full".into(),
+        remote_url: None,
+        root_path: "/tmp/full".into(),
+        branch: None,
+    };
+    let p_local = ProjectIdentity {
+        id: "proj_local".into(),
+        name: "local".into(),
+        remote_url: None,
+        root_path: "/tmp/local".into(),
+        branch: None,
+    };
+    db.upsert_project(&p_full).unwrap();
+    db.upsert_project(&p_local).unwrap();
+    db.set_project_privacy(&p_local.id, "local_only").unwrap();
+
+    let _m1 = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(p_full.id.clone()),
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "decision".into(),
+                title: "Embedded memory".into(),
+                summary: "Has vector".into(),
+                content: "Vector content".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            Some(&EmbeddingVector {
+                values: unit_vec(0),
+                model_sig: "api:ads-embedding:384".into(),
+            }),
+        )
+        .unwrap();
+    let _m2 = db
+        .create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(p_local.id.clone()),
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "pattern".into(),
+                title: "Unembedded local memory".into(),
+                summary: "No vector".into(),
+                content: "Local only".into(),
+                files: None,
+                tags: None,
+                status: Some("pinned".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    db.record_usage(
+        "openrouter",
+        "deepseek",
+        "distill",
+        100,
+        20,
+        0.01,
+        None,
+        "ok",
+        None,
+    )
+    .unwrap();
+    db.record_usage(
+        "openai_compatible",
+        "ads-embedding",
+        "embed",
+        50,
+        0,
+        0.0,
+        None,
+        "ok",
+        None,
+    )
+    .unwrap();
+
+    let summary = db
+        .usage_summary(&Settings::for_testing(), "fts_only".into())
+        .unwrap();
+    assert_eq!(summary.local_only_projects, 1);
+    assert!(summary.embeddings_by_sig.iter().any(|e| {
+        e.model_sig == "api:ads-embedding:384" && e.status == "active" && e.count == 1
+    }));
+    assert!(
+        summary
+            .embeddings_by_sig
+            .iter()
+            .any(|e| { e.model_sig == "unembedded" && e.status == "pinned" && e.count == 1 })
+    );
+    assert!(
+        summary
+            .today_usage_by_op
+            .iter()
+            .any(|op| op.operation == "distill" && op.status == "ok" && op.calls == 1)
+    );
+    assert!(
+        summary
+            .today_usage_by_op
+            .iter()
+            .any(|op| op.operation == "embed" && op.status == "ok" && op.calls == 1)
+    );
 }

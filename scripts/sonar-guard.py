@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 RUST_MODE_RE = re.compile(
@@ -20,6 +21,17 @@ BLOCKING_IN_ASYNC_RE = re.compile(
 WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}\b")
 PERMISSIONS_RE = re.compile(r"(?m)^\s*permissions\s*:")
+SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:or-v1-|proj-|ant-api\d*-)?[A-Za-z0-9_-]{24,}|AIza[0-9A-Za-z_-]{30,}|ghp_[0-9A-Za-z]{30,})\b"
+    r"|\bBearer\s+(?!<)[A-Za-z0-9._-]{28,}\b"
+)
+TAILSCALE_IP_RE = re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")
+BARE_ARCHIVE_SPAWN_RE = re.compile(
+    r"""\bspawn(?:Sync)?\s*\(\s*['"](?:tar|unzip|powershell(?:\.exe)?)['"]"""
+)
+RAW_FETCH_RE = re.compile(r"\bfetch\s*\(")
+GUARD_EXTS = {".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".md", ".yml", ".yaml", ".json"}
+LOCK_NAMES = {"Cargo.lock", "pnpm-lock.yaml", "package-lock.json"}
 
 
 def line_number(src: str, pos: int) -> int:
@@ -264,6 +276,100 @@ def check_installer(installer_path: pathlib.Path | None = None) -> list[str]:
     return errors
 
 
+def iter_repo_text_files() -> list[pathlib.Path]:
+    try:
+        out = subprocess.check_output(["git", "ls-files"], stderr=subprocess.DEVNULL, text=True)
+        candidates = [pathlib.Path(line) for line in out.splitlines() if line]
+    except (subprocess.SubprocessError, OSError):
+        candidates = []
+        for top in ("src", "tests", "docs", "ui/src", "scripts", "npm"):
+            top_dir = pathlib.Path(top)
+            if top_dir.is_dir():
+                candidates.extend(sorted(top_dir.rglob("*")))
+    return [
+        p
+        for p in candidates
+        if p.is_file() and p.suffix in GUARD_EXTS and p.name not in LOCK_NAMES
+    ]
+
+
+def check_leaked_secrets(
+    files: list[pathlib.Path] | None = None,
+    private_patterns_path: pathlib.Path | None = None,
+) -> list[str]:
+    """Fail if real API keys, bearer tokens, Tailscale CGNAT IPs, or local private patterns appear."""
+    errors: list[str] = []
+    targets = iter_repo_text_files() if files is None else files
+
+    priv_path = (
+        pathlib.Path(".git/info/ox1-private-patterns")
+        if private_patterns_path is None
+        else private_patterns_path
+    )
+    private_res: list[tuple[str, re.Pattern[str]]] = []
+    if priv_path.is_file():
+        for raw_line in priv_path.read_text(encoding="utf-8").splitlines():
+            pat = raw_line.strip()
+            if pat and not pat.startswith("#"):
+                private_res.append((pat, re.compile(pat, re.IGNORECASE)))
+
+    for path in targets:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if "sonar-guard: allow-fixture" in line:
+                continue
+            secret_m = SECRET_TOKEN_RE.search(line)
+            if secret_m and "1234567890" not in secret_m.group(0):
+                errors.append(
+                    f"{path}:{idx}: possible leaked secret/bearer token; scrub before committing"
+                )
+            if TAILSCALE_IP_RE.search(line):
+                errors.append(
+                    f"{path}:{idx}: private Tailscale CGNAT IP literal; keep infra IPs out of public repo"
+                )
+            for label, pat_re in private_res:
+                if pat_re.search(line):
+                    errors.append(
+                        f"{path}:{idx}: matched private pattern `{label}` from {priv_path.name}"
+                    )
+    return errors
+
+
+def check_launcher_and_api(root: pathlib.Path | None = None) -> list[str]:
+    """Enforce fixed system binary resolution in npm launcher and same-origin API fetches in UI."""
+    errors: list[str] = []
+    base = pathlib.Path(".") if root is None else root
+
+    launcher = base / "npm/bin/0x1-memory.mjs"
+    if launcher.is_file():
+        launcher_text = launcher.read_text(encoding="utf-8")
+        if "resolveSystemBin" not in launcher_text:
+            errors.append(f"{launcher}:1: launcher must resolve archive tools via resolveSystemBin")
+        for idx, line in enumerate(launcher_text.splitlines(), start=1):
+            if BARE_ARCHIVE_SPAWN_RE.search(line):
+                errors.append(
+                    f"{launcher}:{idx}: bare archive tool spawn; use resolveSystemBin fixed system paths"
+                )
+
+    api_ts = base / "ui/src/api.ts"
+    if api_ts.is_file():
+        api_text = api_ts.read_text(encoding="utf-8")
+        if "resolveSameOriginApiUrl" not in api_text or "fetch(target" not in api_text:
+            errors.append(
+                f"{api_ts}:1: UI fetch calls must route through resolveSameOriginApiUrl"
+            )
+
+    pages_dir = base / "ui/src/pages"
+    if pages_dir.is_dir():
+        for page in sorted(pages_dir.glob("*.tsx")):
+            for idx, line in enumerate(page.read_text(encoding="utf-8").splitlines(), start=1):
+                if RAW_FETCH_RE.search(line):
+                    errors.append(
+                        f"{page}:{idx}: direct fetch() in UI page; route requests through ui/src/api.ts"
+                    )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     rust_files = sorted(
@@ -275,6 +381,8 @@ def main() -> int:
         errors.extend(check_rust_async_blocking(path, clean))
     errors.extend(check_workflows())
     errors.extend(check_installer())
+    errors.extend(check_leaked_secrets())
+    errors.extend(check_launcher_and_api())
 
     if errors:
         print("Sonar static guardrail violations:", file=sys.stderr)
