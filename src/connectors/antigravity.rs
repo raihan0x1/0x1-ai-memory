@@ -155,7 +155,7 @@ impl ClientAdapter for AntigravityAdapter {
             &plugin_dir.join("rules/AGENTS.md"),
             "# 0x1-ai-memory\n\n\
              You have shared cross-agent memory via the `0x1-memory` MCP server (shared with Claude Code and Codex).\n\
-             - Use `memory_search` to check prior architectural decisions or bugfixes before re-investigating.\n\
+             - Use `memory_search` to check user preferences/workflow conventions (`type=\"preference\"`), prior architectural decisions, or bugfixes before acting.\n\
              - Use `memory_get([ids])` to load full details for IDs mentioned in the SessionStart briefing.\n\
              - Use `memory_save` when the user states a durable preference or makes a key architectural decision.\n",
         )?;

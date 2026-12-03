@@ -737,6 +737,113 @@ fn query_handoff_sessions_locked(
     Ok(out)
 }
 
+struct CandidateLine {
+    item: BriefingItemBreakdown,
+    line: String,
+}
+
+fn append_briefing_section(
+    buf: &mut String,
+    max_chars: usize,
+    spec: (&str, &str, &str),
+    candidates: &mut [CandidateLine],
+    included_ids: &mut Vec<String>,
+) -> Option<BriefingSectionBreakdown> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let (kind, label, header) = spec;
+    let mut wrote_header = false;
+    let mut section_tokens = 0usize;
+    for cand in candidates.iter_mut() {
+        let needed = cand.line.len() + 2 + if wrote_header { 0 } else { header.len() };
+        if buf.len() + needed > max_chars {
+            break;
+        }
+        if !wrote_header {
+            buf.push_str(header);
+            wrote_header = true;
+        }
+        buf.push_str(&cand.line);
+        buf.push('\n');
+        cand.item.included = true;
+        section_tokens += cand.item.approx_tokens;
+        included_ids.push(cand.item.id.clone());
+    }
+    Some(BriefingSectionBreakdown {
+        kind: kind.to_string(),
+        label: label.to_string(),
+        tokens: section_tokens,
+        items: candidates.iter().map(|c| c.item.clone()).collect(),
+    })
+}
+
+fn append_handoff_section(
+    buf: &mut String,
+    handoff_max: usize,
+    handoffs: &[HandoffSession],
+    now: &chrono::DateTime<Local>,
+) -> Vec<HandoffSession> {
+    let mut included_handoffs = Vec::new();
+    if handoffs.is_empty() {
+        return included_handoffs;
+    }
+    let heading = "\n## Handoff (Recent Other Sessions)\n";
+    let mut wrote_heading = false;
+    for h in handoffs {
+        let via = h
+            .host
+            .as_deref()
+            .map(|host| format!(" via {}", display_host_name(host)))
+            .unwrap_or_default();
+        let undistilled = format!(
+            "{} undistilled {}",
+            h.undistilled_count,
+            if h.undistilled_count == 1 {
+                "event"
+            } else {
+                "events"
+            }
+        );
+        let header_line = format!(
+            "- {}{} ({}; {undistilled}):\n",
+            display_client_name(&h.source_client),
+            via,
+            memory_when(&h.last_turn_at, now, "this briefing"),
+        );
+        let needed = header_line.len() + if wrote_heading { 0 } else { heading.len() };
+        if buf.len() + needed > handoff_max {
+            break;
+        }
+        if !wrote_heading {
+            buf.push_str(heading);
+            wrote_heading = true;
+        }
+        buf.push_str(&header_line);
+        included_handoffs.push(h.clone());
+        for p in &h.prompts {
+            let pline = format!("  - Prompt: \"{p}\"\n");
+            if buf.len() + pline.len() > handoff_max {
+                break;
+            }
+            buf.push_str(&pline);
+        }
+        if !h.memories.is_empty() {
+            let mem_list = h
+                .memories
+                .iter()
+                .map(|(id, title)| format!("{title} (id:{id})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mline = format!("  - Memories: {mem_list}\n");
+            if buf.len() + mline.len() <= handoff_max {
+                buf.push_str(&mline);
+            }
+        }
+    }
+    included_handoffs
+}
+
 fn build_briefing_locked(
     conn: &Connection,
     project_id: Option<&str>,
@@ -747,11 +854,6 @@ fn build_briefing_locked(
     let mut seen = HashSet::new();
     let now = Local::now();
     let when = |updated_at: &str| memory_when(updated_at, &now, "this briefing");
-
-    struct CandidateLine {
-        item: BriefingItemBreakdown,
-        line: String,
-    }
 
     let mut pinned_items = Vec::new();
     let mut global_items = Vec::new();
@@ -928,107 +1030,48 @@ fn build_briefing_locked(
         "# 0x1-ai-memory (Cross-Agent Briefing)\n{}\nUse `memory_get([id])` for full details or `memory_search(query)` for older context.\n",
         generated_at_line(&now)
     );
-    let mut included_handoffs = Vec::new();
-    if !handoffs.is_empty() {
-        let heading = "\n## Handoff (Recent Other Sessions)\n";
-        let mut wrote_heading = false;
-        for h in handoffs {
-            let via = h
-                .host
-                .as_deref()
-                .map(|host| format!(" via {}", display_host_name(host)))
-                .unwrap_or_default();
-            let undistilled = format!(
-                "{} undistilled {}",
-                h.undistilled_count,
-                if h.undistilled_count == 1 {
-                    "event"
-                } else {
-                    "events"
-                }
-            );
-            let header_line = format!(
-                "- {}{} ({}; {undistilled}):\n",
-                display_client_name(&h.source_client),
-                via,
-                memory_when(&h.last_turn_at, &now, "this briefing"),
-            );
-            let needed = header_line.len() + if wrote_heading { 0 } else { heading.len() };
-            if buf.len() + needed > max_chars {
-                break;
-            }
-            if !wrote_heading {
-                buf.push_str(heading);
-                wrote_heading = true;
-            }
-            buf.push_str(&header_line);
-            included_handoffs.push(h.clone());
-            for p in &h.prompts {
-                let pline = format!("  - Prompt: \"{p}\"\n");
-                if buf.len() + pline.len() > max_chars {
-                    break;
-                }
-                buf.push_str(&pline);
-            }
-            if !h.memories.is_empty() {
-                let mem_list = h
-                    .memories
-                    .iter()
-                    .map(|(id, title)| format!("{title} (id:{id})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let mline = format!("  - Memories: {mem_list}\n");
-                if buf.len() + mline.len() <= max_chars {
-                    buf.push_str(&mline);
-                }
-            }
-        }
-    }
-
     let mut included_ids = Vec::new();
     let mut sections = Vec::new();
 
-    for (kind, label, header, candidates) in [
-        ("pinned", "Pinned", "\n## Pinned\n", &mut pinned_items),
+    // Render Pinned first so recent Handoff sessions never crowd out pinned preferences/decisions.
+    if let Some(sec) = append_briefing_section(
+        &mut buf,
+        max_chars,
+        ("pinned", "Pinned", "\n## Pinned\n"),
+        &mut pinned_items,
+        &mut included_ids,
+    ) {
+        sections.push(sec);
+    }
+
+    let has_other_memories = !project_items.is_empty() || !global_items.is_empty();
+    let handoff_max = if has_other_memories {
+        let remaining = max_chars.saturating_sub(buf.len());
+        buf.len() + remaining / 2
+    } else {
+        max_chars
+    };
+    let included_handoffs = append_handoff_section(&mut buf, handoff_max, handoffs, &now);
+
+    for (spec, candidates) in [
         (
-            "project",
-            "Recent Project Memory",
-            "\n## Recent Project Memory (All AI Clients)\n",
+            (
+                "project",
+                "Recent Project Memory",
+                "\n## Recent Project Memory (All AI Clients)\n",
+            ),
             &mut project_items,
         ),
         (
-            "global",
-            "Global Preferences",
-            "\n## Global Preferences\n",
+            ("global", "Global Preferences", "\n## Global Preferences\n"),
             &mut global_items,
         ),
     ] {
-        if candidates.is_empty() {
-            continue;
+        if let Some(sec) =
+            append_briefing_section(&mut buf, max_chars, spec, candidates, &mut included_ids)
+        {
+            sections.push(sec);
         }
-        let mut wrote_header = false;
-        let mut section_tokens = 0usize;
-        for cand in candidates.iter_mut() {
-            let needed = cand.line.len() + 2 + if wrote_header { 0 } else { header.len() };
-            if buf.len() + needed > max_chars {
-                break;
-            }
-            if !wrote_header {
-                buf.push_str(header);
-                wrote_header = true;
-            }
-            buf.push_str(&cand.line);
-            buf.push('\n');
-            cand.item.included = true;
-            section_tokens += cand.item.approx_tokens;
-            included_ids.push(cand.item.id.clone());
-        }
-        sections.push(BriefingSectionBreakdown {
-            kind: kind.to_string(),
-            label: label.to_string(),
-            tokens: section_tokens,
-            items: candidates.iter().map(|c| c.item.clone()).collect(),
-        });
     }
 
     let (briefing, approx_tokens) = if included_ids.is_empty() && included_handoffs.is_empty() {

@@ -916,3 +916,96 @@ fn usage_summary_reports_embedding_sigs_today_ops_and_local_only_projects() {
             .any(|op| op.operation == "embed" && op.status == "ok" && op.calls == 1)
     );
 }
+
+#[test]
+fn handoff_cannot_starve_pinned_or_project_memories_in_briefing() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    db.upsert_project(&ProjectIdentity {
+        id: "proj_a".into(),
+        name: "demo".into(),
+        remote_url: None,
+        root_path: "/tmp/demo".into(),
+        branch: None,
+    })
+    .unwrap();
+
+    let pinned = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("mcp".into()),
+                memory_type: "preference".into(),
+                title: "Keep issue specs concise and concrete".into(),
+                summary: "Issue specs in this repository are written for contributors: explain user-facing behavior first, add a Mermaid flow diagram for multi-step flows, and avoid linking local-only notes.".into(),
+                content: "Full rationale".into(),
+                files: None,
+                tags: None,
+                status: Some("pinned".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let project_mem = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_a".into()),
+                session_id: None,
+                source_client: Some("claude-code".into()),
+                memory_type: "decision".into(),
+                title: "Sync target repo before drafting issue specs".into(),
+                summary: "Always pull fast-forward and check open PRs in the target repo before writing a new issue spec.".into(),
+                content: "Details".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    for (client, ext_id) in [("claude-code", "cl-1"), ("antigravity", "agy-prev")] {
+        let sess = db.upsert_session("proj_a", client, ext_id, None).unwrap();
+        for idx in 1..=3 {
+            let prompt = format!(
+                "Session {ext_id} turn {idx}: investigate dashboard summary endpoint flow and ranking score discrepancies across search and timeline channels"
+            );
+            db.insert_raw_event(
+                &sess.id,
+                "proj_a",
+                client,
+                "prompt",
+                None,
+                &serde_json::json!({ "prompt": prompt }).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    let (detail, _, _) = db
+        .build_session_briefing_for_start("proj_a", "current-sess", 400, true)
+        .unwrap();
+    assert!(
+        detail.briefing.contains("## Pinned") && detail.briefing.contains(&pinned.id),
+        "Expected Pinned section and {} in briefing:\n{}",
+        pinned.id,
+        detail.briefing
+    );
+    assert!(
+        detail.briefing.contains("## Handoff"),
+        "Expected Handoff section in briefing:\n{}",
+        detail.briefing
+    );
+    assert!(
+        detail.briefing.contains("## Recent Project Memory")
+            && detail.briefing.contains(&project_mem.id),
+        "Expected Recent Project Memory section and {} in briefing:\n{}",
+        project_mem.id,
+        detail.briefing
+    );
+}

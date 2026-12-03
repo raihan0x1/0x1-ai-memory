@@ -541,17 +541,11 @@ fn extract_session_id(payload: &Value, project_id: &str) -> String {
 
 fn format_context_injection(client: &str, event_name: &str, context: &str, count: usize) -> Value {
     match client {
+        // Antigravity hookcaller panics on string values inside `systemMessage.metadata`; emit systemMessage only.
         "antigravity" => json!({
             "injectSteps": [{
                 "systemMessage": {
-                    "systemMessage": context,
-                    "metadata": {
-                        "user_markdown": if count == 0 {
-                            "*0x1-memory: loaded cross-agent handoff*".to_string()
-                        } else {
-                            format!("*0x1-memory: loaded {count} cross-agent memories*")
-                        }
-                    }
+                    "systemMessage": context
                 }
             }]
         }),
@@ -671,6 +665,12 @@ mod tests {
                 .unwrap()
                 .contains("Indonesian")
         );
+        assert!(
+            agy_out["injectSteps"][0]["systemMessage"]
+                .get("metadata")
+                .is_none(),
+            "Antigravity SessionStart injectSteps must omit metadata"
+        );
 
         // PreInvocation deduplication inside same turn
         let p1 = handle_hook(
@@ -696,6 +696,12 @@ mod tests {
         )
         .await;
         assert!(p1.get("injectSteps").is_some());
+        assert!(
+            p1["injectSteps"][0]["systemMessage"]
+                .get("metadata")
+                .is_none(),
+            "Antigravity PreInvocation injectSteps must omit metadata"
+        );
         assert!(p2.get("injectSteps").is_none());
 
         // PostToolUse with null or empty error records tool_use (never tool_error)
