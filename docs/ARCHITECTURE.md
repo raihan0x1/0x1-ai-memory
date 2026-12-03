@@ -1,6 +1,6 @@
 # `0x1-ai-memory` — Architecture & Design Specification
 
-> **Goal:** A local-first, open-source, cross-agent persistent memory engine shipped as a **single Rust binary (`0x1-memory`)** with an embedded localhost Web UI. Connects **Claude Code**, **Codex CLI/App**, **Antigravity**, and any MCP client to one unified, ultra-lean, anti-drain memory store.
+> **Goal:** A local-first, open-source, cross-agent persistent memory engine shipped as a **single Rust binary (`0x1-memory`)** with an embedded localhost Web UI. Connects **Claude Code**, **Codex CLI/App**, **Antigravity**, **OpenCode**, and any MCP client to one unified, ultra-lean, anti-drain memory store.
 
 Primary research backing every integration detail:
 - [`docs/research/claude-mem-analysis.md`](research/claude-mem-analysis.md) — source audit of `thedotmack/claude-mem` v16.1.2 (6 quota-drain root causes, schema bloat, 3-runtime friction).
@@ -27,7 +27,7 @@ Primary research backing every integration detail:
    - No intrusive `PreToolUse` File Read Gate.
 5. **Cross-Agent by Default & Clean Scoping:**
    - **2-Tier Scope:** `project` (unified by normalized git remote URL or canonical repo path so worktrees & all 4 clients hit the same project) + `global` (personal coding style/preferences across repos).
-   - Cross-client sharing is **ON by default**; every memory carries `source_client` (`claude-code` | `codex` | `antigravity` | `mcp`) and lifecycle status (`active` | `pinned` | `superseded` | `archived`).
+   - Cross-client sharing is **ON by default**; every memory carries `source_client` (`claude-code` | `codex` | `antigravity` | `opencode` | `mcp`) and lifecycle status (`active` | `pinned` | `superseded` | `archived`).
 6. **Security & Privacy at the Boundary:**
    - Deterministic secret redaction (API keys, Bearer tokens, `.env` assignments, `*_TOKEN=` values of 16+ non-numeric characters, API-key style headers, passwords in URL userinfo, JWTs, PEM private keys, `<private>...</private>` blocks) runs **before** persistence or LLM dispatch. Raw-event payloads are truncated per field, so stored JSON stays valid.
    - When rules are added, a one-time re-scrub (`rescrub_v1` meta flag) runs on open: it logs a dry-run count, writes `memory.db.pre-rescrub-<UTC>.backup` (mode 600) next to the database, then rewrites affected raw events and memories. FTS triggers keep search in sync; `updated_at` is left unchanged.
@@ -75,10 +75,10 @@ Designed to stay clean and cloud-sync-ready (UUIDv7/ULID-friendly string IDs, ex
 3. **`raw_events`**: `id`, `session_id`, `project_id`, `source_client`, `event_type` (`prompt|tool_use|tool_error|turn_stop`), `tool_name`, `payload_json` (redacted & truncated), `distilled` (`0|1`), `created_at`. Processed events expire after `raw_event_retention_days` (default 14). Pending events can stay for twice that duration.
 4. **`memories`**: `id`, `scope` (`project|global`), `project_id`, `session_id`, `source_client`, `memory_type` (`decision|bugfix|architecture|preference|pattern|session_summary`), `title`, `summary`, `content`, `files_json`, `tags_json`, `status` (`active|pinned|superseded|archived|deleted`), `superseded_by`, `created_at`, `updated_at`, `deleted_at`. Deleting a memory records a cleared tombstone (`status = 'deleted'`, `deleted_at` timestamp, dropped vector & FTS text) so deletions replicate safely without resurrecting deleted entries during multi-device sync.
    - **`memories_fts`**: FTS5 (`unicode61`) virtual table synced via triggers on `title`, `summary`, `content`, `tags_json`, `files_json`.
-   - **`memories_vec`**: `sqlite-vec` `vec0` virtual table storing `float[384]` embeddings (`AllMiniLML6V2Q` via `fastembed` local ONNX, or OpenAI-compatible/Gemini API embeddings truncated & L2-normalized to 384d MRL via `fit_to_dim`), backed by a 64-entry LRU query cache and `350 ms`-bounded semantic prompt-hook recall.
+   - **`memories_vec`**: `sqlite-vec` `vec0` virtual table storing `float[384]` embeddings (`AllMiniLML6V2Q` via `fastembed` local ONNX, or OpenAI-compatible/Gemini API embeddings truncated & L2-normalized to 384d MRL via `fit_to_dim`), backed by a 64-entry LRU query cache, `350 ms`-bounded prompt-hook recall with model-calibrated relevance gates, and semantic near-duplicate distillation checks (`cos_dist <= 0.14`).
    - **Hybrid Ranking (`src/db/search.rs`)**: Reciprocal Rank Fusion (`RRF_K = 20.0`) fusing BM25 rank (with EN/ID stopword filtering + exact quoting for tokens `< 4` chars) + adaptive `sqlite-vec` KNN (`distance <= min(0.85, best_dist + 0.22)` isolated to active `model_sig`), boosted for `pinned` status and recency, excluding `superseded`/`archived` by default (`--explain` / `?explain=true` exposes per-hit rank breakdown).
 5. **`usage_ledger`**: `id`, `provider`, `model`, `operation` (`distill|embed|test`), `input_tokens`, `output_tokens`, `estimated_cost_usd`, `session_id`, `status` (`ok|error|budget_blocked`), `error_message`, `created_at`.
-6. **`client_connections`**: `client_id` (`claude-code|codex|antigravity`; other names are not Clients and get no row), `detected`, `connected`, `needs_manual_step`, `manual_step_hint`, `config_backup_path`, `last_heartbeat_at`, `last_event_at`, `updated_at`.
+6. **`client_connections`**: `client_id` (`claude-code|codex|antigravity|opencode`; other names are not Clients and get no row), `detected`, `connected`, `needs_manual_step`, `manual_step_hint`, `config_backup_path`, `last_heartbeat_at`, `last_event_at`, `updated_at`.
 7. **`settings`**: Key-value table for core engine settings:
    - `provider` (`none|openrouter|gemini|openai_compatible|ollama|cli_claude|cli_codex|cli_agy`)
    - `model` (e.g. `google/gemini-2.5-flash-lite` or `qwen2.5-coder:7b`)

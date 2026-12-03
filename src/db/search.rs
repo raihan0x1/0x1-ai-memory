@@ -229,6 +229,55 @@ impl MemoryDb {
         });
         Ok(matches)
     }
+
+    /// Returns the ID of an active/pinned memory in the same scope (and project for `project` scope)
+    /// whose vector cosine distance to `query_embedding` is `<= max_distance` under the same `model_sig`.
+    pub fn find_semantic_duplicate(
+        &self,
+        scope: &str,
+        project_id: Option<&str>,
+        query_embedding: &EmbeddingVector,
+        max_distance: f64,
+    ) -> Result<Option<String>> {
+        if query_embedding.values.len() != EMBEDDING_DIM
+            || (scope != "global" && project_id.is_none())
+        {
+            return Ok(None);
+        }
+        let bytes = vec_to_le_bytes(&query_embedding.values);
+        let conn = self.conn.lock().unwrap();
+        let hit: Option<(i64, f64)> = conn
+            .query_row(
+                "SELECT memory_rowid, distance FROM memories_vec
+                 WHERE embedding MATCH ?1 AND k = 1
+                   AND memory_rowid IN (
+                       SELECT m.rowid FROM memories m
+                       JOIN memory_embeddings_meta em ON em.memory_rowid = m.rowid
+                       WHERE em.model_sig = ?2
+                         AND m.status IN ('active', 'pinned')
+                         AND m.scope = ?3
+                         AND (?3 = 'global' OR m.project_id = ?4)
+                   )
+                 ORDER BY distance ASC",
+                params![bytes, &query_embedding.model_sig, scope, project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((rowid, distance)) = hit else {
+            return Ok(None);
+        };
+        if distance > max_distance {
+            return Ok(None);
+        }
+        let id = conn
+            .query_row(
+                "SELECT id FROM memories WHERE rowid = ?1",
+                params![rowid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
 }
 
 pub(super) fn recent_memory_order(filter: &SearchFilter) -> &'static str {
@@ -440,7 +489,33 @@ const FTS_STOPWORDS: &[&str] = &[
     "then",
     "than",
     "still",
-    "instead", // Indonesian function words
+    "instead",
+    "ok",
+    "okay",
+    "yes",
+    "yeah",
+    "yep",
+    "nope",
+    "please",
+    "pls",
+    "thanks",
+    "thank",
+    "hi",
+    "hello",
+    "hey",
+    "sure",
+    "nice",
+    "great",
+    "good",
+    "fine",
+    "cleanly",
+    "let",
+    "lets",
+    "go",
+    "now",
+    "here",
+    "there",
+    // Indonesian function words & conversational fillers
     "di",
     "ke",
     "dari",
@@ -511,7 +586,47 @@ const FTS_STOPWORDS: &[&str] = &[
     "kan",
     "dong",
     "deh",
+    "oke",
+    "siap",
+    "gas",
+    "halo",
+    "hai",
+    "tolong",
+    "makasih",
+    "terima",
+    "kasih",
+    "banyak",
+    "lanjut",
+    "lanjutkan",
+    "langsung",
+    "berarti",
+    "sekalian",
+    "buatkan",
+    "bikin",
+    "bikinin",
+    "lah",
+    "nih",
+    "tuh",
+    "banget",
+    "semuanya",
+    "bantu",
+    "coba",
+    "cek",
+    "lihat",
+    "hari",
+    "kabar",
 ];
+
+fn is_fts_stopword(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    FTS_STOPWORDS.contains(&low.as_str())
+}
+
+/// Returns `true` when `raw` contains at least one non-stopword alphanumeric/underscore token.
+pub(crate) fn has_meaningful_fts_tokens(raw: &str) -> bool {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|t| !t.is_empty() && !is_fts_stopword(t))
+}
 
 pub(super) fn sanitize_fts_query(raw: &str) -> Option<String> {
     let mut seen_all = std::collections::HashSet::new();
@@ -530,10 +645,7 @@ pub(super) fn sanitize_fts_query(raw: &str) -> Option<String> {
     let filtered: Vec<&str> = deduped
         .iter()
         .copied()
-        .filter(|t| {
-            let low = t.to_ascii_lowercase();
-            !FTS_STOPWORDS.contains(&low.as_str())
-        })
+        .filter(|t| !is_fts_stopword(t))
         .collect();
     let selected = if filtered.is_empty() {
         deduped

@@ -10,6 +10,7 @@ mod tests;
 
 pub use memories::HandoffSession;
 pub(crate) use memories::memory_to_hit;
+pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
     display_client_name, display_host_name, raw_event_stream_event, summarize_raw_payload,
 };

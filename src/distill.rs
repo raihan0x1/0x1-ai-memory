@@ -12,6 +12,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch};
 
+const SEMANTIC_DUPLICATE_MAX_DISTANCE: f64 = 0.14;
+
 #[derive(Clone)]
 pub struct DistillHandle {
     tx: mpsc::UnboundedSender<String>,
@@ -271,6 +273,21 @@ async fn distill_session_pass(
                         privacy_mode != "local_only",
                     )
                     .await;
+                if no_supersede
+                    && let Some(ref ev) = vec
+                    && db
+                        .find_semantic_duplicate(
+                            eff_scope,
+                            (eff_scope == "project").then_some(project_id.as_str()),
+                            ev,
+                            SEMANTIC_DUPLICATE_MAX_DISTANCE,
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    continue;
+                }
                 let input = NewMemoryInput {
                     scope: Some(eff_scope.into()),
                     project_id: Some(project_id.clone()),

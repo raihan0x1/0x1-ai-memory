@@ -143,7 +143,7 @@ pub async fn handle_hook(
 
         // Bounded targeted recall: FTS5 + local ONNX or 350ms-capped cached API query embedding
         let recall_query: String = prompt.trim().chars().take(300).collect();
-        if recall_query.len() >= 12 {
+        if recall_query.len() >= 12 && crate::db::has_meaningful_fts_tokens(&recall_query) {
             let project_id = resolved.as_ref().map(|(p, _)| p.id.clone());
             let is_paused = resolved
                 .as_ref()
@@ -166,32 +166,40 @@ pub async fn handle_hook(
                 }
                 _ => None,
             };
-            if let Ok(hits) = db.search_memories_with_vector(
+            if let Ok(raw_hits) = db.search_memories_with_vector(
                 &SearchFilter {
                     query: Some(recall_query),
                     scope: project_id.is_none().then(|| "global".into()),
                     project_id,
-                    limit: Some(3),
+                    explain: Some(true),
+                    limit: Some(8),
                     ..Default::default()
                 },
                 q_vec.as_ref(),
-            ) && !hits.is_empty()
-            {
-                let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-                let _ = db.record_memory_recalls(&ids, &client);
-                if let Some((ref project, ref session)) = resolved
-                    && let Ok(ev) = db.insert_daemon_event(
-                        &session.id,
-                        &project.id,
+            ) {
+                let hits = filter_prompt_recall_hits(raw_hits, q_vec.is_some());
+                if !hits.is_empty() {
+                    let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+                    let _ = db.record_memory_recalls(&ids, &client);
+                    if let Some((ref project, ref session)) = resolved
+                        && let Ok(ev) = db.insert_daemon_event(
+                            &session.id,
+                            &project.id,
+                            &client,
+                            "recall",
+                            &json!({ "trigger": "prompt", "memory_ids": ids }).to_string(),
+                        )
+                    {
+                        let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+                    }
+                    let lines = format_prompt_recall_lines(&hits);
+                    return format_context_injection(
                         &client,
-                        "recall",
-                        &json!({ "trigger": "prompt", "memory_ids": ids }).to_string(),
-                    )
-                {
-                    let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+                        &event_name,
+                        lines.trim(),
+                        hits.len(),
+                    );
                 }
-                let lines = format_prompt_recall_lines(&hits);
-                return format_context_injection(&client, &event_name, lines.trim(), hits.len());
             }
         }
         return json!({});
@@ -399,6 +407,45 @@ fn is_legacy_unknown_project_record(project: &Project) -> bool {
     project.name == "unknown-project"
         && project.root_paths.len() == 1
         && project.root_paths[0] == "/"
+}
+
+/// Filters prompt-hook recall hits using model-calibrated KNN distance cutoffs (when vectorized)
+/// or strict FTS matches (when vectorless), stripping `pin_boost` so SessionStart pins don't crowd hooks.
+fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<MemoryHit> {
+    let mut filtered = Vec::new();
+    for mut hit in hits {
+        let Some(exp) = hit.explain.take() else {
+            continue;
+        };
+        let keep = if has_vector {
+            let sig = exp.model_sig.as_deref().unwrap_or("");
+            let (pure_knn_max, hybrid_knn_max) = if sig.starts_with("local_onnx:") {
+                (0.66, 0.74)
+            } else {
+                (0.36, 0.42)
+            };
+            let max_dist = if exp.fts_rank.is_some() {
+                hybrid_knn_max
+            } else {
+                pure_knn_max
+            };
+            exp.knn_distance.is_some_and(|d| d <= max_dist)
+        } else {
+            exp.fts_rank.is_some()
+        };
+        if keep {
+            hit.score -= exp.pin_boost;
+            filtered.push(hit);
+        }
+    }
+    filtered.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    filtered.truncate(3);
+    filtered
 }
 
 fn format_prompt_recall_lines(hits: &[MemoryHit]) -> String {
@@ -1381,5 +1428,323 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains(&sem_mem.id))
         );
+    }
+
+    fn unit_axis_with_cos(axis: usize, other_axis: usize, cos_sim: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; crate::config::EMBEDDING_DIM];
+        v[axis] = cos_sim;
+        v[other_axis] = (1.0f32 - cos_sim * cos_sim).sqrt();
+        v
+    }
+
+    fn make_test_hit(
+        id: &str,
+        status: &str,
+        score: f64,
+        explain: crate::models::SearchExplain,
+    ) -> MemoryHit {
+        MemoryHit {
+            id: id.into(),
+            scope: "project".into(),
+            project_id: Some("proj_1".into()),
+            project_name: Some("demo".into()),
+            session_id: None,
+            source_client: "codex".into(),
+            memory_type: "decision".into(),
+            title: format!("Title {id}"),
+            summary: format!("Summary {id}"),
+            status: status.into(),
+            files: Vec::new(),
+            tags: Vec::new(),
+            superseded_by: None,
+            recall_count: 0,
+            last_recalled_at: None,
+            last_recalled_clients: Vec::new(),
+            updated_at: "2026-12-03T00:00:00Z".into(),
+            score,
+            explain: Some(explain),
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_hook_gates_stopwords_distant_api_noise_and_pin_boost() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_tmp, repo) = make_temp_git_repo("hook-gate-repo");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let proj = resolve_project(&repo);
+        db.upsert_project(&proj).unwrap();
+
+        let axis_mode = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let axis_srv = axis_mode.clone();
+        let calls_srv = calls.clone();
+
+        let router = axum::Router::new().route(
+            "/embeddings",
+            axum::routing::post(move || {
+                let mode = axis_srv.clone();
+                let c = calls_srv.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let mut v = vec![0.0f32; crate::config::EMBEDDING_DIM];
+                    let axis = match mode.load(Ordering::SeqCst) {
+                        0 => 0,
+                        1 => 10,
+                        _ => 20,
+                    };
+                    v[axis] = 1.0;
+                    axum::Json(json!({
+                        "data": [{ "index": 0, "embedding": v }],
+                        "usage": { "total_tokens": 6 }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let mut settings = db.get_settings().unwrap();
+        settings.embedding_mode = "api".into();
+        settings.embedding_model = "ads-embedding".into();
+        settings.embedding_base_url = format!("http://{addr}");
+        db.save_settings(&settings).unwrap();
+
+        let sig = "api:ads-embedding:384".to_string();
+        let add_mem = |title: &str, status: &str, vec: Vec<f32>| {
+            db.create_memory_with_vector(
+                crate::models::NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some(proj.id.clone()),
+                    session_id: None,
+                    source_client: Some("codex".into()),
+                    memory_type: "decision".into(),
+                    title: title.into(),
+                    summary: title.into(),
+                    content: title.into(),
+                    files: None,
+                    tags: None,
+                    status: Some(status.into()),
+                    supersedes_id: None,
+                },
+                Some(&crate::embed::EmbeddingVector {
+                    values: vec,
+                    model_sig: sig.clone(),
+                }),
+            )
+            .unwrap()
+        };
+
+        let pinned_json = add_mem(
+            "JSON payload formatting note",
+            "pinned",
+            unit_axis_with_cos(0, 1, 0.55), // dist = 0.45
+        );
+        let pinned_weak = add_mem(
+            "Pipeline spacing preference",
+            "pinned",
+            unit_axis_with_cos(10, 11, 0.55), // dist = 0.45
+        );
+        let active_hybrid = add_mem(
+            "Array sorting pipeline benchmark",
+            "active",
+            unit_axis_with_cos(10, 12, 0.62), // dist = 0.38
+        );
+        let pinned_mid = add_mem(
+            "Career review preference",
+            "pinned",
+            unit_axis_with_cos(20, 21, 0.72), // dist = 0.28
+        );
+        let active_best = add_mem(
+            "Chronological timeline direction",
+            "active",
+            unit_axis_with_cos(20, 22, 0.90), // dist = 0.10
+        );
+
+        // 1. Conversational/stopword prompts skip embedding HTTP and inject nothing.
+        for casual in ["berarti harus apa ini?", "halo apa kabar hari ini"] {
+            let out = handle_hook(
+                "claude-code",
+                Some("UserPromptSubmit"),
+                json!({ "cwd": repo.to_string_lossy(), "session_id": "s-gate", "prompt": casual }),
+                &db,
+                &embedder,
+                &distill,
+                &tx,
+                &state,
+            )
+            .await;
+            assert_eq!(
+                out,
+                json!({}),
+                "stopword prompt should be ignored: {casual}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Casual prompt with FTS keyword overlap ("json") + distant baseline vector (0.45 > 0.42) is rejected.
+        axis_mode.store(0, Ordering::SeqCst);
+        let out_casual = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "s-gate",
+                "prompt": "please format this json cleanly"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert_eq!(out_casual, json!({}));
+        assert_eq!(
+            db.get_memories_by_ids(std::slice::from_ref(&pinned_json.id))
+                .unwrap()[0]
+                .recall_count,
+            0
+        );
+
+        // 3. Relevant hybrid prompt keeps active_hybrid (dist 0.38 <= 0.42) and drops pinned_weak (0.45 > 0.42).
+        axis_mode.store(1, Ordering::SeqCst);
+        let out_hybrid = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "s-gate",
+                "prompt": "array sorting algorithm benchmark"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let ctx_hybrid = out_hybrid["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx_hybrid.contains(&active_hybrid.id), "{ctx_hybrid}");
+        assert!(!ctx_hybrid.contains(&pinned_weak.id), "{ctx_hybrid}");
+
+        // 4. Cross-lingual pure-semantic prompt strips pin_boost so active_best (0.10) precedes pinned_mid (0.28).
+        axis_mode.store(2, Ordering::SeqCst);
+        let out_pure = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "session_id": "s-gate",
+                "prompt": "urutan daftar elemen tercepat"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let ctx_pure = out_pure["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        let pos_best = ctx_pure
+            .find(&active_best.id)
+            .expect("active_best included");
+        let pos_pin = ctx_pure.find(&pinned_mid.id).expect("pinned_mid included");
+        assert!(
+            pos_best < pos_pin,
+            "active_best must rank ahead of pinned_mid: {ctx_pure}"
+        );
+    }
+
+    #[test]
+    fn filter_prompt_recall_hits_calibrates_onnx_and_vectorless_modes() {
+        let onnx_sig = Some("local_onnx:all-MiniLM-L6-v2:384".to_string());
+        let onnx_hits = vec![
+            make_test_hit(
+                "m_pure_ok",
+                "active",
+                0.05,
+                crate::models::SearchExplain {
+                    knn_rank: Some(1),
+                    knn_distance: Some(0.62),
+                    model_sig: onnx_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_pure_bad",
+                "active",
+                0.048,
+                crate::models::SearchExplain {
+                    knn_rank: Some(2),
+                    knn_distance: Some(0.68),
+                    model_sig: onnx_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_hyb_ok",
+                "active",
+                0.08,
+                crate::models::SearchExplain {
+                    fts_rank: Some(1),
+                    knn_rank: Some(3),
+                    knn_distance: Some(0.70),
+                    model_sig: onnx_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_hyb_bad",
+                "pinned",
+                0.09,
+                crate::models::SearchExplain {
+                    fts_rank: Some(2),
+                    knn_rank: Some(4),
+                    knn_distance: Some(0.76),
+                    model_sig: onnx_sig,
+                    pin_boost: 0.015,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let kept_onnx: Vec<String> = filter_prompt_recall_hits(onnx_hits, true)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(kept_onnx, vec!["m_hyb_ok", "m_pure_ok"]);
+
+        // Vectorless mode keeps FTS hits only and rejects pure LIKE fallback hits.
+        let fts_hits = vec![
+            make_test_hit(
+                "m_fts",
+                "active",
+                0.048,
+                crate::models::SearchExplain {
+                    fts_rank: Some(1),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_like_only",
+                "pinned",
+                0.040,
+                crate::models::SearchExplain {
+                    like_rank: Some(1),
+                    pin_boost: 0.015,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let kept_fts: Vec<String> = filter_prompt_recall_hits(fts_hits, false)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(kept_fts, vec!["m_fts"]);
     }
 }

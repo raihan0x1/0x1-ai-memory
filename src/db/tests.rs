@@ -694,6 +694,16 @@ fn sanitize_fts_query_drops_stopwords_and_short_wildcards() {
         search::sanitize_fts_query("di ke dan atau").as_deref(),
         Some("\"di\" OR \"ke\" OR \"dan\" OR \"atau\"*")
     );
+    assert!(!search::has_meaningful_fts_tokens("berarti harus apa ini?"));
+    assert!(!search::has_meaningful_fts_tokens(
+        "halo apa kabar hari ini"
+    ));
+    assert!(!search::has_meaningful_fts_tokens(
+        "ok lanjutkan saja sekarang"
+    ));
+    assert!(search::has_meaningful_fts_tokens(
+        "sqlite-vec cosine distance threshold"
+    ));
 }
 
 #[test]
@@ -1007,5 +1017,141 @@ fn handoff_cannot_starve_pinned_or_project_memories_in_briefing() {
         "Expected Recent Project Memory section and {} in briefing:\n{}",
         project_mem.id,
         detail.briefing
+    );
+}
+
+#[test]
+fn find_semantic_duplicate_matches_same_scope_project_and_sig_only() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    for (id, name, path) in [
+        ("proj_a", "alpha", "/tmp/alpha"),
+        ("proj_b", "beta", "/tmp/beta"),
+    ] {
+        db.upsert_project(&ProjectIdentity {
+            id: id.into(),
+            name: name.into(),
+            remote_url: None,
+            root_path: path.into(),
+            branch: None,
+        })
+        .unwrap();
+    }
+
+    let v_base = unit_vec(0);
+    let mut v_near = vec![0.0f32; EMBEDDING_DIM];
+    v_near[0] = 0.90;
+    v_near[1] = (1.0f32 - 0.81).sqrt(); // distance = 0.10 <= 0.14
+    let mut v_far = vec![0.0f32; EMBEDDING_DIM];
+    v_far[0] = 0.80;
+    v_far[2] = (1.0f32 - 0.64).sqrt(); // distance = 0.20 > 0.14
+
+    let add =
+        |scope: &str, pid: Option<&str>, status: &str, title: &str, vec: Vec<f32>, sig: &str| {
+            db.create_memory_with_vector(
+                NewMemoryInput {
+                    scope: Some(scope.into()),
+                    project_id: pid.map(str::to_string),
+                    session_id: None,
+                    source_client: Some("codex".into()),
+                    memory_type: "decision".into(),
+                    title: title.into(),
+                    summary: "Summary".into(),
+                    content: "Content".into(),
+                    files: None,
+                    tags: None,
+                    status: Some(status.into()),
+                    supersedes_id: None,
+                },
+                Some(&EmbeddingVector {
+                    values: vec,
+                    model_sig: sig.into(),
+                }),
+            )
+            .unwrap()
+        };
+
+    // Distractors at exact distance 0.0 that must be ignored by pre-filtering:
+    let _other_proj = add(
+        "project",
+        Some("proj_b"),
+        "active",
+        "Other project",
+        v_base.clone(),
+        "api:qwen:384",
+    );
+    let _other_sig = add(
+        "project",
+        Some("proj_a"),
+        "active",
+        "Other sig",
+        v_base.clone(),
+        "local_onnx:minilm:384",
+    );
+    let _superseded = add(
+        "project",
+        Some("proj_a"),
+        "superseded",
+        "Superseded",
+        v_base.clone(),
+        "api:qwen:384",
+    );
+    let global_mem = add(
+        "global",
+        None,
+        "active",
+        "Global pref",
+        v_base.clone(),
+        "api:qwen:384",
+    );
+    let _far_same = add(
+        "project",
+        Some("proj_a"),
+        "active",
+        "Far same",
+        v_far,
+        "api:qwen:384",
+    );
+    let dup_same = add(
+        "project",
+        Some("proj_a"),
+        "active",
+        "Near dup",
+        v_near,
+        "api:qwen:384",
+    );
+
+    let q = EmbeddingVector {
+        values: v_base,
+        model_sig: "api:qwen:384".into(),
+    };
+    assert_eq!(
+        db.find_semantic_duplicate("project", Some("proj_a"), &q, 0.14)
+            .unwrap()
+            .as_deref(),
+        Some(dup_same.id.as_str())
+    );
+    assert_eq!(
+        db.find_semantic_duplicate("project", Some("proj_a"), &q, 0.05)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.find_semantic_duplicate("global", None, &q, 0.14)
+            .unwrap()
+            .as_deref(),
+        Some(global_mem.id.as_str())
+    );
+    assert_eq!(
+        db.find_semantic_duplicate(
+            "project",
+            Some("proj_a"),
+            &EmbeddingVector {
+                values: unit_vec(5),
+                model_sig: "api:qwen:384".into(),
+            },
+            0.14,
+        )
+        .unwrap(),
+        None
     );
 }
