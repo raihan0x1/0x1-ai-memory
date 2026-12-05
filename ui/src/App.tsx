@@ -46,7 +46,8 @@ import type {
   UsageSummary,
 } from './types';
 
-export type Tab = 'stream' | 'memories' | 'connections' | 'engine' | 'onboarding';
+// Keep in sync with the SPA route list in static_ui_handler (src/server.rs), or refresh on a new tab 404s.
+export type Tab ='stream' | 'memories' | 'connections' | 'engine' | 'onboarding';
 
 const UPDATE_PROMPTED_STORAGE_KEY = 'ox1_update_prompted_version';
 const COLOR_SCHEME_STORAGE_KEY = 'color-scheme';

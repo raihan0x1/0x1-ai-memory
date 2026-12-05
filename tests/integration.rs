@@ -4335,3 +4335,95 @@ async fn backup_export_import_and_encrypted_sync_http_endpoints() {
     .unwrap();
     assert!(!status_raw.contains("AGE-SECRET-KEY-1"));
 }
+
+#[tokio::test]
+async fn static_ui_fallback_returns_404_for_oauth_discovery_and_unknown_routes() {
+    let tmp = tempdir().unwrap();
+    let app = build_router(test_state(tmp.path()));
+
+    for uri in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration",
+        "/mcp/.well-known/openid-configuration",
+        "/api/does-not-exist",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "GET {uri} should return 404 instead of SPA HTML"
+        );
+    }
+
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/register")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::NOT_FOUND);
+
+    let post_spa_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/memories")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_spa_resp.status(), StatusCode::NOT_FOUND);
+
+    for uri in [
+        "/",
+        "/stream",
+        "/memories",
+        "/memories/",
+        "/connections",
+        "/engine",
+        "/onboarding",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} should return 200");
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with("text/html"),
+            "GET {uri} should return text/html, got {ct:?}"
+        );
+    }
+
+    let mcp_get = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/mcp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mcp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

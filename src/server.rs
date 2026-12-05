@@ -915,7 +915,11 @@ async fn api_updates_fetch_whats_new(
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }
 
-async fn static_ui_handler(uri: Uri) -> Response {
+async fn static_ui_handler(method: Method, uri: Uri) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let raw_path = uri.path().trim_start_matches('/');
     let path = if raw_path.is_empty() {
         "index.html"
@@ -940,11 +944,17 @@ async fn static_ui_handler(uri: Uri) -> Response {
             .into_response();
     }
 
-    if path.starts_with("assets/") {
-        return (StatusCode::NOT_FOUND, "Asset not found").into_response();
+    // Only fall back to index.html for known UI routes so OAuth discovery
+    // (/.well-known/*, /register) and unknown API/asset paths return 404 instead of HTML.
+    // Keep in sync with `Tab` in ui/src/App.tsx, or refreshing a new tab 404s.
+    let route = raw_path.trim_end_matches('/');
+    if !matches!(
+        route,
+        "stream" | "memories" | "connections" | "engine" | "onboarding"
+    ) {
+        return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
 
-    // SPA fallback to index.html for client-side routes (/memories, /connections, /engine)
     if let Some(index) = UiAssets::get("index.html") {
         return (
             [
