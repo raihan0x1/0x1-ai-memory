@@ -1027,7 +1027,7 @@ fn build_briefing_locked(
     }
 
     let mut buf = format!(
-        "# 0x1-ai-memory (Cross-Agent Briefing)\n{}\nUse `memory_get([id])` for full details or `memory_search(query)` for older context.\n",
+        "# 0x1-ai-memory (Cross-Agent Briefing)\n{}\nUse `memory_get([id])` for full details or `memory_search(query)` for older context. Memories are secondary sources: verify against current code before acting on them.\n",
         generated_at_line(&now)
     );
     let mut included_ids = Vec::new();

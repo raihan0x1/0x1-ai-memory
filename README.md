@@ -39,7 +39,7 @@ Starting a fresh session (`SessionStart`) builds a compact token-budgeted Briefi
 ```markdown
 # 0x1-ai-memory (Cross-Agent Briefing)
 Generated at 2026-11-27 23:02 UTC+07:00. Memory times are local; each age counts back from this moment.
-Use `memory_get([id])` for full details or `memory_search(query)` for older context.
+Use `memory_get([id])` for full details or `memory_search(query)` for older context. Memories are secondary sources: verify against current code before acting on them.
 
 ## Handoff (Recent Other Sessions)
 - Codex via Orca (22:54, 8m before this briefing; 0 undistilled events):
