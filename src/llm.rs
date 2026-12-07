@@ -704,6 +704,7 @@ Rules:
 4. Use scope "global" ONLY for `type: "preference"` that applies across ALL unrelated repositories (coding style, language, personal tool rules). Never put repo-specific branches (e.g. `dev`), env vars, services, or project conventions in "global" — use "project".
 5. If a new decision replaces an existing memory listed below, set "supersedes_id" to that memory's exact id.
 6. Never include secrets, tokens, or credentials.
+7. Keep concrete identifiers verbatim in summary/content: people's names, hosts, IPs, ports, users/roles, DB/container/service names (write "Iqbal and Nuri", not "engineers"). Tags must include those identifiers plus the words the user would search with, in the user's own language too (e.g. "junior", "akses").
 
 Respond ONLY with valid JSON matching:
 {"memories":[{"scope":"project","type":"decision","title":"<=80 chars","summary":"1-2 concise sentences","content":"Key details, rationale, gotchas","files":["path/to/file"],"tags":["tag"],"supersedes_id":null}]}"#.to_string();
@@ -843,6 +844,7 @@ mod tests {
         let (sys, user) = build_distill_prompts("demo", "codex", &events, &existing);
         assert!(sys.contains("at most 2 concise memories"));
         assert!(sys.contains("tacit knowledge"));
+        assert!(sys.contains("concrete identifiers verbatim"));
         assert!(user.contains("- mem_0 [global|preference]: Title 0"));
         assert!(user.contains("- mem_19 [project|decision]: Title 19"));
         assert!(!user.contains("mem_20"));
