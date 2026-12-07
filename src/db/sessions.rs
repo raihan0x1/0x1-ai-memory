@@ -202,6 +202,31 @@ impl MemoryDb {
         Ok(children)
     }
 
+    /// Other projects whose memories a session in `project_id` recalls: its child projects, or,
+    /// for a folder with neither git nor children (e.g. a scratch workspace), every other
+    /// `full`-privacy project, since such a folder has no project context of its own.
+    pub fn recall_project_ids(&self, project_id: &str) -> Result<Vec<String>> {
+        let children = self.child_project_ids(project_id)?;
+        let Some(project) = self.get_project(project_id)? else {
+            return Ok(children);
+        };
+        let anchored = project
+            .root_paths
+            .iter()
+            .any(|root| std::path::Path::new(root).join(".git").exists());
+        if anchored || !children.is_empty() {
+            return Ok(children);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id FROM projects WHERE id != ?1 AND privacy_mode = 'full'")?;
+        let ids = stmt
+            .query_map([project_id], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(ids)
+    }
+
     pub fn set_project_privacy(&self, project_id: &str, mode: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let normalized = normalize_privacy_mode(mode);

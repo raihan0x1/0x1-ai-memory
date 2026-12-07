@@ -142,7 +142,11 @@ pub async fn handle_hook(
         }
 
         // Bounded targeted recall: FTS5 + local ONNX or 350ms-capped cached API query embedding
-        let recall_query: String = prompt.trim().chars().take(300).collect();
+        let recall_query: String = strip_system_reminders(prompt)
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
         if recall_query.len() >= 12 && crate::db::has_meaningful_fts_tokens(&recall_query) {
             let project_id = resolved.as_ref().map(|(p, _)| p.id.clone());
             let is_paused = resolved
@@ -168,7 +172,7 @@ pub async fn handle_hook(
             };
             let extra_project_ids = project_id
                 .as_deref()
-                .and_then(|pid| db.child_project_ids(pid).ok())
+                .and_then(|pid| db.recall_project_ids(pid).ok())
                 .unwrap_or_default();
             if let Ok(raw_hits) = db.search_memories_with_vector(
                 &SearchFilter {
@@ -197,7 +201,10 @@ pub async fn handle_hook(
                     {
                         let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
                     }
-                    let lines = format_prompt_recall_lines(&hits);
+                    let lines = format_prompt_recall_lines(
+                        &hits,
+                        resolved.as_ref().map(|(p, _)| p.id.as_str()),
+                    );
                     return format_context_injection(
                         &client,
                         &event_name,
@@ -454,17 +461,41 @@ fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<Memo
     filtered
 }
 
-fn format_prompt_recall_lines(hits: &[MemoryHit]) -> String {
+/// Drops `<system-reminder>` blocks hosts prepend to prompts, so recall searches the user's own words.
+fn strip_system_reminders(prompt: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::new();
+    let mut rest = prompt;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find(CLOSE)
+            .map_or("", |end| &rest[start + end + CLOSE.len()..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+fn format_prompt_recall_lines(hits: &[MemoryHit], current_project_id: Option<&str>) -> String {
     let now = Local::now();
     let mut lines = format!(
         "Relevant cross-agent memories (call `memory_get([id])` if needed):\n{}\n",
         generated_at_line(&now)
     );
     for h in hits {
+        // Name the source project of another project's memory so the agent can judge if it applies.
+        let origin = match (h.scope.as_str(), h.project_name.as_deref()) {
+            ("project", Some(name)) if h.project_id.as_deref() != current_project_id => {
+                format!("|from {name}")
+            }
+            _ => String::new(),
+        };
         lines.push_str(&format!(
-            "- [{}|{}] {}: {} ({}; id:{})\n",
+            "- [{}|{}{}] {}: {} ({}; id:{})\n",
             h.source_client,
             h.memory_type,
+            origin,
             h.title,
             h.summary,
             memory_when(&h.updated_at, &now, "this recall"),
@@ -1895,5 +1926,105 @@ mod tests {
             .unwrap();
         assert!(ctx.contains(&app_mem.id), "{ctx}");
         assert!(!ctx.contains(&paused_mem.id), "{ctx}");
+    }
+
+    #[test]
+    fn strip_system_reminders_keeps_only_user_words() {
+        assert_eq!(
+            strip_system_reminders(
+                "<system-reminder>\nscratch\n</system-reminder>\n\nwhy no upgrade"
+            ),
+            "\n\nwhy no upgrade"
+        );
+        assert_eq!(
+            strip_system_reminders("a<system-reminder>x</system-reminder>b"),
+            "ab"
+        );
+        assert_eq!(
+            strip_system_reminders("keep<system-reminder>unclosed"),
+            "keep"
+        );
+        assert_eq!(strip_system_reminders("plain"), "plain");
+    }
+
+    fn lightsail_memory(db: &MemoryDb, project_id: String, title: &str) -> String {
+        db.create_memory(
+            crate::models::NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(project_id),
+                session_id: None,
+                source_client: Some("antigravity".into()),
+                memory_type: "decision".into(),
+                title: title.into(),
+                summary: "Lightsail upgrade blocked by AWS support case".into(),
+                content: "Lightsail plan upgrade is blocked until the AWS case closes".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test]
+    async fn scratch_folder_recalls_other_projects_but_git_repo_and_local_only_stay_private() {
+        let (_tmp_repo, repo) = make_temp_git_repo("crypto-lab");
+        let (_tmp_secret, secret_repo) = make_temp_git_repo("secret-lab");
+        let scratch_tmp = tempdir().unwrap();
+        let scratch = scratch_tmp.path().join("scratch-2026-12-07");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+
+        let repo_proj = resolve_project(&repo);
+        let secret_proj = resolve_project(&secret_repo);
+        db.upsert_project(&repo_proj).unwrap();
+        db.upsert_project(&secret_proj).unwrap();
+        db.set_project_privacy(&secret_proj.id, "local_only")
+            .unwrap();
+        let shared = lightsail_memory(&db, repo_proj.id.clone(), "Lightsail upgrade blocked");
+        let secret = lightsail_memory(&db, secret_proj.id.clone(), "Secret Lightsail plan");
+
+        let prompt = |cwd: &Path, sid: &str| {
+            json!({
+                "cwd": cwd.to_string_lossy(),
+                "session_id": sid,
+                "prompt": "<system-reminder>\nThe user started this session without choosing a project folder, so your working directory is a scratch workspace the app created for it.\n</system-reminder>\n\nwhy can't I upgrade my lightsail server"
+            })
+        };
+
+        let out = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            prompt(&scratch, "s-scratch"),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(ctx.contains(&shared), "{ctx}");
+        assert!(ctx.contains("|from crypto-lab]"), "{ctx}");
+        assert!(!ctx.contains(&secret), "{ctx}");
+
+        let (_tmp_other, other_repo) = make_temp_git_repo("other-repo");
+        let out = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            prompt(&other_repo, "s-other"),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        assert!(!out.to_string().contains(&shared), "{out}");
     }
 }

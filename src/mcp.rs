@@ -222,7 +222,7 @@ async fn execute_tool_call(
             };
             let extra_project_ids = project_id
                 .as_deref()
-                .and_then(|pid| db.child_project_ids(pid).ok())
+                .and_then(|pid| db.recall_project_ids(pid).ok())
                 .unwrap_or_default();
             let filter = SearchFilter {
                 query,
