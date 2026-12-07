@@ -290,8 +290,11 @@ impl MemoryDb {
         let Some(mut mem) = existing else {
             return Ok(None);
         };
-        let text_changed =
-            patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
+        let text_changed = patch.title.is_some()
+            || patch.summary.is_some()
+            || patch.content.is_some()
+            || patch.files.is_some()
+            || patch.tags.is_some();
         if let Some(st) = patch.status {
             mem.status = normalize_status(Some(&st)).to_string();
         }
@@ -473,7 +476,7 @@ impl MemoryDb {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(
-            "SELECT m.id, m.project_id, m.title || '\n' || m.summary || '\n' || m.content
+            "SELECT m.id, m.project_id, m.scope, p.name, m.title, m.summary, m.content, m.tags_json, m.files_json
              FROM memories m
              LEFT JOIN memories_vec v ON v.memory_rowid = m.rowid
              LEFT JOIN memory_embeddings_meta em ON em.memory_rowid = m.rowid
@@ -487,11 +490,28 @@ impl MemoryDb {
         let rows = stmt.query_map(
             params![limit as i64, exclude_local_only as i64, active_sig],
             |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
+                let id: String = r.get(0)?;
+                let project_id: Option<String> = r.get(1)?;
+                let scope: String = r.get(2)?;
+                let project_name: Option<String> = r.get(3)?;
+                let title: String = r.get(4)?;
+                let summary: String = r.get(5)?;
+                let content: String = r.get(6)?;
+                let tags_json: String = r.get(7)?;
+                let files_json: String = r.get(8)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+                let text = crate::embed::memory_embed_text(
+                    (scope != "global")
+                        .then_some(project_name.as_deref())
+                        .flatten(),
+                    &title,
+                    &summary,
+                    &content,
+                    &tags,
+                    &files,
+                );
+                Ok((id, project_id, text))
             },
         )?;
         Ok(rows.filter_map(Result::ok).collect())

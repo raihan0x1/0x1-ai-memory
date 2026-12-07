@@ -703,7 +703,7 @@ fn load_node_vectors_locked(
     vecs
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+pub(super) fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;

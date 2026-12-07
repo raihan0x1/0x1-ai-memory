@@ -134,6 +134,8 @@ pub struct UpdateMemoryInput {
 pub struct SearchFilter {
     pub query: Option<String>,
     pub project_id: Option<String>,
+    #[serde(skip)]
+    pub extra_project_ids: Vec<String>,
     pub scope: Option<String>,
     pub memory_type: Option<String>,
     pub source_client: Option<String>,

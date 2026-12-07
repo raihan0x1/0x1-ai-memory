@@ -391,7 +391,23 @@ async fn api_create_memory(
     }
     let settings = st.db.get_settings().map_err(internal_err)?;
     let allow_ext = !st.db.is_project_local_only(input.project_id.as_deref());
-    let embed_text = format!("{}\n{}\n{}", input.title, input.summary, input.content);
+    let project_name = if input.scope.as_deref() != Some("global") {
+        input
+            .project_id
+            .as_deref()
+            .and_then(|pid| st.db.get_project(pid).ok().flatten())
+            .map(|p| p.name)
+    } else {
+        None
+    };
+    let embed_text = crate::embed::memory_embed_text(
+        project_name.as_deref(),
+        &input.title,
+        &input.summary,
+        &input.content,
+        input.tags.as_deref().unwrap_or(&[]),
+        input.files.as_deref().unwrap_or(&[]),
+    );
     let vec = st
         .embedder
         .embed_for_index(&embed_text, &settings, Some(&st.db), allow_ext)
@@ -429,13 +445,26 @@ async fn api_update_memory(
     Json(patch): Json<UpdateMemoryInput>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let settings = st.db.get_settings().map_err(internal_err)?;
-    let needs_reembed = patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
+    let needs_reembed = patch.title.is_some()
+        || patch.summary.is_some()
+        || patch.content.is_some()
+        || patch.files.is_some()
+        || patch.tags.is_some();
     let updated = st.db.update_memory(&id, patch).map_err(internal_err)?;
     match updated {
         Some(m) => {
             if needs_reembed {
                 let allow_ext = !st.db.is_project_local_only(m.project_id.as_deref());
-                let text = format!("{}\n{}\n{}", m.title, m.summary, m.content);
+                let text = crate::embed::memory_embed_text(
+                    (m.scope != "global")
+                        .then_some(m.project_name.as_deref())
+                        .flatten(),
+                    &m.title,
+                    &m.summary,
+                    &m.content,
+                    &m.tags,
+                    &m.files,
+                );
                 if let Some(vec) = st
                     .embedder
                     .embed_for_index(&text, &settings, Some(&st.db), allow_ext)

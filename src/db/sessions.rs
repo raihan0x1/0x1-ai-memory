@@ -138,6 +138,70 @@ impl MemoryDb {
         .map_err(Into::into)
     }
 
+    /// Returns active/non-paused project IDs whose root paths live under `parent_project_id`,
+    /// ignoring shallow system roots and the user's home directory.
+    pub fn child_project_ids(&self, parent_project_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, root_paths_json, privacy_mode FROM projects")?;
+        let rows: Vec<(String, Vec<String>, String)> = stmt
+            .query_map([], |r| {
+                let paths_json: String = r.get(1)?;
+                Ok((
+                    r.get::<_, String>(0)?,
+                    serde_json::from_str::<Vec<String>>(&paths_json).unwrap_or_default(),
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let home_norm = dirs::home_dir().map(|p| normalize_dir_path(&p.to_string_lossy()));
+        let Some((_, parent_paths, _)) = rows.iter().find(|(id, _, _)| id == parent_project_id)
+        else {
+            return Ok(Vec::new());
+        };
+
+        let parent_prefixes: Vec<String> = parent_paths
+            .iter()
+            .filter_map(|raw| {
+                let norm = normalize_dir_path(raw);
+                let path = std::path::Path::new(&norm);
+                let normal_count = path
+                    .components()
+                    .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                    .count();
+                if crate::project::is_degenerate_workspace_path(path)
+                    || normal_count < 2
+                    || home_norm.as_deref() == Some(norm.as_str())
+                {
+                    return None;
+                }
+                Some(format!("{norm}/"))
+            })
+            .collect();
+
+        if parent_prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let children = rows
+            .into_iter()
+            .filter(|(id, paths, privacy_mode)| {
+                id != parent_project_id
+                    && privacy_mode != "paused"
+                    && paths.iter().any(|raw| {
+                        let norm = normalize_dir_path(raw);
+                        parent_prefixes
+                            .iter()
+                            .any(|prefix| norm.starts_with(prefix))
+                    })
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+
+        Ok(children)
+    }
+
     pub fn set_project_privacy(&self, project_id: &str, mode: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let normalized = normalize_privacy_mode(mode);
@@ -764,6 +828,15 @@ pub fn summarize_raw_payload(
         truncated.push_str("...");
     }
     truncated
+}
+
+fn normalize_dir_path(raw: &str) -> String {
+    let norm = raw.trim().replace('\\', "/");
+    if norm.len() > 1 {
+        norm.trim_end_matches('/').to_string()
+    } else {
+        norm
+    }
 }
 
 pub(super) fn is_legacy_unknown_project(conn: &Connection, project_id: &str) -> bool {

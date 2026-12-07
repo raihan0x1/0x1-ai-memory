@@ -53,6 +53,41 @@ pub fn active_embedding_signature(settings: &Settings) -> Option<String> {
     }
 }
 
+/// Formats a memory's searchable fields into a single string for embedding generation.
+pub fn memory_embed_text(
+    project_name: Option<&str>,
+    title: &str,
+    summary: &str,
+    content: &str,
+    tags: &[String],
+    files: &[String],
+) -> String {
+    let proj = project_name.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = match proj {
+        Some(name) => format!("[{name}] {title}\n{summary}\n{content}"),
+        None => format!("{title}\n{summary}\n{content}"),
+    };
+    let clean_tags: Vec<&str> = tags
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_tags.is_empty() {
+        out.push_str("\ntags: ");
+        out.push_str(&clean_tags.join(", "));
+    }
+    let clean_files: Vec<&str> = files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_files.is_empty() {
+        out.push_str("\nfiles: ");
+        out.push_str(&clean_files.join(", "));
+    }
+    out
+}
+
 /// Pluggable embedder supporting lazy local ONNX (zero Python/Chroma), API embeddings, or FTS-only.
 #[derive(Clone)]
 pub struct Embedder {
@@ -616,5 +651,24 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn memory_embed_text_includes_project_tags_and_files_when_present() {
+        let full = memory_embed_text(
+            Some("app-ui"),
+            "Restricted tunnel-user",
+            "Forward port only",
+            "alice and bob connect to dev-box",
+            &["ssh".into(), "  ".into(), "dev".into()],
+            &["sshd.conf".into(), "authorized_keys".into()],
+        );
+        assert_eq!(
+            full,
+            "[app-ui] Restricted tunnel-user\nForward port only\nalice and bob connect to dev-box\ntags: ssh, dev\nfiles: sshd.conf, authorized_keys"
+        );
+
+        let minimal = memory_embed_text(Some("  "), "Title", "Summary", "Content", &[], &[]);
+        assert_eq!(minimal, "Title\nSummary\nContent");
     }
 }

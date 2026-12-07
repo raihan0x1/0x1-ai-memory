@@ -166,11 +166,16 @@ pub async fn handle_hook(
                 }
                 _ => None,
             };
+            let extra_project_ids = project_id
+                .as_deref()
+                .and_then(|pid| db.child_project_ids(pid).ok())
+                .unwrap_or_default();
             if let Ok(raw_hits) = db.search_memories_with_vector(
                 &SearchFilter {
                     query: Some(recall_query),
                     scope: project_id.is_none().then(|| "global".into()),
                     project_id,
+                    extra_project_ids,
                     explain: Some(true),
                     limit: Some(8),
                     ..Default::default()
@@ -419,15 +424,16 @@ fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<Memo
         };
         let keep = if has_vector {
             let sig = exp.model_sig.as_deref().unwrap_or("");
-            let (pure_knn_max, hybrid_knn_max) = if sig.starts_with("local_onnx:") {
-                (0.66, 0.74)
+            let (pure_knn_max, hybrid_knn_max, top_fts_knn_max) = if sig.starts_with("local_onnx:")
+            {
+                (0.66, 0.74, 0.78)
             } else {
-                (0.36, 0.42)
+                (0.36, 0.42, 0.50)
             };
-            let max_dist = if exp.fts_rank.is_some() {
-                hybrid_knn_max
-            } else {
-                pure_knn_max
+            let max_dist = match exp.fts_rank {
+                Some(1) => top_fts_knn_max,
+                Some(_) => hybrid_knn_max,
+                None => pure_knn_max,
             };
             exp.knn_distance.is_some_and(|d| d <= max_dist)
         } else {
@@ -1539,7 +1545,7 @@ mod tests {
         let pinned_json = add_mem(
             "JSON payload formatting note",
             "pinned",
-            unit_axis_with_cos(0, 1, 0.55), // dist = 0.45
+            unit_axis_with_cos(0, 1, 0.45), // dist = 0.55 > 0.50
         );
         let pinned_weak = add_mem(
             "Pipeline spacing preference",
@@ -1583,7 +1589,7 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // 2. Casual prompt with FTS keyword overlap ("json") + distant baseline vector (0.45 > 0.42) is rejected.
+        // 2. Casual prompt with FTS keyword overlap ("json") + distant baseline vector (0.55 > 0.50) is rejected.
         axis_mode.store(0, Ordering::SeqCst);
         let out_casual = handle_hook(
             "claude-code",
@@ -1746,5 +1752,148 @@ mod tests {
             .map(|h| h.id)
             .collect();
         assert_eq!(kept_fts, vec!["m_fts"]);
+
+        // API mode grants top-ranked FTS hit up to 0.50 while capping weaker FTS at 0.42 and pure KNN at 0.36.
+        let api_sig = Some("api:ads-embedding:384".to_string());
+        let api_hits = vec![
+            make_test_hit(
+                "m_api_fts1_ok",
+                "active",
+                0.10,
+                crate::models::SearchExplain {
+                    fts_rank: Some(1),
+                    knn_distance: Some(0.47),
+                    model_sig: api_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_api_fts2_bad",
+                "active",
+                0.09,
+                crate::models::SearchExplain {
+                    fts_rank: Some(2),
+                    knn_distance: Some(0.45),
+                    model_sig: api_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_api_pure_bad",
+                "active",
+                0.08,
+                crate::models::SearchExplain {
+                    knn_rank: Some(1),
+                    knn_distance: Some(0.38),
+                    model_sig: api_sig.clone(),
+                    ..Default::default()
+                },
+            ),
+            make_test_hit(
+                "m_api_pure_ok",
+                "active",
+                0.07,
+                crate::models::SearchExplain {
+                    knn_rank: Some(2),
+                    knn_distance: Some(0.34),
+                    model_sig: api_sig,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let kept_api: Vec<String> = filter_prompt_recall_hits(api_hits, true)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(kept_api, vec!["m_api_fts1_ok", "m_api_pure_ok"]);
+    }
+
+    fn make_workspace_with_children() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let app = work.join("app-ui");
+        let paused = work.join("paused-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&paused).unwrap();
+        (tmp, work, app, paused)
+    }
+
+    #[tokio::test]
+    async fn prompt_hook_recalls_child_project_memories_from_parent_workspace() {
+        let (_tmp, work_dir, app_dir, paused_dir) = make_workspace_with_children();
+        let (db, embedder, tx, distill, state) = setup_hook_env(&work_dir);
+
+        let work_proj = resolve_project(&work_dir);
+        let app_proj = resolve_project(&app_dir);
+        let paused_proj = resolve_project(&paused_dir);
+        db.upsert_project(&work_proj).unwrap();
+        db.upsert_project(&app_proj).unwrap();
+        db.upsert_project(&paused_proj).unwrap();
+        db.set_project_privacy(&paused_proj.id, "paused").unwrap();
+
+        let app_mem = db
+            .create_memory(
+                crate::models::NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some(app_proj.id),
+                    session_id: None,
+                    source_client: Some("antigravity".into()),
+                    memory_type: "architecture".into(),
+                    title: "Tunnel-user config for app-ui".into(),
+                    summary: "alice and bob connect via restricted tunnel-user on dev-box".into(),
+                    content: "Only port forwarding is permitted for alice and bob".into(),
+                    files: None,
+                    tags: None,
+                    status: Some("active".into()),
+                    supersedes_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        let paused_mem = db
+            .create_memory(
+                crate::models::NewMemoryInput {
+                    scope: Some("project".into()),
+                    project_id: Some(paused_proj.id),
+                    session_id: None,
+                    source_client: Some("codex".into()),
+                    memory_type: "architecture".into(),
+                    title: "Paused secret tunnel-user for alice".into(),
+                    summary: "Should stay excluded because child project is paused".into(),
+                    content: "Excluded tunnel-user detail for alice".into(),
+                    files: None,
+                    tags: None,
+                    status: Some("active".into()),
+                    supersedes_id: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        let out = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({
+                "cwd": work_dir.to_string_lossy(),
+                "session_id": "s-parent",
+                "prompt": "check alice tunnel-user config"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.contains(&app_mem.id), "{ctx}");
+        assert!(!ctx.contains(&paused_mem.id), "{ctx}");
     }
 }

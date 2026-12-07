@@ -264,7 +264,14 @@ async fn distill_session_pass(
                 {
                     continue;
                 }
-                let embed_input = format!("{}\n{}\n{}", item.title, item.summary, item.content);
+                let embed_input = crate::embed::memory_embed_text(
+                    (eff_scope == "project").then_some(project.name.as_str()),
+                    &item.title,
+                    &item.summary,
+                    &item.content,
+                    &item.tags,
+                    &item.files,
+                );
                 let vec = embedder
                     .embed_for_index(
                         &embed_input,

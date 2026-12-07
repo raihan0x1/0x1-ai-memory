@@ -220,9 +220,14 @@ async fn execute_tool_call(
                 }
                 _ => None,
             };
+            let extra_project_ids = project_id
+                .as_deref()
+                .and_then(|pid| db.child_project_ids(pid).ok())
+                .unwrap_or_default();
             let filter = SearchFilter {
                 query,
                 project_id,
+                extra_project_ids,
                 scope: args
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -251,14 +256,7 @@ async fn execute_tool_call(
                 let _ = db.record_memory_recalls(&ids, client_hint.unwrap_or("mcp"));
             }
             let now = Local::now();
-            let results: Vec<Value> = hits
-                .iter()
-                .map(|h| {
-                    let mut v = serde_json::to_value(h).unwrap_or_default();
-                    v["updated"] = memory_when(&h.updated_at, &now, "this search").into();
-                    v
-                })
-                .collect();
+            let results: Vec<Value> = hits.iter().map(|h| compact_search_hit(h, &now)).collect();
             json!({ "generated_at": generated_at(&now), "count": hits.len(), "results": results })
         }
         "memory_get" => {
@@ -316,15 +314,42 @@ async fn execute_tool_call(
             let project_id =
                 resolve_optional_project(db, args.get("project").and_then(|v| v.as_str()));
             let allow_ext = !db.is_project_local_only(project_id.as_deref());
-            let embed_input = format!("{title}\n{summary}\n{content}");
+            let scope = args
+                .get("scope")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let files: Option<Vec<String>> =
+                args.get("files").and_then(|v| v.as_array()).map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                });
+            let tags: Option<Vec<String>> = args.get("tags").and_then(|v| v.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                    .collect()
+            });
+            let project_name = if scope.as_deref() != Some("global") {
+                project_id
+                    .as_deref()
+                    .and_then(|pid| db.get_project(pid).ok().flatten())
+                    .map(|p| p.name)
+            } else {
+                None
+            };
+            let embed_input = crate::embed::memory_embed_text(
+                project_name.as_deref(),
+                &title,
+                &summary,
+                &content,
+                tags.as_deref().unwrap_or(&[]),
+                files.as_deref().unwrap_or(&[]),
+            );
             let vec = embedder
                 .embed_for_index(&embed_input, &settings, Some(db), allow_ext)
                 .await;
             let input = NewMemoryInput {
-                scope: args
-                    .get("scope")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned),
+                scope,
                 project_id,
                 session_id: None,
                 source_client: args
@@ -336,16 +361,8 @@ async fn execute_tool_call(
                 title,
                 summary,
                 content,
-                files: args.get("files").and_then(|v| v.as_array()).map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                        .collect()
-                }),
-                tags: args.get("tags").and_then(|v| v.as_array()).map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                        .collect()
-                }),
+                files,
+                tags,
                 status: Some("active".into()),
                 supersedes_id: args
                     .get("supersedes_id")
@@ -400,7 +417,16 @@ async fn execute_tool_call(
             if let Some(ref mem) = updated {
                 if needs_reembed {
                     let allow_ext = !db.is_project_local_only(mem.project_id.as_deref());
-                    let text = format!("{}\n{}\n{}", mem.title, mem.summary, mem.content);
+                    let text = crate::embed::memory_embed_text(
+                        (mem.scope != "global")
+                            .then_some(mem.project_name.as_deref())
+                            .flatten(),
+                        &mem.title,
+                        &mem.summary,
+                        &mem.content,
+                        &mem.tags,
+                        &mem.files,
+                    );
                     if let Some(vec) = embedder
                         .embed_for_index(&text, &settings, Some(db), allow_ext)
                         .await
@@ -421,11 +447,45 @@ async fn execute_tool_call(
         other => return Err((-32601, format!("Unknown tool: {other}"))),
     };
 
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false
     }))
+}
+
+fn compact_search_hit(h: &crate::models::MemoryHit, now: &chrono::DateTime<Local>) -> Value {
+    let summary = if h.summary.chars().count() > 180 {
+        let mut s: String = h.summary.chars().take(180).collect();
+        s.push_str("...");
+        s
+    } else {
+        h.summary.clone()
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(h.id));
+    obj.insert("title".into(), json!(h.title));
+    obj.insert("summary".into(), json!(summary));
+    obj.insert("type".into(), json!(h.memory_type));
+    obj.insert("client".into(), json!(h.source_client));
+    if let Some(ref project) = h.project_name {
+        obj.insert("project".into(), json!(project));
+    }
+    if h.scope != "project" {
+        obj.insert("scope".into(), json!(h.scope));
+    }
+    if h.status != "active" {
+        obj.insert("status".into(), json!(h.status));
+    }
+    obj.insert(
+        "updated".into(),
+        memory_when(&h.updated_at, now, "this search").into(),
+    );
+    obj.insert(
+        "score".into(),
+        json!((h.score * 10_000.0).round() / 10_000.0),
+    );
+    Value::Object(obj)
 }
 
 fn resolve_optional_project(db: &MemoryDb, raw: Option<&str>) -> Option<String> {
@@ -760,5 +820,178 @@ mod tests {
         .unwrap();
         let missing_payload = tool_payload(&missing);
         assert_eq!(missing_payload["updated"], json!(false));
+    }
+
+    fn make_mcp_workspace_tree() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let child_a = work.join("app-ui");
+        let paused_b = work.join("paused-app");
+        let other = tmp.path().join("other-repo");
+        std::fs::create_dir_all(&child_a).unwrap();
+        std::fs::create_dir_all(&paused_b).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        (tmp, work, child_a, paused_b, other)
+    }
+
+    #[tokio::test]
+    async fn mcp_memory_search_is_compact_and_expands_parent_project() {
+        let (db, _tmp, embedder, tx) = test_env();
+        let (_ws_tmp, work_dir, child_a, paused_b, other_dir) = make_mcp_workspace_tree();
+
+        let work_proj = resolve_project(&work_dir);
+        let child_proj = resolve_project(&child_a);
+        let paused_proj = resolve_project(&paused_b);
+        let other_proj = resolve_project(&other_dir);
+        for p in [&work_proj, &child_proj, &paused_proj, &other_proj] {
+            db.upsert_project(p).unwrap();
+        }
+        db.set_project_privacy(&paused_proj.id, "paused").unwrap();
+
+        for i in 0..8 {
+            let summary = if i == 0 {
+                format!("Port-forward config 0 for dev-box {}", "detail ".repeat(30))
+            } else {
+                format!("Port-forward config {i} for dev-box")
+            };
+            handle_rpc(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "memory_save",
+                        "arguments": {
+                            "title": format!("Tunnel access rule {i}"),
+                            "summary": summary,
+                            "content": format!("alice and bob tunnel access detail {i}"),
+                            "type": "architecture",
+                            "scope": "project",
+                            "project": child_a.to_string_lossy(),
+                            "tags": ["ssh", "tunnel"],
+                            "files": ["sshd.conf"],
+                            "client": "antigravity"
+                        }
+                    }
+                }),
+                &db,
+                &embedder,
+                &tx,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        db.create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(paused_proj.id),
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "architecture".into(),
+                title: "Paused tunnel access".into(),
+                summary: "Should be excluded".into(),
+                content: "tunnel access paused".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+        db.create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some(other_proj.id),
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "architecture".into(),
+                title: "Other repo tunnel access".into(),
+                summary: "Should be excluded".into(),
+                content: "tunnel access other".into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        let search = handle_rpc(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {
+                        "query": "tunnel access",
+                        "project": work_dir.to_string_lossy(),
+                        "limit": 8
+                    }
+                }
+            }),
+            &db,
+            &embedder,
+            &tx,
+            None,
+        )
+        .await
+        .unwrap();
+        let raw_text = search["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !raw_text.contains("\n  \""),
+            "expected compact single-line JSON, got: {raw_text}"
+        );
+        assert!(
+            raw_text.len() < 3600,
+            "8 hits should stay < 3600 bytes, got {} bytes",
+            raw_text.len()
+        );
+
+        let payload: Value = serde_json::from_str(raw_text).unwrap();
+        assert_eq!(payload["count"], json!(8));
+        let results = payload["results"].as_array().unwrap();
+        let first = &results[0];
+        assert_eq!(first["type"], json!("architecture"));
+        assert_eq!(first["client"], json!("antigravity"));
+        assert_eq!(first["project"], json!("app-ui"));
+        assert!(first.get("scope").is_none(), "project scope omitted");
+        assert!(first.get("status").is_none(), "active status omitted");
+        assert!(
+            first.get("tags").is_none(),
+            "tags omitted from search index"
+        );
+        assert!(
+            first.get("files").is_none(),
+            "files omitted from search index"
+        );
+        assert!(first.get("project_id").is_none());
+        assert!(first.get("session_id").is_none());
+        assert!(first.get("recall_count").is_none());
+        assert!(first.get("last_recalled_at").is_none());
+        assert!(first.get("last_recalled_clients").is_none());
+        assert!(first.get("updated_at").is_none());
+        assert!(first.get("superseded_by").is_none());
+
+        let long_item = results
+            .iter()
+            .find(|r| r["title"] == json!("Tunnel access rule 0"))
+            .expect("rule 0 present");
+        let long_sum = long_item["summary"].as_str().unwrap();
+        assert!(long_sum.ends_with("..."), "{long_sum}");
+        assert!(long_sum.chars().count() <= 183, "{long_sum}");
+
+        for item in results {
+            assert_eq!(item["project"], json!("app-ui"));
+        }
     }
 }

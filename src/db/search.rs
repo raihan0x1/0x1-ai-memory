@@ -10,7 +10,7 @@ use crate::models::*;
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 impl MemoryDb {
     /// Hybrid FTS5 (BM25) + sqlite-vec (cosine) search fused with Reciprocal Rank Fusion (RRF).
@@ -83,19 +83,23 @@ impl MemoryDb {
         query: &str,
         query_embedding: Option<(&[f32], Option<&str>)>,
     ) -> Result<Vec<GraphNodeRecord>> {
-        const RRF_K: f64 = 20.0;
+        const FTS_RRF_K: f64 = 10.0;
+        const KNN_RRF_K: f64 = 12.0;
+        const KNN_WEIGHT: f64 = 1.35;
+        const KNN_CANDIDATE_K: usize = 120;
         let include_inactive = filter.include_inactive.unwrap_or(false);
         let want_explain = filter.explain.unwrap_or(false);
         let mut rrf_scores: HashMap<i64, f64> = HashMap::new();
         let mut explain_map: HashMap<i64, SearchExplain> = HashMap::new();
+        let mut fts_rowids: Vec<i64> = Vec::new();
 
-        // 1. FTS5 BM25 pass
+        // 1. FTS5 BM25 pass (weighted across title, summary, content, tags_json, files_json)
         if let Some(fts_query) = sanitize_fts_query(query) {
             let mut stmt = conn.prepare(&format!(
                 "SELECT m.rowid FROM memories_fts
                      JOIN memories m ON m.rowid = memories_fts.rowid
                      WHERE memories_fts MATCH ?1 AND {MEMORY_FILTER_PREDICATE}
-                     ORDER BY bm25(memories_fts) LIMIT 60"
+                     ORDER BY bm25(memories_fts, 6.0, 3.0, 1.0, 3.0, 2.0) LIMIT 60"
             ))?;
             let rows = stmt
                 .query_map(
@@ -104,7 +108,8 @@ impl MemoryDb {
                 )?
                 .filter_map(Result::ok);
             for (rank, rowid) in rows.enumerate() {
-                *rrf_scores.entry(rowid).or_insert(0.0) += 1.0 / (RRF_K + (rank as f64) + 1.0);
+                *rrf_scores.entry(rowid).or_insert(0.0) += 1.0 / (FTS_RRF_K + (rank as f64) + 1.0);
+                fts_rowids.push(rowid);
                 if want_explain {
                     explain_map.entry(rowid).or_default().fts_rank = Some(rank + 1);
                 }
@@ -121,33 +126,95 @@ impl MemoryDb {
             let bytes = vec_to_le_bytes(vec);
             let mut stmt = conn.prepare(&format!(
                 "SELECT memory_rowid, distance FROM memories_vec
-                     WHERE embedding MATCH ?1 AND k = 60
+                     WHERE embedding MATCH ?1 AND k = {KNN_CANDIDATE_K}
                        AND memory_rowid IN (
                            SELECT m.rowid FROM memories m
                            JOIN memory_embeddings_meta em ON em.memory_rowid = m.rowid
-                           WHERE em.model_sig = ?10 AND {MEMORY_FILTER_PREDICATE}
+                           WHERE em.model_sig = ?11 AND {MEMORY_FILTER_PREDICATE}
                        )
                      ORDER BY distance ASC"
             ))?;
+            let mut knn_seen: HashSet<i64> = HashSet::new();
+            let mut knn_len = 0usize;
+            let mut best_dist_opt: Option<f64> = None;
             if let Ok(rows) = stmt.query_map(
                 memory_filter_params_with_sig(bytes, filter, include_inactive, &sig),
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?)),
             ) {
                 let knn_rows: Vec<(i64, f64)> = rows.filter_map(Result::ok).collect();
-                if let Some(&(_, best_dist)) = knn_rows.first()
+                knn_len = knn_rows.len();
+                best_dist_opt = knn_rows.first().map(|&(_, d)| d);
+                if let Some(best_dist) = best_dist_opt
                     && best_dist < 0.85
                 {
                     let max_dist = (best_dist + 0.22).min(0.85);
                     for (rank, (rowid, distance)) in knn_rows.into_iter().enumerate() {
                         if distance < 0.85 && distance <= max_dist {
+                            knn_seen.insert(rowid);
+                            let sim_mult = (1.0 - 0.5 * distance).clamp(0.2, 1.0);
                             *rrf_scores.entry(rowid).or_insert(0.0) +=
-                                1.05 / (RRF_K + (rank as f64) + 1.0);
+                                (KNN_WEIGHT * sim_mult) / (KNN_RRF_K + (rank as f64) + 1.0);
                             if want_explain {
                                 let exp = explain_map.entry(rowid).or_default();
                                 exp.knn_rank = Some(rank + 1);
                                 exp.knn_distance = Some(distance);
                                 exp.model_sig = Some(sig.clone());
                             }
+                        }
+                    }
+                }
+            }
+
+            // Rescore FTS candidates that fell outside KNN top-K so strong lexical hits
+            // keep their true cosine distance and avoid the top-K cliff.
+            let missing_fts: Vec<i64> = fts_rowids
+                .iter()
+                .copied()
+                .filter(|rw| !knn_seen.contains(rw))
+                .collect();
+            if !missing_fts.is_empty() {
+                let placeholders = std::iter::repeat_n("?", missing_fts.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT v.memory_rowid, v.embedding
+                     FROM memories_vec v
+                     JOIN memory_embeddings_meta em ON em.memory_rowid = v.memory_rowid
+                     WHERE em.model_sig = ?1 AND v.memory_rowid IN ({placeholders})"
+                );
+                let params_iter = std::iter::once(rusqlite::types::Value::from(sig.clone()))
+                    .chain(missing_fts.into_iter().map(rusqlite::types::Value::from));
+                if let Ok(mut rescore_stmt) = conn.prepare(&sql)
+                    && let Ok(rows) = rescore_stmt
+                        .query_map(rusqlite::params_from_iter(params_iter), |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })
+                {
+                    for (rowid, bytes) in rows.filter_map(Result::ok) {
+                        if bytes.len() != EMBEDDING_DIM * 4 {
+                            continue;
+                        }
+                        let stored: Vec<f32> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect();
+                        let distance =
+                            (1.0 - super::graph::cosine_similarity(vec, &stored)).clamp(0.0, 2.0);
+                        if want_explain {
+                            let exp = explain_map.entry(rowid).or_default();
+                            exp.knn_distance = Some(distance);
+                            exp.model_sig = Some(sig.clone());
+                        }
+                        if let Some(best_dist) = best_dist_opt
+                            && best_dist < 0.85
+                            && distance < 0.85
+                            && distance <= (best_dist + 0.22).min(0.85)
+                        {
+                            let sim_mult = (1.0 - 0.5 * distance).clamp(0.2, 1.0);
+                            *rrf_scores.entry(rowid).or_insert(0.0) +=
+                                (KNN_WEIGHT * sim_mult) / (KNN_RRF_K + (knn_len as f64) + 1.0);
                         }
                     }
                 }
@@ -174,7 +241,7 @@ impl MemoryDb {
                 })?
                 .filter_map(Result::ok);
             for (rank, rowid) in rows.enumerate() {
-                *rrf_scores.entry(rowid).or_insert(0.0) += 0.5 / (RRF_K + (rank as f64) + 1.0);
+                *rrf_scores.entry(rowid).or_insert(0.0) += 0.5 / (FTS_RRF_K + (rank as f64) + 1.0);
                 if want_explain {
                     explain_map.entry(rowid).or_default().like_rank = Some(rank + 1);
                 }
@@ -341,7 +408,14 @@ pub(super) fn count_filtered_memories_locked(
 pub(super) const MEMORY_FILTER_PREDICATE: &str = "
     m.status != 'deleted'
     AND (?2 OR m.status IN ('active', 'pinned'))
-    AND (?3 IS NULL OR m.project_id = ?3 OR m.scope = 'global')
+    AND (
+        ?3 IS NULL
+        OR m.project_id = ?3
+        OR m.scope = 'global'
+        OR (?10 IS NOT NULL AND EXISTS (
+            SELECT 1 FROM json_each(?10) WHERE value = m.project_id
+        ))
+    )
     AND (?4 IS NULL OR m.scope = ?4)
     AND (?5 IS NULL OR m.memory_type = ?5)
     AND (?6 IS NULL OR m.source_client = ?6)
@@ -366,6 +440,7 @@ struct FilterFields<'a> {
     tag: Option<&'a str>,
     file: Option<&'a str>,
     never_recalled: bool,
+    extra_projects_json: Option<String>,
 }
 
 fn normalized_filter_fields(filter: &SearchFilter) -> FilterFields<'_> {
@@ -389,6 +464,9 @@ fn normalized_filter_fields(filter: &SearchFilter) -> FilterFields<'_> {
             .map(str::trim)
             .filter(|s| !s.is_empty()),
         never_recalled: filter.sort.as_deref() == Some("never_recalled"),
+        extra_projects_json: (!filter.extra_project_ids.is_empty())
+            .then(|| serde_json::to_string(&filter.extra_project_ids).ok())
+            .flatten(),
     }
 }
 
@@ -408,6 +486,7 @@ pub(super) fn memory_filter_params<'a>(
         f.tag,
         f.file,
         f.never_recalled,
+        f.extra_projects_json,
     )
 }
 
@@ -428,6 +507,7 @@ fn memory_filter_params_with_sig<'a>(
         f.tag,
         f.file,
         f.never_recalled,
+        f.extra_projects_json,
         model_sig,
     )
 }

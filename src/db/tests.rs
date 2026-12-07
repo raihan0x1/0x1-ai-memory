@@ -1155,3 +1155,216 @@ fn find_semantic_duplicate_matches_same_scope_project_and_sig_only() {
         None
     );
 }
+
+#[test]
+fn hybrid_search_proper_noun_fts_beats_weak_knn_and_rescores_outside_top_k() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let q_sig = "api:test-embed:384";
+    let cos_vec = |cos_sim: f32, other_axis: usize| -> Vec<f32> {
+        let mut v = vec![0.0f32; EMBEDDING_DIM];
+        v[0] = cos_sim;
+        v[other_axis] = (1.0f32 - cos_sim * cos_sim).sqrt();
+        v
+    };
+    let add_mem = |title: &str, content: &str, vec: Vec<f32>| {
+        db.create_memory_with_vector(
+            NewMemoryInput {
+                scope: Some("global".into()),
+                project_id: None,
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "architecture".into(),
+                title: title.into(),
+                summary: title.into(),
+                content: content.into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            Some(&EmbeddingVector {
+                values: vec,
+                model_sig: q_sig.into(),
+            }),
+        )
+        .unwrap()
+    };
+
+    let _weak_knn = add_mem(
+        "Dashboard layout analytics note",
+        "Unrelated frontend panel config",
+        cos_vec(0.65, 1), // dist = 0.35
+    );
+    for i in 0..125 {
+        let c = 0.64 - (i as f32) * 0.0005;
+        add_mem(
+            &format!("Generic service metrics item {i}"),
+            "Background worker tuning note",
+            cos_vec(c, 2 + (i % 380)),
+        );
+    }
+    // Distant enough to fall outside KNN k=120 (rank 127), yet within max_dist (0.50 <= 0.35 + 0.22).
+    let proper_noun = add_mem(
+        "Tunnel-user restricted SSH access for alice and bob",
+        "alice and bob reach app-ui via tunnel-user on dev-box",
+        cos_vec(0.50, 383),
+    );
+
+    let q_vec = EmbeddingVector {
+        values: unit_vec(0),
+        model_sig: q_sig.into(),
+    };
+    let hits = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("alice bob".into()),
+                explain: Some(true),
+                ..Default::default()
+            },
+            Some(&q_vec),
+        )
+        .unwrap();
+    assert_eq!(hits[0].id, proper_noun.id);
+    let exp = hits[0].explain.as_ref().expect("explain present");
+    assert_eq!(exp.fts_rank, Some(1));
+    assert_eq!(exp.knn_rank, None);
+    assert!(exp.knn_distance.is_some_and(|d| (d - 0.50).abs() < 0.01));
+    assert_eq!(exp.model_sig.as_deref(), Some(q_sig));
+
+    // A tight semantic match (dist = 0.08) still outranks a pure lexical fts_rank=1 hit.
+    let tight_sem = add_mem(
+        "Unrelated wording note",
+        "Completely different topic",
+        cos_vec(0.92, 1),
+    );
+    let hits_tight = db
+        .search_memories_with_vector(
+            &SearchFilter {
+                query: Some("alice bob".into()),
+                ..Default::default()
+            },
+            Some(&q_vec),
+        )
+        .unwrap();
+    assert_eq!(hits_tight[0].id, tight_sem.id);
+}
+
+#[test]
+fn child_project_ids_expands_subdirectories_respecting_boundaries_and_privacy() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().to_string_lossy().replace('\\', "/");
+    let reg = |id: &str, name: &str, path: String| {
+        db.upsert_project(&ProjectIdentity {
+            id: id.into(),
+            name: name.into(),
+            remote_url: None,
+            root_path: path,
+            branch: None,
+        })
+        .unwrap()
+    };
+
+    let parent = reg("proj_parent", "work", format!("{base}/work"));
+    let direct = reg("proj_child1", "app-ui", format!("{base}/work/app-ui"));
+    let nested = reg("proj_child2", "worker", format!("{base}/work/team/worker"));
+    let paused = reg(
+        "proj_paused",
+        "paused-repo",
+        format!("{base}/work/paused-repo"),
+    );
+    db.set_project_privacy(&paused.id, "paused").unwrap();
+    let sibling = reg("proj_sibling", "workspace", format!("{base}/workspace"));
+    let shallow = reg("proj_shallow", "tmp", "/tmp".into());
+
+    let children = db.child_project_ids(&parent.id).unwrap();
+    assert!(children.contains(&direct.id), "{children:?}");
+    assert!(children.contains(&nested.id), "{children:?}");
+    assert!(!children.contains(&parent.id), "{children:?}");
+    assert!(!children.contains(&paused.id), "{children:?}");
+    assert!(!children.contains(&sibling.id), "{children:?}");
+    assert!(db.child_project_ids(&shallow.id).unwrap().is_empty());
+
+    if let Some(home) = dirs::home_dir() {
+        let home_proj = reg("proj_home", "home", home.to_string_lossy().into_owned());
+        assert!(db.child_project_ids(&home_proj.id).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn search_memories_with_extra_project_ids_includes_child_projects() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    for (id, name, path) in [
+        ("proj_parent", "work", "/tmp/org/work"),
+        ("proj_child", "app-ui", "/tmp/org/work/app-ui"),
+        ("proj_other", "other", "/tmp/org/other"),
+    ] {
+        db.upsert_project(&ProjectIdentity {
+            id: id.into(),
+            name: name.into(),
+            remote_url: None,
+            root_path: path.into(),
+            branch: None,
+        })
+        .unwrap();
+    }
+
+    let add = |scope: &str, pid: Option<&str>, title: &str| {
+        db.create_memory(
+            NewMemoryInput {
+                scope: Some(scope.into()),
+                project_id: pid.map(str::to_string),
+                session_id: None,
+                source_client: Some("codex".into()),
+                memory_type: "architecture".into(),
+                title: title.into(),
+                summary: title.into(),
+                content: title.into(),
+                files: None,
+                tags: None,
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+
+    let m_parent = add("project", Some("proj_parent"), "Shared tunnel token guide");
+    let m_child = add("project", Some("proj_child"), "App-UI tunnel port guide");
+    let m_other = add("project", Some("proj_other"), "Other tunnel script guide");
+    let m_global = add("global", None, "Global tunnel preference");
+
+    let expanded = db
+        .search_memories(
+            &SearchFilter {
+                query: Some("tunnel".into()),
+                project_id: Some("proj_parent".into()),
+                extra_project_ids: vec!["proj_child".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let exp_ids: Vec<&str> = expanded.iter().map(|h| h.id.as_str()).collect();
+    assert!(exp_ids.contains(&m_parent.id.as_str()), "{exp_ids:?}");
+    assert!(exp_ids.contains(&m_child.id.as_str()), "{exp_ids:?}");
+    assert!(exp_ids.contains(&m_global.id.as_str()), "{exp_ids:?}");
+    assert!(!exp_ids.contains(&m_other.id.as_str()), "{exp_ids:?}");
+
+    let strict = db
+        .search_memories(
+            &SearchFilter {
+                query: Some("tunnel".into()),
+                project_id: Some("proj_parent".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let strict_ids: Vec<&str> = strict.iter().map(|h| h.id.as_str()).collect();
+    assert!(strict_ids.contains(&m_parent.id.as_str()));
+    assert!(strict_ids.contains(&m_global.id.as_str()));
+    assert!(!strict_ids.contains(&m_child.id.as_str()));
+    assert!(!strict_ids.contains(&m_other.id.as_str()));
+}
