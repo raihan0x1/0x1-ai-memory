@@ -126,6 +126,85 @@ class SonarGuardTests(unittest.TestCase):
             errs = guard.check_launcher_and_api(root)
             self.assertEqual(len(errs), 4, errs)
 
+    def test_rust_cognitive_complexity_enforces_cap_ignores_tests_and_ratchets_legacy(self) -> None:
+        src = """
+        fn simple_ok(x: i32, flag: bool) -> i32 {
+            if flag {
+                match x {
+                    n if n > 0 && n < 10 => n,
+                    _ => 0,
+                }
+            } else if x < 0 {
+                -1
+            } else {
+                1
+            }
+        }
+
+        fn too_complex(items: &[i32]) -> i32 {
+            let mut sum = 0;
+            for x in items {
+                if *x > 0 {
+                    for y in 0..*x {
+                        if y % 2 == 0 {
+                            if sum > 10 || (y > 3 && sum < 20) {
+                                sum += y;
+                            }
+                        } else {
+                            sum -= 1;
+                        }
+                    }
+                }
+            }
+            sum
+        }
+
+        #[cfg(test)]
+        mod tests {
+            fn complex_test_helper(items: &[i32]) -> i32 {
+                let mut sum = 0;
+                for x in items {
+                    if *x > 0 {
+                        for y in 0..*x {
+                            if y % 2 == 0 && (sum > 10 || y > 3) {
+                                sum += y;
+                            }
+                        }
+                    }
+                }
+                sum
+            }
+        }
+        """
+        clean = guard.strip_rust_comments_and_strings(src)
+        self.assertEqual(
+            guard.check_rust_cognitive_complexity(pathlib.Path("tests/sample.rs"), clean),
+            [],
+        )
+
+        errs = guard.check_rust_cognitive_complexity(
+            pathlib.Path("src/sample.rs"), clean, legacy_caps={}
+        )
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("[rust:S3776]", errs[0])
+        self.assertIn("`too_complex`", errs[0])
+
+        # Ratchet allows at exact cap and rejects +1 regression
+        self.assertEqual(
+            guard.check_rust_cognitive_complexity(
+                pathlib.Path("src/sample.rs"),
+                clean,
+                legacy_caps={("src/sample.rs", "too_complex"): 18},
+            ),
+            [],
+        )
+        ratchet_fail = guard.check_rust_cognitive_complexity(
+            pathlib.Path("src/sample.rs"),
+            clean,
+            legacy_caps={("src/sample.rs", "too_complex"): 17},
+        )
+        self.assertEqual(len(ratchet_fail), 1, ratchet_fail)
+
 
 if __name__ == "__main__":
     unittest.main()

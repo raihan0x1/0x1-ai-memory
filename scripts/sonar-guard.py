@@ -30,6 +30,54 @@ BARE_ARCHIVE_SPAWN_RE = re.compile(
     r"""\bspawn(?:Sync)?\s*\(\s*['"](?:tar|unzip|powershell(?:\.exe)?)['"]"""
 )
 RAW_FETCH_RE = re.compile(r"\bfetch\s*\(")
+MAX_RUST_COGNITIVE_COMPLEXITY = 15
+CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+RUST_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+COMPLEXITY_TOKEN_RE = re.compile(r"\b(?:if|else|match|for|while|loop)\b|&&|\|\||=>|[;{}]")
+CONTROL_FLOW_TOKENS = {"if", "match", "for", "while", "loop"}
+LEGACY_COMPLEXITY_CAPS: dict[tuple[str, str], int] = {
+    ("src/backup.rs", "create_backup"): 16,
+    ("src/backup.rs", "serialize_bundle"): 16,
+    ("src/backup.rs", "parse_portable_payload"): 24,
+    ("src/config.rs", "from_map"): 17,
+    ("src/config.rs", "apply_patch"): 26,
+    ("src/connectors/claude.rs", "disconnect"): 22,
+    ("src/connectors/codex.rs", "connect"): 17,
+    ("src/connectors/codex.rs", "disconnect"): 23,
+    ("src/connectors/config_io.rs", "strip_jsonc"): 47,
+    ("src/connectors/config_io.rs", "skip_ws_and_comments"): 16,
+    ("src/connectors/config_io.rs", "remove_opencode_mcp_jsonc"): 20,
+    ("src/db/graph.rs", "memory_context"): 25,
+    ("src/db/graph.rs", "compute_edges_for_nodes_locked"): 109,
+    ("src/db/graph.rs", "compute_edges_for_focal_locked"): 53,
+    ("src/db/memories.rs", "update_memory"): 17,
+    ("src/db/memories.rs", "append_handoff_section"): 22,
+    ("src/db/memories.rs", "build_briefing_locked"): 20,
+    ("src/db/portable.rs", "export_portable_bundle_tx"): 45,
+    ("src/db/portable.rs", "run_import_tx"): 131,
+    ("src/db/search.rs", "ranked_memory_matches"): 72,
+    ("src/db/sessions.rs", "summarize_raw_payload"): 29,
+    ("src/distill.rs", "distill_session_pass"): 36,
+    ("src/distill.rs", "run_periodic_maintenance"): 18,
+    ("src/embed.rs", "embed_text"): 25,
+    ("src/hooks.rs", "handle_hook"): 93,
+    ("src/hooks.rs", "extract_cwd"): 22,
+    ("src/main.rs", "run_start"): 16,
+    ("src/main.rs", "run_serve"): 16,
+    ("src/main.rs", "bind_with_handoff"): 19,
+    ("src/main.rs", "run_setup"): 28,
+    ("src/main.rs", "run_status"): 27,
+    ("src/main.rs", "run_search"): 18,
+    ("src/main.rs", "run_sync_cmd"): 44,
+    ("src/mcp.rs", "execute_tool_call"): 27,
+    ("src/sync/mod.rs", "init_sync_with_remote"): 24,
+    ("src/sync/mod.rs", "update_sync_config_with_remote"): 21,
+    ("src/sync/mod.rs", "run_sync_inner"): 99,
+    ("src/sync/remote.rs", "ensure_git_repo_configured"): 21,
+    ("src/sync/vault.rs", "materialize_vault_sync"): 27,
+    ("src/sync/vault.rs", "read_vault_bundle_sync"): 33,
+    ("src/sync/vault.rs", "verify_vault_at_paths"): 77,
+}
 GUARD_EXTS = {".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".md", ".yml", ".yaml", ".json"}
 LOCK_NAMES = {"Cargo.lock", "pnpm-lock.yaml", "package-lock.json"}
 
@@ -370,6 +418,96 @@ def check_launcher_and_api(root: pathlib.Path | None = None) -> list[str]:
     return errors
 
 
+def mask_cfg_test_blocks(clean: str) -> str:
+    chars = list(clean)
+    for match in CFG_TEST_RE.finditer(clean):
+        brace = clean.find("{", match.end())
+        semi = clean.find(";", match.end())
+        if brace != -1 and (semi == -1 or brace < semi):
+            end = find_matching_delim(clean, brace, "{", "}")
+            for idx in range(match.start(), end + 1):
+                if chars[idx] != "\n":
+                    chars[idx] = " "
+    return "".join(chars)
+
+
+def _consume_complexity_token(
+    tok: str,
+    next_tok: str | None,
+    stack: list[int],
+    pending_nest: bool,
+    last_bool_op: str | None,
+) -> tuple[int, bool, str | None, int]:
+    if tok == "{":
+        stack.append(int(bool(stack) and pending_nest))
+        return 0, False, None, 1
+    if tok == "}":
+        if stack:
+            stack.pop()
+        return 0, False, None, 1
+    if tok in (";", "=>"):
+        return 0, False, None, 1
+    if tok == "else":
+        step = 2 if next_tok == "if" else 1
+        return 1, True, None, step
+    if tok in CONTROL_FLOW_TOKENS:
+        return 1 + sum(stack), True, None, 1
+    return int(tok != last_bool_op), pending_nest, tok, 1
+
+
+def rust_fn_cognitive_complexity(body: str) -> int:
+    """Estimate Sonar-style cognitive complexity (rust:S3776) over a Rust fn body."""
+    score = 0
+    stack: list[int] = []
+    pending_nest = False
+    last_bool_op: str | None = None
+    tokens = [m.group(0) for m in COMPLEXITY_TOKEN_RE.finditer(body)]
+    idx = 0
+    while idx < len(tokens):
+        next_tok = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        delta, pending_nest, last_bool_op, step = _consume_complexity_token(
+            tokens[idx], next_tok, stack, pending_nest, last_bool_op
+        )
+        score += delta
+        idx += step
+    return score
+
+
+def check_rust_cognitive_complexity(
+    path: pathlib.Path,
+    clean: str,
+    max_complexity: int = MAX_RUST_COGNITIVE_COMPLEXITY,
+    legacy_caps: dict[tuple[str, str], int] | None = None,
+) -> list[str]:
+    """Enforce rust:S3776 cognitive complexity <= 15 on src/ functions with legacy ratchet."""
+    if not path.as_posix().startswith("src/"):
+        return []
+    caps = LEGACY_COMPLEXITY_CAPS if legacy_caps is None else legacy_caps
+    masked = mask_cfg_test_blocks(clean)
+    errors: list[str] = []
+    pos = 0
+    while True:
+        match = RUST_FN_RE.search(masked, pos)
+        if not match:
+            break
+        brace = masked.find("{", match.end())
+        semi = masked.find(";", match.end())
+        if brace == -1 or (semi != -1 and semi < brace):
+            pos = match.end()
+            continue
+        end = find_matching_delim(masked, brace, "{", "}")
+        fn_name = match.group(1)
+        score = rust_fn_cognitive_complexity(masked[brace : end + 1])
+        cap = caps.get((path.as_posix(), fn_name), max_complexity)
+        if score > cap:
+            ln = line_number(masked, match.start())
+            errors.append(
+                f"{path}:{ln}: [rust:S3776] `{fn_name}` cognitive complexity {score} exceeds cap {cap}; extract helpers"
+            )
+        pos = end + 1
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     rust_files = sorted(
@@ -379,6 +517,7 @@ def main() -> int:
         clean = strip_rust_comments_and_strings(path.read_text(encoding="utf-8"))
         errors.extend(check_rust_permissions(path, clean))
         errors.extend(check_rust_async_blocking(path, clean))
+        errors.extend(check_rust_cognitive_complexity(path, clean))
     errors.extend(check_workflows())
     errors.extend(check_installer())
     errors.extend(check_leaked_secrets())
