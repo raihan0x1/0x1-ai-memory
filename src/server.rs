@@ -219,7 +219,9 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "service": "0x1-ai-memory",
         "version": env!("CARGO_PKG_VERSION"),
-        "port": st.port
+        "port": st.port,
+        "pid": std::process::id(),
+        "supervisor": crate::daemon::current_service_supervisor(),
     }))
 }
 
@@ -854,11 +856,14 @@ async fn api_ping_client(
 
 async fn api_daemon_info(State(st): State<AppState>) -> Json<Value> {
     let autostart = st.autostart.status();
+    let supervisor = crate::daemon::current_service_supervisor();
     Json(json!({
         "running": true,
         "pid": std::process::id(),
         "port": st.port,
         "version": env!("CARGO_PKG_VERSION"),
+        "supervised": supervisor.is_some(),
+        "supervisor": supervisor,
         "mcp_url": st.connectors.mcp_url(),
         "data_dir": st.data_dir.display().to_string(),
         "log_path": st.log_path.display().to_string(),
@@ -867,6 +872,7 @@ async fn api_daemon_info(State(st): State<AppState>) -> Json<Value> {
 }
 
 async fn api_daemon_stop(State(st): State<AppState>) -> Json<Value> {
+    tracing::info!(target: "ox1_memory::daemon", "Received /api/daemon/stop request");
     let tx = st.shutdown_tx.clone();
     tokio::spawn(async move {
         // Brief delay lets the HTTP 200 JSON response flush before tearing down listeners and SSE.

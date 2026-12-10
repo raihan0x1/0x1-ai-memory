@@ -979,6 +979,7 @@ async fn stale_daemon_health_triggers_upgrade_and_ui_cache_headers() {
     );
 
     let missing_asset = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/assets/does-not-exist.js")
@@ -988,6 +989,37 @@ async fn stale_daemon_health_triggers_upgrade_and_ui_cache_headers() {
         .await
         .unwrap();
     assert_eq!(missing_asset.status(), StatusCode::NOT_FOUND);
+
+    let health_resp = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(health_resp["ok"], true);
+    assert!(health_resp["pid"].as_u64().is_some());
+    assert!(health_resp.get("supervisor").is_some());
+
+    let daemon_resp = body_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/daemon")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(daemon_resp["running"], true);
+    assert!(daemon_resp["supervised"].is_boolean());
+    assert!(daemon_resp.get("supervisor").is_some());
 
     // Mock a stale v0.2.3 daemon exposing /health and /api/daemon/stop on an ephemeral port
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);

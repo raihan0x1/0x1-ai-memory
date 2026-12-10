@@ -35,6 +35,14 @@ echo "==> Atomically installing 0x1-memory to ${BIN_HOME} and ${BIN_LOCAL}"
 install_atomic "target/release/0x1-memory" "$BIN_HOME"
 install_atomic "target/release/0x1-memory" "$BIN_LOCAL"
 
+INSTALLED_VER="$("$BIN_HOME" --version | awk '{print $NF}')"
+if [[ -n "$INSTALLED_VER" ]]; then
+  ver_tmp="$(dirname "$BIN_HOME")/.version.ox1-tmp.$$"
+  printf '%s\n' "$INSTALLED_VER" > "$ver_tmp"
+  chmod 600 "$ver_tmp"
+  mv -f "$ver_tmp" "$(dirname "$BIN_HOME")/.version"
+fi
+
 echo "==> Starting daemon on port ${PORT}"
 "$BIN_HOME" start --port "$PORT"
 

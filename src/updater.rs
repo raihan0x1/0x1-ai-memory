@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::{Mutex, broadcast, watch};
@@ -140,6 +141,7 @@ pub struct UpdateManager {
     api_base: String,
     releases_base: String,
     runtime: Arc<Mutex<UpdateRuntimeState>>,
+    restart_for_supervisor: Arc<AtomicBool>,
 }
 
 impl UpdateManager {
@@ -196,7 +198,16 @@ impl UpdateManager {
                 target_version: None,
                 error: None,
             })),
+            restart_for_supervisor: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn should_exit_for_supervisor_restart(&self) -> bool {
+        self.restart_for_supervisor.load(Ordering::Acquire)
+    }
+
+    fn should_delegate_restart_to_supervisor(supervisor: Option<&str>) -> bool {
+        supervisor.is_some()
     }
 
     /// Distinguishes fresh installs (record current version, skip "What's new")
@@ -532,7 +543,10 @@ impl UpdateManager {
                 .await;
             tokio::time::sleep(Duration::from_millis(100)).await;
 
-            if let Err(err) = mgr.spawn_updated_daemon().await {
+            let supervised = Self::should_delegate_restart_to_supervisor(
+                crate::daemon::current_service_supervisor(),
+            );
+            if !supervised && let Err(err) = mgr.spawn_updated_daemon().await {
                 mgr.set_runtime_error(&target.version, err.to_string())
                     .await;
                 return;
@@ -540,6 +554,14 @@ impl UpdateManager {
 
             // Let HTTP/SSE responses flush cleanly before tearing down the old listener.
             tokio::time::sleep(Duration::from_millis(150)).await;
+            if supervised {
+                mgr.restart_for_supervisor.store(true, Ordering::Release);
+                tracing::info!(
+                    target: "ox1_memory::daemon",
+                    target_version = %target.version,
+                    "Self-update staged; exiting non-zero for service manager restart"
+                );
+            }
             let _ = mgr.shutdown_tx.send(true);
         });
 
@@ -1321,5 +1343,14 @@ mod tests {
         let stale = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
         db.set_meta(META_LAST_CHECKED_AT, &stale).unwrap();
         assert_eq!(mgr.next_check_delay_secs(), 60);
+
+        assert!(!mgr.should_exit_for_supervisor_restart());
+        assert!(UpdateManager::should_delegate_restart_to_supervisor(Some(
+            "launchd"
+        )));
+        assert!(UpdateManager::should_delegate_restart_to_supervisor(Some(
+            "systemd"
+        )));
+        assert!(!UpdateManager::should_delegate_restart_to_supervisor(None));
     }
 }

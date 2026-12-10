@@ -8,9 +8,9 @@ use ox1_memory::backup::{
 use ox1_memory::config::{AppPaths, DEFAULT_PORT};
 use ox1_memory::connectors::ConnectorManager;
 use ox1_memory::daemon::{
-    AutoStartManager, daemon_is_healthy, daemon_needs_upgrade, fetch_daemon_health,
-    fetch_onboarding_completed, format_pid_entry, parse_pid_entry, read_log_tail, spawn_background,
-    stop_daemon,
+    AutoStartManager, SELF_UPDATE_RESTART_EXIT_CODE, current_service_supervisor, daemon_is_healthy,
+    daemon_needs_upgrade, fetch_daemon_health, fetch_onboarding_completed, format_pid_entry,
+    parse_pid_entry, read_log_tail, spawn_background, stop_daemon,
 };
 use ox1_memory::db::MemoryDb;
 use ox1_memory::distill::spawn_distill_worker_with_shutdown;
@@ -290,7 +290,12 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(async_main(command))
+    let exit_code = rt.block_on(async_main(command))?;
+    drop(rt);
+    if exit_code != 0 {
+        std::process::exit(i32::from(exit_code));
+    }
+    Ok(())
 }
 
 /// Ultra-fast synchronous hook shim: reads stdin JSON, posts to local daemon with 1.5s timeout.
@@ -337,40 +342,40 @@ fn run_hook_fast(client: &str, event: Option<&str>, port: u16) -> Result<()> {
     Ok(())
 }
 
-async fn async_main(cmd: Commands) -> Result<()> {
+async fn async_main(cmd: Commands) -> Result<u8> {
     let paths = AppPaths::resolve()?;
     paths.ensure_dirs()?;
 
     match cmd {
-        Commands::Start { port, open } => run_start(paths, port, open).await,
-        Commands::Stop { port } => run_stop(paths, port).await,
+        Commands::Start { port, open } => run_start(paths, port, open).await?,
+        Commands::Stop { port } => run_stop(paths, port).await?,
         Commands::Restart { port, open } => {
             let _ = stop_daemon(&paths, port).await?;
-            run_start(paths, port, open).await
+            run_start(paths, port, open).await?;
         }
-        Commands::Logs { lines } => run_logs(paths, lines),
-        Commands::Autostart { action, port } => run_autostart(paths, action, port),
+        Commands::Logs { lines } => run_logs(paths, lines)?,
+        Commands::Autostart { action, port } => run_autostart(paths, action, port)?,
         Commands::Serve {
             port,
             open,
             foreground: _,
             wait_port_ms,
-        } => run_serve(paths, port, open, wait_port_ms).await,
+        } => return run_serve(paths, port, open, wait_port_ms).await,
         Commands::Setup {
             client,
             port,
             yes,
             disconnect,
-        } => run_setup(paths, &client, port, yes, disconnect),
-        Commands::Status { port, json } => run_status(paths, port, json).await,
-        Commands::McpStdio { port } => run_mcp_stdio(paths, port).await,
+        } => run_setup(paths, &client, port, yes, disconnect)?,
+        Commands::Status { port, json } => run_status(paths, port, json).await?,
+        Commands::McpStdio { port } => run_mcp_stdio(paths, port).await?,
         Commands::Search {
             query,
             limit,
             explain,
             port,
-        } => run_search(paths, &query, limit, explain, port).await,
-        Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list),
+        } => run_search(paths, &query, limit, explain, port).await?,
+        Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list)?,
         Commands::Export {
             output,
             format,
@@ -386,22 +391,23 @@ async fn async_main(cmd: Commands) -> Result<()> {
             no_recall_stats,
             include_tombstones,
             include_local_only,
-        ),
+        )?,
         Commands::Import {
             path,
             dry_run,
             remap_project,
             no_backup,
-        } => run_import(paths, path, dry_run, remap_project, no_backup),
+        } => run_import(paths, path, dry_run, remap_project, no_backup)?,
         Commands::Sync {
             action,
             pull,
             push,
             dry_run,
             remap_project,
-        } => run_sync_cmd(paths, action, pull, push, dry_run, remap_project).await,
+        } => run_sync_cmd(paths, action, pull, push, dry_run, remap_project).await?,
         Commands::Hook { .. } => unreachable!(),
     }
+    Ok(0)
 }
 
 fn web_ui_url(base_url: &str, onboarding_done: bool) -> String {
@@ -415,11 +421,22 @@ fn web_ui_url(base_url: &str, onboarding_done: bool) -> String {
 async fn run_start(paths: AppPaths, port: u16, open_browser: bool) -> Result<()> {
     let base_url = format!("http://127.0.0.1:{port}");
     let current_ver = env!("CARGO_PKG_VERSION");
+    let home = dirs::home_dir().context("Home directory unavailable")?;
+    let bin_path =
+        std::env::current_exe().context("Could not resolve 0x1-memory executable path")?;
+    let autostart =
+        AutoStartManager::for_current_os(home, bin_path.clone(), paths.log_path.clone(), port);
+
     if let Some(health) = fetch_daemon_health(port).await {
         if !daemon_needs_upgrade(health.version.as_deref(), current_ver) {
             let onboarding_done = fetch_onboarding_completed(port).await.unwrap_or(true);
             let open_url = web_ui_url(&base_url, onboarding_done);
             println!("0x1-ai-memory Daemon v{current_ver} is already running on {base_url}");
+            if autostart.status().enabled && health.supervisor.is_none() {
+                println!(
+                    "  Note   : Daemon is running unmanaged (not via launchd/systemd). Run `0x1-memory restart` to hand off supervision."
+                );
+            }
             println!("  Web UI : {open_url}");
             if open_browser {
                 open_in_browser(&open_url);
@@ -436,13 +453,18 @@ async fn run_start(paths: AppPaths, port: u16, open_browser: bool) -> Result<()>
         }
     }
 
-    let bin_path =
-        std::env::current_exe().context("Could not resolve 0x1-memory executable path")?;
-    let pid = spawn_background(&paths, &bin_path, port).await?;
+    let (pid, supervisor) = match autostart.try_start_managed(&paths).await? {
+        Some((pid, sup)) => (pid, Some(sup)),
+        None => (spawn_background(&paths, &bin_path, port).await?, None),
+    };
     let onboarding_done = fetch_onboarding_completed(port).await.unwrap_or(false);
     let open_url = web_ui_url(&base_url, onboarding_done);
 
-    println!("0x1-ai-memory Daemon running in background (pid {pid})");
+    if let Some(sup) = supervisor {
+        println!("0x1-ai-memory Daemon running via {sup} (pid {pid})");
+    } else {
+        println!("0x1-ai-memory Daemon running in background (pid {pid})");
+    }
     println!("  Web UI : {open_url}");
     println!("  MCP    : {base_url}/mcp");
     println!("  DB     : {}", paths.db_path.display());
@@ -504,11 +526,11 @@ async fn run_serve(
     port: u16,
     open_browser: bool,
     wait_port_ms: u64,
-) -> Result<()> {
+) -> Result<u8> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ox1_memory=info,tower_http=warn".into()),
+                .unwrap_or_else(|_| "ox1_memory=info,0x1_memory=info,tower_http=warn".into()),
         )
         .init();
 
@@ -582,11 +604,21 @@ async fn run_serve(
     let listener =
         bind_with_handoff(addr, port, &base_url, open_browser, &open_url, wait_port_ms).await?;
     let Some(listener) = listener else {
-        return Ok(());
+        return Ok(0);
     };
     let my_pid = std::process::id();
     let _ = tokio::fs::write(&paths.pid_path, format_pid_entry(my_pid, port)).await;
-    updater.spawn_background_checker(shutdown_tx.subscribe());
+    updater
+        .clone()
+        .spawn_background_checker(shutdown_tx.subscribe());
+    tracing::info!(
+        target: "ox1_memory::daemon",
+        pid = my_pid,
+        port,
+        version = env!("CARGO_PKG_VERSION"),
+        supervisor = current_service_supervisor().unwrap_or("none"),
+        "Daemon started"
+    );
 
     println!("0x1-ai-memory Daemon listening on {base_url}");
     println!("  Web UI : {open_url}");
@@ -597,10 +629,19 @@ async fn run_serve(
         open_in_browser(&open_url);
     }
 
+    let shutdown_signal = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let sig_tx = shutdown_tx.clone();
+    let sig_code = shutdown_signal.clone();
     tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("Shutting down 0x1-ai-memory cleanly...");
+        let sig_name = wait_for_shutdown_signal().await;
+        let code = if sig_name == "SIGTERM" { 1 } else { 2 };
+        sig_code.store(code, std::sync::atomic::Ordering::Release);
+        tracing::info!(
+            target: "ox1_memory::daemon",
+            pid = my_pid,
+            signal = sig_name,
+            "Shutting down 0x1-ai-memory cleanly..."
+        );
         let _ = sig_tx.send(true);
     });
 
@@ -622,7 +663,31 @@ async fn run_serve(
     {
         let _ = tokio::fs::remove_file(&paths.pid_path).await;
     }
-    Ok(())
+
+    let supervisor_restart = updater.should_exit_for_supervisor_restart();
+    let reason = if supervisor_restart {
+        "self_update_restart"
+    } else {
+        match shutdown_signal.load(std::sync::atomic::Ordering::Acquire) {
+            1 => "SIGTERM",
+            2 => "SIGINT",
+            _ => "api_or_update",
+        }
+    };
+    let exit_code = if supervisor_restart {
+        SELF_UPDATE_RESTART_EXIT_CODE
+    } else {
+        0
+    };
+    tracing::info!(
+        target: "ox1_memory::daemon",
+        pid = my_pid,
+        port,
+        reason,
+        exit_code,
+        "Daemon stopped"
+    );
+    Ok(exit_code)
 }
 
 async fn bind_with_handoff(
@@ -667,25 +732,26 @@ async fn bind_with_handoff(
     }
 }
 
-async fn wait_for_shutdown_signal() {
+async fn wait_for_shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = tokio::signal::ctrl_c() => "SIGINT",
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            } => "SIGTERM",
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
     }
 }
 
@@ -789,6 +855,30 @@ fn run_setup(
     Ok(())
 }
 
+fn format_daemon_status_label(
+    health: Option<&ox1_memory::daemon::DaemonHealth>,
+    current_ver: &str,
+    outdated: bool,
+    autostart_enabled: bool,
+) -> String {
+    let Some(h) = health else {
+        return "STOPPED".to_string();
+    };
+    if outdated {
+        let old = h.version.as_deref().unwrap_or("unknown");
+        return format!(
+            "RUNNING v{old} [OUTDATED: binary is v{current_ver} — run `0x1-memory restart`]"
+        );
+    }
+    let ver = h.version.as_deref().unwrap_or(current_ver);
+    let sup_note = match h.supervisor.as_deref() {
+        Some(sup) => format!("supervised by {sup}"),
+        None if autostart_enabled => "unmanaged — run `0x1-memory restart` to hand off".to_string(),
+        None => "unmanaged".to_string(),
+    };
+    format!("RUNNING v{ver} ({sup_note})")
+}
+
 async fn run_status(paths: AppPaths, port: u16, json_out: bool) -> Result<()> {
     let db = MemoryDb::open(&paths.db_path)?;
     let settings = db.get_settings()?;
@@ -819,6 +909,8 @@ async fn run_status(paths: AppPaths, port: u16, json_out: bool) -> Result<()> {
                 "running": health.is_some(),
                 "port": port,
                 "version": health.as_ref().and_then(|h| h.version.clone()),
+                "pid": health.as_ref().and_then(|h| h.pid),
+                "supervisor": health.as_ref().and_then(|h| h.supervisor.clone()),
                 "binary_version": current_ver,
                 "outdated": outdated,
             },
@@ -831,16 +923,8 @@ async fn run_status(paths: AppPaths, port: u16, json_out: bool) -> Result<()> {
         return Ok(());
     }
 
-    let daemon_label = match health {
-        Some(ref h) if outdated => {
-            let old = h.version.as_deref().unwrap_or("unknown");
-            format!(
-                "RUNNING v{old} [OUTDATED: binary is v{current_ver} — run `0x1-memory restart`]"
-            )
-        }
-        Some(ref h) => format!("RUNNING v{}", h.version.as_deref().unwrap_or(current_ver)),
-        None => "STOPPED".to_string(),
-    };
+    let daemon_label =
+        format_daemon_status_label(health.as_ref(), current_ver, outdated, autostart.enabled);
 
     println!("Daemon     : {daemon_label} (http://127.0.0.1:{port})");
     println!(
