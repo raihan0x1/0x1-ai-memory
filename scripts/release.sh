@@ -237,7 +237,7 @@ if [[ "$SKIP_CHECKS" -eq 0 ]]; then
     if [[ "${STAMP_TREE:-}" == "$HEAD_TREE" ]] && [[ -n "${STAMP_TS:-}" ]] && (( NOW_TS - STAMP_TS <= 900 )); then
       if [[ "${STAMP_MODE:-}" == "full" ]]; then
         REUSE_CHECK=1
-      elif [[ "${STAMP_MODE:-}" == "skip-ui" ]] && ! git diff --name-only "origin/${BRANCH}..HEAD" 2>/dev/null | grep -qE '^(ui|npm)/'; then
+      elif [[ "${STAMP_MODE:-}" == "skip-ui" ]] && ! grep -qE '^(ui|npm)/' < <(git diff --name-only "origin/${BRANCH}..HEAD" 2>/dev/null); then
         REUSE_CHECK=1
       fi
     fi

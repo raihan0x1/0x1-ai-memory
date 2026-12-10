@@ -48,18 +48,30 @@ echo "==> Starting daemon on port ${PORT}"
 
 echo "==> Verifying http://127.0.0.1:${PORT}/health"
 python3 - "$PORT" <<'PY'
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 
 port = sys.argv[1]
 url = f"http://127.0.0.1:{port}/health"
+plist_path = os.path.expanduser("~/Library/LaunchAgents/com.0x1.memory.plist")
+expect_launchd = (
+    sys.platform == "darwin"
+    and os.path.exists(plist_path)
+    and f"<string>{port}</string>" in open(plist_path, encoding="utf-8").read()
+)
 last_err = None
 for _ in range(15):
     try:
         with urllib.request.urlopen(url, timeout=2) as r:
             body = json.loads(r.read().decode())
             if body.get("ok"):
+                if expect_launchd and body.get("supervisor") != "launchd":
+                    raise SystemExit(
+                        f"Daemon responded OK but is unmanaged (expected supervisor='launchd'): {body}"
+                    )
                 print("Health OK:", body)
                 raise SystemExit(0)
+    except SystemExit:
+        raise
     except Exception as exc:
         last_err = exc
         time.sleep(0.2)

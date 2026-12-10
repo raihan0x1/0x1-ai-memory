@@ -4459,3 +4459,87 @@ async fn static_ui_fallback_returns_404_for_oauth_discovery_and_unknown_routes()
         .unwrap();
     assert_eq!(mcp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_binary_logs_startup_and_sigterm_shutdown() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let tmp = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_0x1-memory"))
+        .args(["serve", "--foreground", "--port", &port.to_string()])
+        .env("HOME", tmp.path())
+        .env("OX1_MEMORY_DISABLE_ONNX", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("0x1-memory binary should spawn");
+    let pid = child.id().expect("spawned daemon should have pid");
+
+    let mut healthy = false;
+    for _ in 0..50 {
+        if ox1_memory::daemon::fetch_daemon_health(port)
+            .await
+            .is_some()
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(healthy, "daemon should become healthy on port {port}");
+
+    let pid_path = tmp.path().join(".0x1-memory/daemon.pid");
+    assert!(
+        tokio::fs::try_exists(&pid_path).await.unwrap_or(false),
+        "daemon.pid should exist while running"
+    );
+
+    let kill_status = tokio::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .expect("kill -TERM should execute");
+    assert!(kill_status.success(), "kill -TERM should succeed");
+
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("daemon should exit within 5s after SIGTERM")
+        .expect("wait_with_output should succeed");
+    assert!(
+        output.status.success(),
+        "daemon should exit cleanly with code 0 on SIGTERM, got {}",
+        output.status
+    );
+    assert!(
+        !tokio::fs::try_exists(&pid_path).await.unwrap_or(false),
+        "daemon.pid should be cleaned up on SIGTERM"
+    );
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("Daemon started"),
+        "expected startup log in output:\n{combined}"
+    );
+    assert!(
+        combined.contains("Daemon stopped"),
+        "expected shutdown log in output:\n{combined}"
+    );
+    assert!(
+        combined.contains("Daemon stopped")
+            && combined.contains("reason")
+            && combined.contains("\"SIGTERM\""),
+        "expected SIGTERM shutdown reason in output:\n{combined}"
+    );
+}

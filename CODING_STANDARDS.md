@@ -32,3 +32,9 @@ The daemon binds exclusively to `127.0.0.1`. Keep both CORS origin filtering and
 
 - Every data panel handles all 4 states cleanly: `loading`, `empty`, `error`, and `full`.
 - Parse backend timestamps as explicit UTC (`Z` suffix) before local formatting.
+
+## 6. Daemon lifecycle & atomic binary replacement (`src/daemon.rs`, `src/updater.rs`, `scripts/`)
+
+- Delegate `start`, `restart`, and local installs to the active OS service manager (`launchd` / `systemd --user`) whenever **Auto-Start** is enabled on the target port, rather than spawning inside the caller GUI app coalition.
+- Under `launchd` / `systemd`, self-update must exit with `SELF_UPDATE_RESTART_EXIT_CODE` (`75`) instead of spawning a child process, and `AutoStartManager::disable()` must skip `bootout` when invoked inside the supervised Daemon itself.
+- Replace installed binaries atomically via a same-directory temp file and `rename` / `mv -f` (never overwrite Mach-O executables in-place with `cp`).

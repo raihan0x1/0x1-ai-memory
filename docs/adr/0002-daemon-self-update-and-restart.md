@@ -1,5 +1,7 @@
 # Daemon-owned self-update with pre-swap verification and graceful port handoff
 
+> **Amended by [ADR 0004](0004-service-manager-supervision-and-restart-handoff.md):** When running under `launchd` or `systemd --user`, the **Daemon** exits with code `75` (`SELF_UPDATE_RESTART_EXIT_CODE`) so the supervisor restarts the swapped binary cleanly rather than spawning a child inside the dying service cgroup/job.
+
 We implement 1-click updates from the Web UI inside the **Daemon** itself: downloading the matching GitHub Release archive, verifying `SHA256SUMS.txt` and a `<temp_bin> --version` smoke check, swapping the binary in place, and handing off the active `--port` to the new **Daemon** process while caching release notes in SQLite for post-restart "What's new" display.
 
 ## Considered Options

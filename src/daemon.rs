@@ -1,4 +1,5 @@
 #![deny(clippy::string_slice)]
+#![deny(clippy::cognitive_complexity)]
 
 use crate::config::{AppPaths, DEFAULT_PORT, write_atomic_file};
 use anyhow::{Context, Result, bail};
@@ -863,6 +864,16 @@ pub async fn spawn_background(paths: &AppPaths, bin_path: &Path, port: u16) -> R
     );
 }
 
+async fn wait_until_stopped(port: u16, attempts: usize) -> bool {
+    for _ in 0..attempts {
+        if !daemon_is_healthy(port).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Stops a running Daemon cleanly via HTTP `/api/daemon/stop`, falling back to PID termination.
 /// Returns `Ok(true)` if a running Daemon was stopped, `Ok(false)` if none was running.
 pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
@@ -880,12 +891,9 @@ pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
                 .send()
                 .await;
         }
-        for _ in 0..30 {
-            if !daemon_is_healthy(port).await {
-                let _ = tokio::fs::remove_file(&paths.pid_path).await;
-                return Ok(true);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if wait_until_stopped(port, 30).await {
+            let _ = tokio::fs::remove_file(&paths.pid_path).await;
+            return Ok(true);
         }
     }
 
@@ -895,12 +903,7 @@ pub async fn stop_daemon(paths: &AppPaths, port: u16) -> Result<bool> {
     {
         if is_ox1_memory_pid(pid).await && signal_pid_terminate(pid) {
             stopped_any = true;
-            for _ in 0..20 {
-                if !daemon_is_healthy(port).await {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            let _ = wait_until_stopped(port, 20).await;
         }
         let _ = tokio::fs::remove_file(&paths.pid_path).await;
     }

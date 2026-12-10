@@ -1,5 +1,7 @@
 # Self-daemonizing background Daemon on port 10101
 
+> **Amended by [ADR 0004](0004-service-manager-supervision-and-restart-handoff.md):** When opt-in OS **Auto-Start** (`launchd` / `systemd --user`) is enabled on the target port, `0x1-memory start` delegates to the service manager rather than `setpgid(0, 0)` spawning inside the caller's macOS App Coalition.
+
 We changed the default Daemon port from `41777` to `10101` (the valid 16-bit TCP form of `010101`) and made the default `0x1-memory` / `npx 0x1-ai-memory` invocation self-daemonize in the background before opening the Web UI.
 
 ## Considered Options

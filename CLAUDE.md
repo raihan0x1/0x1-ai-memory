@@ -7,6 +7,7 @@ Single Rust binary (`0x1-memory`) with an embedded React/Vite Web UI (`ui/dist/`
 - **Release**: Run `./scripts/release.sh` to run `check.sh` (or reuse a clean recent tree check), push `main` and wait for SonarCloud Quality Gate before bumping version, tagging `vX.Y.Z`, and pushing to trigger GitHub Release (which also gates publish on `sonar-gate`). Run `./scripts/install-local.sh` afterward to build UI + release binary, atomically install locally, and restart `:10101`.
 - **Pointers**:
   - Changing client hooks or MCP configs → read `docs/research/client-integrations.md` (Codex `timeoutSec`/no-`systemMessage`, Antigravity `injectSteps`/`PreInvocation` dedup, why Antigravity inside T3 Code is not captured).
+  - Changing daemon lifecycle, Auto-Start, or self-update → read `docs/adr/0004-service-manager-supervision-and-restart-handoff.md`.
   - Changing schema, distillation, budget caps, or privacy → read `docs/ARCHITECTURE.md`.
   - Reviewing diffs or PRs → read `CODING_STANDARDS.md`.
 

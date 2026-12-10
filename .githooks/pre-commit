@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if git diff --cached --name-only | grep -qE '^(ui|npm)/'; then
+if grep -qE '^(ui|npm)/' < <(git diff --cached --name-only); then
   ./scripts/check.sh
 else
   ./scripts/check.sh --skip-ui
