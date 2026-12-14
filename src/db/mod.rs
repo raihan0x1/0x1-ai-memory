@@ -1,3 +1,4 @@
+mod client_usage;
 mod graph;
 mod memories;
 mod portable;
@@ -276,6 +277,63 @@ impl MemoryDb {
             )?;
         }
         ensure_column_locked(&conn, "sessions", "host", "host TEXT")?;
+        for (col, ddl) in [
+            (
+                "call1_input_tokens",
+                "call1_input_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "session_input_tokens",
+                "session_input_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "session_output_tokens",
+                "session_output_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "session_cache_read_tokens",
+                "session_cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "session_cache_creation_tokens",
+                "session_cache_creation_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "session_reported_cost_usd",
+                "session_reported_cost_usd REAL",
+            ),
+            (
+                "session_turns_counted",
+                "session_turns_counted INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "cache_drop_count",
+                "cache_drop_count INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "model_switch_count",
+                "model_switch_count INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("last_model", "last_model TEXT"),
+            (
+                "transcript_offset",
+                "transcript_offset INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "recall_footprint_bytes",
+                "recall_footprint_bytes INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "recall_footprint_tokens",
+                "recall_footprint_tokens INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "recall_skipped_count",
+                "recall_skipped_count INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            ensure_column_locked(&conn, "sessions", col, ddl)?;
+        }
         ensure_column_locked(&conn, "memories", "deleted_at", "deleted_at TEXT")?;
         ensure_column_locked(
             &conn,

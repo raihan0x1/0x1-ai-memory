@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod client_usage;
 pub mod clock;
 pub mod config;
 pub mod connectors;
@@ -11,6 +12,7 @@ pub mod llm;
 pub mod mcp;
 pub mod models;
 pub mod project;
+pub mod recall_gate;
 pub mod scrub;
 pub mod server;
 pub mod sync;

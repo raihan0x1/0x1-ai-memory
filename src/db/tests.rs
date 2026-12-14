@@ -1543,6 +1543,7 @@ fn usage_ledger_tracks_cache_tokens_and_unpriced_calls() {
     assert_eq!(summary.today_cache_read_tokens, 750);
     assert_eq!(summary.today_cache_creation_tokens, 50);
     assert_eq!(summary.all_time_cache_read_tokens, 750);
+    assert_eq!(summary.all_time_cache_creation_tokens, 50);
     assert_eq!(summary.today_unpriced_calls, 1);
 
     let entries = db.recent_usage(10).unwrap();

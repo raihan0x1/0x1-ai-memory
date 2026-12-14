@@ -151,6 +151,8 @@ pub struct SearchFilter {
     pub offset: Option<usize>,
 }
 
+pub const HEAVY_CALL1_TOKENS: i64 = 25_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -166,6 +168,34 @@ pub struct SessionSummary {
     pub status: String,
     pub pending_events: i64,
     pub memory_count: i64,
+    #[serde(default)]
+    pub call1_input_tokens: i64,
+    #[serde(default)]
+    pub heavy_call1: bool,
+    #[serde(default)]
+    pub session_input_tokens: i64,
+    #[serde(default)]
+    pub session_output_tokens: i64,
+    #[serde(default)]
+    pub session_cache_read_tokens: i64,
+    #[serde(default)]
+    pub session_cache_creation_tokens: i64,
+    #[serde(default)]
+    pub session_reported_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub session_turns_counted: i64,
+    #[serde(default)]
+    pub cache_drop_count: i64,
+    #[serde(default)]
+    pub model_switch_count: i64,
+    #[serde(default)]
+    pub last_model: Option<String>,
+    #[serde(default)]
+    pub recall_footprint_bytes: i64,
+    #[serde(default)]
+    pub recall_footprint_tokens: i64,
+    #[serde(default)]
+    pub recall_skipped_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +336,24 @@ pub struct OperationUsageStat {
     pub cost_usd: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClientUsageStat {
+    pub client: String,
+    pub sessions: i64,
+    pub turns: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub heavy_call1_sessions: i64,
+    pub cache_drop_count: i64,
+    pub model_switch_count: i64,
+    pub reported_cost_usd: Option<f64>,
+    pub recall_footprint_bytes: i64,
+    pub recall_footprint_tokens: i64,
+    pub recall_skipped_count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub today_input_tokens: i64,
@@ -333,6 +381,8 @@ pub struct UsageSummary {
     #[serde(default)]
     pub all_time_cache_read_tokens: i64,
     #[serde(default)]
+    pub all_time_cache_creation_tokens: i64,
+    #[serde(default)]
     pub all_time_total_tokens: i64,
     #[serde(default)]
     pub all_time_cost_usd: f64,
@@ -353,6 +403,8 @@ pub struct UsageSummary {
     pub embeddings_by_sig: Vec<EmbeddingSigStat>,
     #[serde(default)]
     pub today_usage_by_op: Vec<OperationUsageStat>,
+    #[serde(default)]
+    pub client_usage_by_client: Vec<ClientUsageStat>,
     pub daily_token_cap: i64,
     pub daily_cost_cap_usd: f64,
     pub budget_exhausted: bool,

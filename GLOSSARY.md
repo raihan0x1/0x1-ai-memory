@@ -56,3 +56,15 @@ _Avoid_: Continuation, context transfer, resume
 One instance of the Daemon placing a stored memory into an agent's context, either as part of a Briefing or in response to a prompt.
 _Avoid_: Injection, retrieval, hit
 
+**Recall Footprint**:
+The size (bytes and estimated tokens) the Daemon itself adds to a Client's context through a Briefing or prompt Recall.
+_Avoid_: Injection overhead, prompt bloat, context tax
+
+**Daemon Usage**:
+Tokens, cache hits, and cost consumed by the Daemon's own Distillation and embedding LLM calls.
+_Avoid_: Session cost, client spend, overall usage
+
+**Client Session Usage**:
+Tokens, cache hit rate, Call-1 size, and cache-drop signals captured passively from a Client's own coding session.
+_Avoid_: Daemon usage, billing, host telemetry
+

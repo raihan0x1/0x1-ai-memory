@@ -245,14 +245,59 @@ const ox1MemoryPlugin = async (ctx) => {{
   const sessionState = new Map();
   const messageRoles = new Map();
   const lastAssistant = new Map();
+  let partSeq = 0;
 
   const getState = (sid) => {{
     let st = sessionState.get(sid);
     if (!st) {{
-      st = {{}};
+      st = {{ pendingUsage: new Map(), flushedUsage: new Set() }};
       setBounded(sessionState, sid, st, 64);
     }}
     return st;
+  }};
+
+  const recordAssistantUsage = (info) => {{
+    if (!info || info.role !== "assistant" || !info.tokens || !info.id) return;
+    const sid = info.sessionID;
+    if (!sid) return;
+    const st = getState(sid);
+    if (st.flushedUsage.has(info.id)) return;
+    const t = info.tokens;
+    const input = Number(t.input ?? 0) || 0;
+    const output = Number(t.output ?? 0) || 0;
+    const reasoning = Number(t.reasoning ?? 0) || 0;
+    const cacheRead = Number(t.cache?.read ?? 0) || 0;
+    const cacheWrite = Number(t.cache?.write ?? 0) || 0;
+    if (input <= 0 && output <= 0 && reasoning <= 0 && cacheRead <= 0 && cacheWrite <= 0) return;
+    const entry = {{
+      input_tokens: input,
+      output_tokens: output,
+      reasoning_tokens: reasoning,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: cacheWrite,
+    }};
+    if (typeof info.cost === "number" && Number.isFinite(info.cost) && info.cost >= 0) {{
+      entry.cost_usd = info.cost;
+    }}
+    if (typeof info.modelID === "string" && info.modelID.trim()) {{
+      entry.model = info.modelID.trim();
+    }}
+    setBounded(st.pendingUsage, info.id, entry, 64);
+  }};
+
+  const drainUsageTurns = (st) => {{
+    if (!st?.pendingUsage || st.pendingUsage.size === 0) return [];
+    const out = [];
+    for (const [msgId, entry] of st.pendingUsage.entries()) {{
+      out.push(entry);
+      if (st.flushedUsage.size >= 128) {{
+        const oldest = st.flushedUsage.values().next().value;
+        if (oldest !== undefined) st.flushedUsage.delete(oldest);
+      }}
+      st.flushedUsage.add(msgId);
+    }}
+    st.pendingUsage.clear();
+    return out;
   }};
 
   const basePayload = (eventName, sessionID, extra = {{}}) => {{
@@ -290,18 +335,31 @@ const ox1MemoryPlugin = async (ctx) => {{
       const prompt = extractTextParts(output?.parts);
       if (!prompt) return;
       const data = await postHook(basePayload("UserPromptSubmit", sid, {{ prompt }}));
-      st.recall = typeof data?.additionalContext === "string" && data.additionalContext.trim()
-        ? data.additionalContext.trim()
-        : undefined;
+      const recall =
+        typeof data?.additionalContext === "string" && data.additionalContext.trim()
+          ? data.additionalContext.trim()
+          : "";
+      // Attach per-turn recall as a synthetic tail part on the user message so
+      // output.system stays immutable across turns and preserves prompt caches.
+      if (recall && Array.isArray(output?.parts)) {{
+        const messageID =
+          output?.message?.id || input?.messageID || output.parts[0]?.messageID || "";
+        output.parts.push({{
+          id: `prt_ox1_${{Date.now().toString(36)}}_${{++partSeq}}`,
+          sessionID: sid,
+          messageID,
+          type: "text",
+          text: recall,
+          synthetic: true,
+        }});
+      }}
     }},
 
     "experimental.chat.system.transform": async (input, output) => {{
       const sid = input?.sessionID;
       if (!sid || !Array.isArray(output?.system)) return;
-      const st = getState(sid);
       const briefing = await ensureSessionStart(sid);
       if (briefing) output.system.push(briefing);
-      if (st.recall) output.system.push(st.recall);
     }},
 
     "tool.execute.after": async (input, output) => {{
@@ -334,6 +392,7 @@ const ox1MemoryPlugin = async (ctx) => {{
       if (event.type === "message.updated") {{
         const info = event.properties?.info;
         setBounded(messageRoles, info?.id, info?.role, 128);
+        recordAssistantUsage(info);
         return;
       }}
       if (event.type === "message.part.updated") {{
@@ -373,19 +432,20 @@ const ox1MemoryPlugin = async (ctx) => {{
         st.idleSentForTurn = true;
         const text = lastAssistant.get(sid);
         if (text) lastAssistant.delete(sid);
-        await postHook(
-          basePayload(
-            "Stop",
-            sid,
-            text ? {{ last_assistant_message: text }} : {{}}
-          )
-        );
+        const usageTurns = drainUsageTurns(st);
+        const extra = {{}};
+        if (text) extra.last_assistant_message = text;
+        if (usageTurns.length > 0) extra.ox1_usage_turns = usageTurns;
+        await postHook(basePayload("Stop", sid, extra));
         return;
       }}
       if (event.type === "session.deleted") {{
         const sid = event.properties?.info?.id ?? event.properties?.sessionID;
         if (!sid) return;
-        await postHook(basePayload("SessionEnd", sid));
+        const st = sessionState.get(sid);
+        const usageTurns = drainUsageTurns(st);
+        const extra = usageTurns.length > 0 ? {{ ox1_usage_turns: usageTurns }} : {{}};
+        await postHook(basePayload("SessionEnd", sid, extra));
         sessionState.delete(sid);
         lastAssistant.delete(sid);
       }}

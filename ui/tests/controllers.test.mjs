@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  cacheHitPercent,
+  formatCacheTokens,
+  formatClientHealthMeta,
+  formatCompactTokens,
+  formatRecallFootprint,
+  sessionAnomalyBadges,
+  sessionCacheHitPercent,
+} from '../src/controllers/clientUsageModel.ts';
+import {
   applyProviderPreset,
   computeEnginePatch,
   effectiveBaseUrl,
@@ -243,4 +252,86 @@ test('effectiveEmbeddingBaseUrl & computeEnginePatch keep custom embedding endpo
   assert.equal(patchRes.patch.embedding_base_url, 'https://embed.example/v1');
   assert.equal(patchRes.patch.embedding_api_key, 'emb-key-test');
   assert.equal(patchRes.patch.api_key, undefined);
+});
+
+test('cacheHitPercent & formatCacheTokens handle inclusive and Anthropic-exclusive counts', () => {
+  assert.equal(cacheHitPercent(1000, 0, 0), null);
+  assert.equal(cacheHitPercent(1000, 220, 0), 22);
+  assert.equal(cacheHitPercent(100, 900, 100), 82);
+  assert.equal(formatCacheTokens(1000, 0, 0), '');
+  assert.equal(formatCacheTokens(1000, 750, 50), '750 cached (75% hit) · 50 cache write');
+  assert.equal(formatCacheTokens(1000, 0, 120), '120 cache write');
+});
+
+test('clientUsageModel formats tokens, anomaly badges, Recall Footprint, and optional reported USD', () => {
+  assert.equal(formatCompactTokens(850), '850');
+  assert.equal(formatCompactTokens(82019), '82.0K');
+  assert.equal(formatCompactTokens(1_250_000), '1.25M');
+
+  const sess = {
+    id: 's1',
+    project_id: 'p1',
+    project_name: 'demo',
+    source_client: 'claude-code',
+    host: 'orca',
+    branch: 'main',
+    started_at: '2026-12-14T10:00:00Z',
+    ended_at: null,
+    last_turn_at: '2026-12-14T10:05:00Z',
+    status: 'active',
+    pending_events: 0,
+    memory_count: 1,
+    call1_input_tokens: 82019,
+    heavy_call1: true,
+    session_input_tokens: 190598,
+    session_output_tokens: 635,
+    session_cache_read_tokens: 87017,
+    session_cache_creation_tokens: 103477,
+    session_reported_cost_usd: null,
+    session_turns_counted: 3,
+    cache_drop_count: 2,
+    model_switch_count: 1,
+    last_model: 'claude-sonnet-4-6',
+    recall_footprint_bytes: 1680,
+    recall_footprint_tokens: 420,
+    recall_skipped_count: 5,
+  };
+
+  assert.equal(sessionCacheHitPercent(sess), 46);
+  const badges = sessionAnomalyBadges(sess);
+  assert.deepEqual(
+    badges.map((b) => ({ kind: b.kind, label: b.label })),
+    [
+      { kind: 'warn', label: 'Heavy Call-1' },
+      { kind: 'danger', label: 'Cache Drop ×2' },
+      { kind: 'warn', label: 'Model Switch' },
+    ],
+  );
+  assert.equal(formatRecallFootprint(1680, 420, 5), '~420 tok (1.6 KB) · 5 skipped');
+  assert.equal(formatRecallFootprint(0, 0, 3), '3 skipped');
+  assert.equal(formatRecallFootprint(0, 0, 0), '');
+
+  const claudeStat = {
+    client: 'claude-code',
+    sessions: 2,
+    turns: 5,
+    input_tokens: 200000,
+    output_tokens: 1500,
+    cache_read_tokens: 180000,
+    cache_creation_tokens: 15000,
+    heavy_call1_sessions: 1,
+    cache_drop_count: 1,
+    model_switch_count: 0,
+    reported_cost_usd: null,
+    recall_footprint_bytes: 1600,
+    recall_footprint_tokens: 400,
+    recall_skipped_count: 4,
+  };
+  const claudeMeta = formatClientHealthMeta(claudeStat);
+  assert.match(claudeMeta, /200\.0K in/);
+  assert.match(claudeMeta, /90% hit/);
+  assert.doesNotMatch(claudeMeta, /\$/);
+
+  const ocStat = { ...claudeStat, client: 'opencode', reported_cost_usd: 0.0142 };
+  assert.match(formatClientHealthMeta(ocStat), /\$0\.0142/);
 });

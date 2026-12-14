@@ -1,6 +1,13 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, formatLocalTime, formatPlatformName, formatUsd, formatUtcTime } from '../api';
+import {
+  api,
+  formatLocalTime,
+  formatPlatformName,
+  formatUsd,
+  formatUtcTime,
+} from '../api';
 import { ModalDialog } from '../components/ModalDialog';
+import { formatCacheTokens } from '../controllers/clientUsageModel';
 
 const BackupSyncPanel = lazy(() =>
   import('../components/BackupSyncPanel').then((m) => ({ default: m.BackupSyncPanel })),
@@ -434,9 +441,14 @@ export function EnginePage({
                     Caps: {summary.daily_token_cap > 0 ? summary.daily_token_cap.toLocaleString() : 'Unlimited'} tok /{' '}
                     {summary.daily_cost_cap_usd > 0 ? formatUsd(summary.daily_cost_cap_usd) : 'Unlimited'} ·{' '}
                     {summary.today_calls.toLocaleString()} calls
-                    {(summary.today_cache_read_tokens ?? 0) > 0
-                      ? ` · ${(summary.today_cache_read_tokens ?? 0).toLocaleString()} cached`
-                      : ''}
+                    {(() => {
+                      const cacheLabel = formatCacheTokens(
+                        summary.today_input_tokens,
+                        summary.today_cache_read_tokens,
+                        summary.today_cache_creation_tokens,
+                      );
+                      return cacheLabel ? ` · ${cacheLabel}` : '';
+                    })()}
                     {(summary.today_unpriced_calls ?? 0) > 0
                       ? ` · ${summary.today_unpriced_calls} unpriced`
                       : ''}
@@ -456,6 +468,14 @@ export function EnginePage({
                     </span>{' '}
                     · 30d {formatUsd(summary.last_30d_cost_usd)} (
                     {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok)
+                    {(() => {
+                      const cacheLabel = formatCacheTokens(
+                        summary.all_time_input_tokens,
+                        summary.all_time_cache_read_tokens,
+                        summary.all_time_cache_creation_tokens,
+                      );
+                      return cacheLabel ? ` · ${cacheLabel}` : '';
+                    })()}
                     {summary.first_usage_at ? ` · since ${formatLocalTime(summary.first_usage_at)}` : ''}
                   </div>
                 </dd>
@@ -1017,9 +1037,14 @@ export function EnginePage({
                     <td>{u.operation}</td>
                     <td className="measure">
                       {u.input_tokens} / {u.output_tokens}
-                      {(u.cache_read_tokens ?? 0) > 0
-                        ? ` (${u.cache_read_tokens} cached)`
-                        : ''}
+                      {(() => {
+                        const cacheLabel = formatCacheTokens(
+                          u.input_tokens,
+                          u.cache_read_tokens,
+                          u.cache_creation_tokens,
+                        );
+                        return cacheLabel ? ` (${cacheLabel})` : '';
+                      })()}
                     </td>
                     <td
                       className="measure"

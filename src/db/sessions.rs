@@ -351,6 +351,35 @@ impl MemoryDb {
         Ok(())
     }
 
+    pub fn record_session_recall_footprint(
+        &self,
+        session_id: &str,
+        bytes: i64,
+        approx_tokens: i64,
+    ) -> Result<()> {
+        if bytes <= 0 && approx_tokens <= 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions
+             SET recall_footprint_bytes = recall_footprint_bytes + ?2,
+                 recall_footprint_tokens = recall_footprint_tokens + ?3
+             WHERE id = ?1",
+            params![session_id, bytes.max(0), approx_tokens.max(0)],
+        )?;
+        Ok(())
+    }
+
+    pub fn increment_session_recall_skipped(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET recall_skipped_count = recall_skipped_count + 1 WHERE id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_sessions_paged(
         &self,
         project_id: Option<&str>,
@@ -391,7 +420,12 @@ impl MemoryDb {
                     CASE WHEN s.ended_at IS NOT NULL OR s.status = 'ended' THEN 'ended'
                          WHEN s.last_turn_at >= ?6 THEN 'active' ELSE 'idle' END,
                     (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0),
-                    (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
+                    (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted'),
+                    s.call1_input_tokens, s.session_input_tokens, s.session_output_tokens,
+                    s.session_cache_read_tokens, s.session_cache_creation_tokens,
+                    s.session_reported_cost_usd, s.session_turns_counted,
+                    s.cache_drop_count, s.model_switch_count, s.last_model,
+                    s.recall_footprint_bytes, s.recall_footprint_tokens, s.recall_skipped_count
              FROM page s
              LEFT JOIN projects p ON p.id = s.project_id
              ORDER BY s.last_turn_at DESC, s.id",
@@ -406,6 +440,7 @@ impl MemoryDb {
                 active_cutoff()
             ],
             |r| {
+                let call1_input_tokens: i64 = r.get(12)?;
                 Ok(SessionSummary {
                     id: r.get(0)?,
                     project_id: r.get(1)?,
@@ -419,6 +454,20 @@ impl MemoryDb {
                     status: r.get(9)?,
                     pending_events: r.get(10)?,
                     memory_count: r.get(11)?,
+                    call1_input_tokens,
+                    heavy_call1: call1_input_tokens >= HEAVY_CALL1_TOKENS,
+                    session_input_tokens: r.get(13)?,
+                    session_output_tokens: r.get(14)?,
+                    session_cache_read_tokens: r.get(15)?,
+                    session_cache_creation_tokens: r.get(16)?,
+                    session_reported_cost_usd: r.get(17)?,
+                    session_turns_counted: r.get(18)?,
+                    cache_drop_count: r.get(19)?,
+                    model_switch_count: r.get(20)?,
+                    last_model: r.get(21)?,
+                    recall_footprint_bytes: r.get(22)?,
+                    recall_footprint_tokens: r.get(23)?,
+                    recall_skipped_count: r.get(24)?,
                 })
             },
         )?;
@@ -480,36 +529,16 @@ impl MemoryDb {
         daemon: bool,
     ) -> Result<RawEvent> {
         let conn = self.conn.lock().unwrap();
-        let id = format!("evt_{}", Uuid::now_v7().simple());
-        let now = Utc::now().to_rfc3339();
-        let client = normalize_client(Some(source_client));
-        // Truncate per field so a stored payload stays valid JSON and previews keep working.
-        let clean_payload = match serde_json::from_str::<serde_json::Value>(payload_json) {
-            Ok(v) => scrub_json_bounded(&v, 6_000),
-            Err(_) => scrub_and_truncate(payload_json, 6_000),
-        };
-        conn.execute(
-            "INSERT INTO raw_events(id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![id, session_id, project_id, client, event_type, tool_name, clean_payload, daemon, now],
-        )?;
-        if !daemon {
-            conn.execute(
-                "UPDATE sessions SET last_turn_at = ?2 WHERE id = ?1",
-                params![session_id, now],
-            )?;
-        }
-        Ok(RawEvent {
-            id,
-            session_id: session_id.to_string(),
-            project_id: project_id.to_string(),
-            source_client: client,
-            event_type: event_type.to_string(),
-            tool_name: tool_name.map(ToOwned::to_owned),
-            payload_json: clean_payload,
-            distilled: daemon,
-            created_at: now,
-        })
+        insert_event_locked(
+            &conn,
+            session_id,
+            project_id,
+            source_client,
+            event_type,
+            tool_name,
+            payload_json,
+            daemon,
+        )
     }
 
     pub fn pending_events_for_session(
@@ -586,7 +615,7 @@ impl MemoryDb {
         };
         let kind_clause = match kind.map(str::trim) {
             Some("signal") => {
-                "AND r.event_type IN ('prompt', 'turn_stop', 'tool_error', 'distill_result', 'recall')"
+                "AND r.event_type IN ('prompt', 'turn_stop', 'tool_error', 'distill_result', 'recall', 'cache_drop', 'model_switch')"
             }
             Some("prompts") => "AND r.event_type = 'prompt'",
             Some("tools") => "AND r.event_type IN ('tool_use', 'tool_error')",
@@ -1058,6 +1087,33 @@ pub fn summarize_raw_payload(
                 format!("{prefix} · {mem_label}")
             }
         }
+        "cache_drop" => {
+            let pct = parsed
+                .get("cache_hit_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let uncached = parsed
+                .get("uncached_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let model = parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
+            format!("Cache drop to {pct:.1}% hit ({uncached} uncached tok){model}")
+        }
+        "model_switch" => {
+            let from = parsed
+                .get("from_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let to = parsed
+                .get("to_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            format!("Model switched: {from} -> {to}")
+        }
         _ => {
             let input = parsed.get("input");
             let detail = input
@@ -1119,6 +1175,69 @@ pub(super) fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session>
         ended_at: r.get(6)?,
         last_turn_at: r.get(7)?,
         status: r.get(8)?,
+    })
+}
+
+pub(super) fn insert_daemon_event_locked(
+    conn: &Connection,
+    session_id: &str,
+    project_id: &str,
+    source_client: &str,
+    event_type: &str,
+    payload_json: &str,
+) -> Result<RawEvent> {
+    insert_event_locked(
+        conn,
+        session_id,
+        project_id,
+        source_client,
+        event_type,
+        None,
+        payload_json,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_event_locked(
+    conn: &Connection,
+    session_id: &str,
+    project_id: &str,
+    source_client: &str,
+    event_type: &str,
+    tool_name: Option<&str>,
+    payload_json: &str,
+    daemon: bool,
+) -> Result<RawEvent> {
+    let id = format!("evt_{}", Uuid::now_v7().simple());
+    let now = Utc::now().to_rfc3339();
+    let client = normalize_client(Some(source_client));
+    // Truncate per field so a stored payload stays valid JSON and previews keep working.
+    let clean_payload = match serde_json::from_str::<serde_json::Value>(payload_json) {
+        Ok(v) => scrub_json_bounded(&v, 6_000),
+        Err(_) => scrub_and_truncate(payload_json, 6_000),
+    };
+    conn.execute(
+        "INSERT INTO raw_events(id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![id, session_id, project_id, client, event_type, tool_name, clean_payload, daemon, now],
+    )?;
+    if !daemon {
+        conn.execute(
+            "UPDATE sessions SET last_turn_at = ?2 WHERE id = ?1",
+            params![session_id, now],
+        )?;
+    }
+    Ok(RawEvent {
+        id,
+        session_id: session_id.to_string(),
+        project_id: project_id.to_string(),
+        source_client: client,
+        event_type: event_type.to_string(),
+        tool_name: tool_name.map(ToOwned::to_owned),
+        payload_json: clean_payload,
+        distilled: daemon,
+        created_at: now,
     })
 }
 

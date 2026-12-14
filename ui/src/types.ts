@@ -47,6 +47,37 @@ export interface SessionSummary {
   status: 'active' | 'idle' | 'ended';
   pending_events: number;
   memory_count: number;
+  call1_input_tokens?: number;
+  heavy_call1?: boolean;
+  session_input_tokens?: number;
+  session_output_tokens?: number;
+  session_cache_read_tokens?: number;
+  session_cache_creation_tokens?: number;
+  session_reported_cost_usd?: number | null;
+  session_turns_counted?: number;
+  cache_drop_count?: number;
+  model_switch_count?: number;
+  last_model?: string | null;
+  recall_footprint_bytes?: number;
+  recall_footprint_tokens?: number;
+  recall_skipped_count?: number;
+}
+
+export interface ClientUsageStat {
+  client: string;
+  sessions: number;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  heavy_call1_sessions: number;
+  cache_drop_count: number;
+  model_switch_count: number;
+  reported_cost_usd: number | null;
+  recall_footprint_bytes: number;
+  recall_footprint_tokens: number;
+  recall_skipped_count: number;
 }
 
 export interface RawEventView {
@@ -133,6 +164,7 @@ export interface UsageSummary {
   all_time_input_tokens?: number;
   all_time_output_tokens?: number;
   all_time_cache_read_tokens?: number;
+  all_time_cache_creation_tokens?: number;
   all_time_total_tokens?: number;
   all_time_cost_usd?: number;
   all_time_calls?: number;
@@ -142,6 +174,7 @@ export interface UsageSummary {
   pending_raw_events: number;
   total_recalls?: number;
   active_sessions?: number;
+  client_usage_by_client?: ClientUsageStat[];
   daily_token_cap: number;
   daily_cost_cap_usd: number;
   budget_exhausted: boolean;

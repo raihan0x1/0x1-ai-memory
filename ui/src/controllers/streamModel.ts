@@ -22,6 +22,8 @@ export const EVENT_LABELS: Record<string, string> = {
   tool_use: 'Tool',
   distill_result: 'Distill',
   recall: 'Recall',
+  cache_drop: 'Cache Drop',
+  model_switch: 'Model Switch',
 };
 
 export const HOST_LABELS: Record<string, string> = {

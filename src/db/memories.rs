@@ -677,7 +677,7 @@ fn query_handoff_sessions_locked(
            AND p.privacy_mode NOT IN ('paused', 'private')
            AND s.last_turn_at >= ?3
            AND (
-             EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.event_type NOT IN ('recall', 'distill_result'))
+             EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.event_type NOT IN ('recall', 'distill_result', 'cache_drop', 'model_switch'))
              OR EXISTS (SELECT 1 FROM memories m WHERE m.session_id = s.id AND m.status IN ('active', 'pinned'))
            )
          ORDER BY s.last_turn_at DESC, s.id DESC

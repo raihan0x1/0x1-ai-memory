@@ -8,6 +8,8 @@ import {
   formatUsd,
   formatUtcTime,
 } from '../api';
+import { ClientHealthStrip, SessionUsageRowMeta } from '../components/ClientHealthStrip';
+import { cacheHitPercent } from '../controllers/clientUsageModel';
 import {
   IconBolt,
   IconChevronDown,
@@ -375,7 +377,16 @@ export function StreamPage({
                   {summary.daily_token_cap > 0
                     ? summary.daily_token_cap.toLocaleString()
                     : 'Unlimited'}{' '}
-                  tok ·{' '}
+                  tok
+                  {(() => {
+                    const hit = cacheHitPercent(
+                      summary.today_input_tokens,
+                      summary.today_cache_read_tokens,
+                      summary.today_cache_creation_tokens,
+                    );
+                    return hit !== null ? ` · ${hit}% cache hit` : '';
+                  })()}{' '}
+                  ·{' '}
                   <span className="nowrap">
                     All-time {formatUsd(summary.all_time_cost_usd)} (
                     {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok)
@@ -439,6 +450,14 @@ export function StreamPage({
           </span>
         </button>
       </section>
+
+      <ClientHealthStrip
+        stats={summary?.client_usage_by_client ?? []}
+        loading={loading && !summary}
+        activeClient={clientFilter}
+        onSelectClient={setClientFilter}
+        onRetry={() => void onRefresh()}
+      />
 
       {summary?.budget_exhausted ? (
         <div className="callout danger" role="alert" style={{ marginBottom: 'var(--space-md)' }}>
@@ -877,6 +896,8 @@ export function StreamPage({
                           </button>
                         ) : null}
                       </div>
+
+                      <SessionUsageRowMeta session={s} />
                     </li>
                   ))}
                 </ul>

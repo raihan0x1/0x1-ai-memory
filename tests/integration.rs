@@ -4567,3 +4567,817 @@ async fn daemon_binary_logs_startup_and_sigterm_shutdown() {
         "expected SIGTERM shutdown reason in output:\n{combined}"
     );
 }
+
+#[tokio::test]
+async fn recall_footprint_is_recorded_per_session_and_excluded_from_exports() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("demo-repo");
+    tokio::fs::create_dir_all(&repo_dir).await.unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state);
+
+    // Seed a project + pinned memory + searchable bugfix memory via HTTP.
+    let start_seed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/claude-code?event=SessionStart")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "session_id": "seed-sess", "cwd": repo_dir }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_seed.status(), StatusCode::OK);
+
+    let projects_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/projects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let projects = body_json(projects_resp).await;
+    let project_id = projects["projects"][0]["id"].as_str().unwrap().to_string();
+
+    for mem in [
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "memory_type": "architecture",
+            "title": "Database pool sizing convention",
+            "summary": "Keep SQLite connection mutexes short-lived across handlers",
+            "content": "Never hold the SQLite mutex across await points.",
+            "status": "pinned"
+        }),
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "memory_type": "bugfix",
+            "title": "PostgreSQL advisory lock timeout in settlement worker",
+            "summary": "Raise lock_timeout to 5s before batch funding settlement",
+            "content": "Settlement worker previously timed out under concurrent backfill.",
+            "tags": ["postgres", "settlement", "lock_timeout"]
+        }),
+    ] {
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(mem.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::OK);
+    }
+
+    // 1. SessionStart delivers Briefing -> records exact byte length & ceil(bytes/4) tokens.
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/claude-code?event=SessionStart")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "session_id": "fp-sess-1", "cwd": repo_dir }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_body = body_json(start_resp).await;
+    let briefing_text = start_body["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("SessionStart should inject briefing");
+    let b1 = briefing_text.len() as i64;
+    let t1 = (b1 + 3) / 4;
+    assert!(b1 > 0);
+
+    // 2. Technical prompt triggers Prompt Recall -> adds to Recall Footprint.
+    let prompt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/hooks/claude-code?event=UserPromptSubmit")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": "fp-sess-1",
+                        "cwd": repo_dir,
+                        "prompt": "Check why postgres settlement worker lock_timeout failed during backfill"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt_resp.status(), StatusCode::OK);
+    let prompt_body = body_json(prompt_resp).await;
+    let recall_text = prompt_body["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("Technical prompt should inject relevant memory recall");
+    let b2 = recall_text.len() as i64;
+    let t2 = (b2 + 3) / 4;
+    assert!(b2 > 0);
+
+    // 3. Verify GET /api/sessions exposes aggregated Recall Footprint.
+    let sessions_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/sessions?limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), StatusCode::OK);
+    let sessions_body = body_json(sessions_resp).await;
+    let sess = sessions_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["recall_footprint_bytes"].as_i64().unwrap_or(0) > 0)
+        .expect("SessionSummary should expose recall_footprint_bytes");
+    assert_eq!(sess["recall_footprint_bytes"].as_i64(), Some(b1 + b2));
+    assert_eq!(sess["recall_footprint_tokens"].as_i64(), Some(t1 + t2));
+
+    // 4. Verify recall raw_events were recorded for both Briefing and Prompt recall.
+    let events_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/raw-events?kind=recall&limit=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events_resp.status(), StatusCode::OK);
+    let events_body = body_json(events_resp).await;
+    let recall_events = events_body["events"].as_array().unwrap();
+    assert!(recall_events.len() >= 2);
+    assert!(
+        recall_events
+            .iter()
+            .any(|e| e["preview"].as_str().unwrap_or("").starts_with("Briefing")),
+        "expected Briefing recall event: {recall_events:?}"
+    );
+    assert!(
+        recall_events.iter().any(|e| e["preview"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Prompt recall")),
+        "expected Prompt recall event: {recall_events:?}"
+    );
+
+    // 5. Verify portable export strictly excludes local-only telemetry fields.
+    let export_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/export?format=json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let export_raw = String::from_utf8(
+        export_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for forbidden in [
+        "recall_footprint",
+        "call1_input_tokens",
+        "session_input_tokens",
+        "transcript_offset",
+        "recall_skipped_count",
+    ] {
+        assert!(
+            !export_raw.contains(forbidden),
+            "portable export must exclude local-only field {forbidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn passive_client_usage_tracks_all_four_clients_incrementally_with_anomalies() {
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("usage-repo");
+    tokio::fs::create_dir_all(&repo_dir).await.unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state);
+
+    let post_hook = |client: &str, event: &str, body: Value| {
+        let app = app.clone();
+        let uri = format!("/v1/hooks/{client}?event={event}");
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        }
+    };
+
+    // --- 1. Claude Code: multi-turn incremental tail-read, requestId dedup, Heavy Call-1, Cache Drop, Model Switch ---
+    let claude_transcript = tmp.path().join("claude-session.jsonl");
+    {
+        let call1 = json!({
+            "type": "assistant",
+            "requestId": "req_01",
+            "message": {
+                "id": "msg_01",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "SECRET_RAW_TRANSCRIPT_DO_NOT_STORE"}],
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 82017,
+                    "cache_read_input_tokens": 0,
+                    "output_tokens": 137
+                }
+            }
+        });
+        let call2 = json!({
+            "type": "assistant",
+            "requestId": "req_02",
+            "message": {
+                "id": "msg_02",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 1460,
+                    "cache_read_input_tokens": 82017,
+                    "output_tokens": 198
+                }
+            }
+        });
+        tokio::fs::write(
+            &claude_transcript,
+            format!("{call1}\n{call1}\n{call2}\n{{not valid json\n"),
+        )
+        .await
+        .unwrap();
+    }
+
+    post_hook(
+        "claude-code",
+        "Stop",
+        json!({
+            "session_id": "claude-usage-1",
+            "cwd": repo_dir,
+            "transcript_path": claude_transcript,
+            "last_assistant_message": "Turn 2 complete"
+        }),
+    )
+    .await;
+
+    // Re-sending Stop without appending new lines must NOT double-count!
+    post_hook(
+        "claude-code",
+        "Stop",
+        json!({
+            "session_id": "claude-usage-1",
+            "cwd": repo_dir,
+            "transcript_path": claude_transcript
+        }),
+    )
+    .await;
+
+    // Append Turn 3: Cache Drop (<50% hit & >=10K uncached/write) + Model Switch!
+    {
+        let mut f = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&claude_transcript)
+            .await
+            .unwrap();
+        let call3 = json!({
+            "type": "assistant",
+            "requestId": "req_03",
+            "message": {
+                "id": "msg_03",
+                "model": "claude-sonnet-4-6",
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 20000,
+                    "cache_read_input_tokens": 5000,
+                    "output_tokens": 300
+                }
+            }
+        });
+        f.write_all(format!("{call3}\n").as_bytes()).await.unwrap();
+    }
+
+    post_hook(
+        "claude-code",
+        "SessionEnd",
+        json!({
+            "session_id": "claude-usage-1",
+            "cwd": repo_dir,
+            "transcript_path": claude_transcript
+        }),
+    )
+    .await;
+
+    // Missing transcript path must fail-open cleanly without error
+    post_hook(
+        "claude-code",
+        "Stop",
+        json!({
+            "session_id": "claude-missing-file",
+            "cwd": repo_dir,
+            "transcript_path": tmp.path().join("does-not-exist.jsonl")
+        }),
+    )
+    .await;
+
+    // --- 2. Codex: turn_context + token_count (inclusive input_tokens) + duplicate snapshot dedup ---
+    let codex_transcript = tmp.path().join("rollout-codex.jsonl");
+    {
+        let ctx_line = json!({"type": "turn_context", "payload": {"model": "gpt-5.4"}});
+        let tc = json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 105364,
+                        "cached_input_tokens": 3712,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 23,
+                        "reasoning_output_tokens": 16,
+                        "total_tokens": 105387
+                    },
+                    "last_token_usage": {
+                        "input_tokens": 105364,
+                        "cached_input_tokens": 3712,
+                        "cache_write_input_tokens": 0,
+                        "output_tokens": 23,
+                        "reasoning_output_tokens": 16,
+                        "total_tokens": 105387
+                    }
+                }
+            }
+        });
+        tokio::fs::write(&codex_transcript, format!("{ctx_line}\n{tc}\n{tc}\n"))
+            .await
+            .unwrap();
+    }
+    post_hook(
+        "codex",
+        "Stop",
+        json!({
+            "session_id": "codex-usage-1",
+            "cwd": repo_dir,
+            "transcript_path": codex_transcript
+        }),
+    )
+    .await;
+
+    // --- 3. Antigravity: camelCase transcriptPath + PLANNER_RESPONSE (exclusive input_tokens) ---
+    let agy_transcript = tmp.path().join("agy-transcript.jsonl");
+    {
+        let a1 = json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-3-pro",
+            "input_tokens": 18448,
+            "cache_read_tokens": 0,
+            "output_tokens": 229
+        });
+        let a2 = json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-3-pro",
+            "input_tokens": 3642,
+            "cache_read_tokens": 18449,
+            "output_tokens": 1104
+        });
+        tokio::fs::write(&agy_transcript, format!("{a1}\n{a2}\n"))
+            .await
+            .unwrap();
+    }
+    post_hook(
+        "antigravity",
+        "Stop",
+        json!({
+            "conversationId": "agy-usage-1",
+            "cwd": repo_dir,
+            "transcriptPath": agy_transcript
+        }),
+    )
+    .await;
+
+    // --- 4. OpenCode: in-band ox1_usage_turns with client-reported USD cost ---
+    post_hook(
+        "opencode",
+        "Stop",
+        json!({
+            "sessionID": "oc-usage-1",
+            "cwd": repo_dir,
+            "ox1_usage_turns": [
+                {
+                    "model": "anthropic/claude-sonnet-4-6",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 12000,
+                    "cache_creation_tokens": 1500,
+                    "output_tokens": 250,
+                    "reasoning_tokens": 50,
+                    "cost_usd": 0.0142
+                }
+            ]
+        }),
+    )
+    .await;
+
+    // --- Assertions via GET /api/sessions ---
+    let sessions_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/sessions?limit=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), StatusCode::OK);
+    let sessions_json = body_json(sessions_resp).await;
+    let sessions = sessions_json["sessions"].as_array().unwrap();
+
+    let claude = sessions
+        .iter()
+        .find(|s| {
+            s["source_client"] == "claude-code" && s["session_turns_counted"].as_i64() == Some(3)
+        })
+        .expect("Claude session with 3 counted turns should exist");
+    assert_eq!(claude["call1_input_tokens"].as_i64(), Some(82019));
+    assert_eq!(claude["heavy_call1"].as_bool(), Some(true));
+    assert_eq!(
+        claude["session_input_tokens"].as_i64(),
+        Some(82019 + 83479 + 25100)
+    );
+    assert_eq!(
+        claude["session_output_tokens"].as_i64(),
+        Some(137 + 198 + 300)
+    );
+    assert_eq!(
+        claude["session_cache_read_tokens"].as_i64(),
+        Some(82017 + 5000)
+    );
+    assert_eq!(
+        claude["session_cache_creation_tokens"].as_i64(),
+        Some(82017 + 1460 + 20000)
+    );
+    assert_eq!(claude["cache_drop_count"].as_i64(), Some(1));
+    assert_eq!(claude["model_switch_count"].as_i64(), Some(1));
+    assert_eq!(claude["last_model"].as_str(), Some("claude-sonnet-4-6"));
+    assert!(claude["session_reported_cost_usd"].is_null());
+    assert_eq!(claude["status"].as_str(), Some("ended"));
+
+    let codex = sessions
+        .iter()
+        .find(|s| s["source_client"] == "codex")
+        .expect("Codex session should exist");
+    assert_eq!(codex["call1_input_tokens"].as_i64(), Some(105364));
+    assert_eq!(codex["heavy_call1"].as_bool(), Some(true));
+    assert_eq!(codex["session_input_tokens"].as_i64(), Some(105364));
+    assert_eq!(codex["session_cache_read_tokens"].as_i64(), Some(3712));
+    assert_eq!(codex["session_output_tokens"].as_i64(), Some(23));
+    assert_eq!(codex["session_turns_counted"].as_i64(), Some(1));
+    assert_eq!(codex["last_model"].as_str(), Some("gpt-5.4"));
+    assert!(codex["session_reported_cost_usd"].is_null());
+
+    let agy = sessions
+        .iter()
+        .find(|s| s["source_client"] == "antigravity")
+        .expect("Antigravity session should exist");
+    assert_eq!(agy["call1_input_tokens"].as_i64(), Some(18448));
+    assert_eq!(agy["heavy_call1"].as_bool(), Some(false));
+    assert_eq!(agy["session_input_tokens"].as_i64(), Some(18448 + 22091));
+    assert_eq!(agy["session_cache_read_tokens"].as_i64(), Some(18449));
+    assert_eq!(agy["session_output_tokens"].as_i64(), Some(229 + 1104));
+    assert_eq!(agy["session_turns_counted"].as_i64(), Some(2));
+    assert_eq!(agy["last_model"].as_str(), Some("gemini-3-pro"));
+    assert!(agy["session_reported_cost_usd"].is_null());
+
+    let oc = sessions
+        .iter()
+        .find(|s| s["source_client"] == "opencode")
+        .expect("OpenCode session should exist");
+    assert_eq!(oc["call1_input_tokens"].as_i64(), Some(14000));
+    assert_eq!(oc["heavy_call1"].as_bool(), Some(false));
+    assert_eq!(oc["session_input_tokens"].as_i64(), Some(14000));
+    assert_eq!(oc["session_cache_read_tokens"].as_i64(), Some(12000));
+    assert_eq!(oc["session_cache_creation_tokens"].as_i64(), Some(1500));
+    assert_eq!(oc["session_output_tokens"].as_i64(), Some(300));
+    let oc_cost = oc["session_reported_cost_usd"].as_f64().unwrap();
+    assert!((oc_cost - 0.0142).abs() < 1e-6);
+
+    // --- Assertions via GET /api/raw-events?kind=signal ---
+    let ev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/raw-events?kind=signal&limit=50")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ev_json = body_json(ev_resp).await;
+    let events = ev_json["events"].as_array().unwrap();
+    let cache_drop_ev = events
+        .iter()
+        .find(|e| e["event_type"] == "cache_drop")
+        .expect("cache_drop anomaly event should appear in signal feed");
+    assert_eq!(cache_drop_ev["distilled"].as_bool(), Some(true));
+    let model_switch_ev = events
+        .iter()
+        .find(|e| e["event_type"] == "model_switch")
+        .expect("model_switch anomaly event should appear in signal feed");
+    assert_eq!(model_switch_ev["distilled"].as_bool(), Some(true));
+    let ev_dump = ev_json.to_string();
+    assert!(
+        !ev_dump.contains("SECRET_RAW_TRANSCRIPT_DO_NOT_STORE"),
+        "raw transcript text must never leak into daemon telemetry events"
+    );
+
+    // --- Daemon Usage strictly isolated from Client Session Usage ---
+    let summary_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let summary = body_json(summary_resp).await;
+    assert_eq!(summary["today_input_tokens"].as_i64(), Some(0));
+    assert_eq!(summary["all_time_input_tokens"].as_i64(), Some(0));
+
+    // Per-Client aggregate summary exposes all 4 Clients without touching Daemon Usage
+    let by_client = summary["client_usage_by_client"]
+        .as_array()
+        .expect("summary should expose client_usage_by_client");
+    let find_client = |cid: &str| {
+        by_client
+            .iter()
+            .find(|c| c["client"].as_str() == Some(cid))
+            .unwrap_or_else(|| panic!("missing {cid} in client_usage_by_client: {by_client:?}"))
+    };
+    let c_claude = find_client("claude-code");
+    assert_eq!(c_claude["heavy_call1_sessions"].as_i64(), Some(1));
+    assert_eq!(c_claude["cache_drop_count"].as_i64(), Some(1));
+    assert_eq!(c_claude["model_switch_count"].as_i64(), Some(1));
+    assert!(c_claude["reported_cost_usd"].is_null());
+
+    let c_codex = find_client("codex");
+    assert_eq!(c_codex["heavy_call1_sessions"].as_i64(), Some(1));
+    assert_eq!(c_codex["input_tokens"].as_i64(), Some(105364));
+    assert!(c_codex["reported_cost_usd"].is_null());
+
+    let c_agy = find_client("antigravity");
+    assert_eq!(c_agy["heavy_call1_sessions"].as_i64(), Some(0));
+    assert_eq!(c_agy["input_tokens"].as_i64(), Some(18448 + 22091));
+    assert!(c_agy["reported_cost_usd"].is_null());
+
+    let c_oc = find_client("opencode");
+    assert_eq!(c_oc["input_tokens"].as_i64(), Some(14000));
+    assert!((c_oc["reported_cost_usd"].as_f64().unwrap() - 0.0142).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn recall_precision_gate_skips_conversational_noise_and_keeps_technical_matches() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("gate-repo");
+    tokio::fs::create_dir_all(&repo_dir).await.unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state);
+
+    let post_hook = |event: &str, body: Value| {
+        let app = app.clone();
+        let uri = format!("/v1/hooks/claude-code?event={event}");
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            body_json(resp).await
+        }
+    };
+
+    // Bootstrap project
+    post_hook(
+        "SessionStart",
+        json!({ "session_id": "seed", "cwd": repo_dir }),
+    )
+    .await;
+    let proj_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/projects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let project_id = body_json(proj_resp).await["projects"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Seed memories including words that commonly collide with conversational acks ("commit", "push", "1", "all")
+    for mem in [
+        json!({
+            "scope": "project",
+            "project_id": project_id,
+            "memory_type": "bugfix",
+            "title": "PostgreSQL advisory lock timeout in settlement worker",
+            "summary": "Raise lock_timeout to 5s before batch funding settlement commit",
+            "content": "Push settlement rows in one batch after acquiring lock_timeout.",
+            "tags": ["postgres", "settlement", "lock_timeout"]
+        }),
+        json!({
+            "scope": "global",
+            "memory_type": "preference",
+            "title": "Keep all Claude Code plugins enabled",
+            "summary": "Never disable Claude Code plugins or skills",
+            "content": "User wants all plugins enabled.",
+            "tags": ["plugins", "claude"]
+        }),
+    ] {
+        let create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memories")
+                    .header("content-type", "application/json")
+                    .body(Body::from(mem.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create.status(), StatusCode::OK);
+    }
+
+    // 1. Conversational / slash-command / confirmation prompts must be skipped cleanly
+    let noise_prompts = [
+        "yes all",
+        "gas",
+        "/compact",
+        "1. menurutku sih ada aja ya. nahh gimana caranya biar bisa gitu loh",
+        "oke udah semua ya? kalo udah gas langsung commit dan push",
+    ];
+    for prompt in noise_prompts {
+        let out = post_hook(
+            "UserPromptSubmit",
+            json!({
+                "session_id": "gate-sess-1",
+                "cwd": repo_dir,
+                "prompt": prompt
+            }),
+        )
+        .await;
+        assert!(
+            out.get("hookSpecificOutput").is_none(),
+            "conversational prompt {prompt:?} should be skipped by precision gate, got {out}"
+        );
+    }
+
+    let sessions_mid = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/sessions?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let gate_sess = sessions_mid["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["recall_skipped_count"].as_i64().unwrap_or(0) > 0)
+        .expect("gate session should record recall_skipped_count");
+    assert_eq!(gate_sess["recall_skipped_count"].as_i64(), Some(5));
+    assert_eq!(gate_sess["recall_footprint_bytes"].as_i64(), Some(0));
+
+    // Zero recall raw_events emitted for skipped prompts
+    let recall_mid = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/raw-events?kind=recall&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(recall_mid["events"].as_array().unwrap().len(), 0);
+
+    // 2. Genuine technical prompts (including slash-prefixed technical prompt) must still recall!
+    for tech_prompt in [
+        "Check why postgres settlement worker lock_timeout failed",
+        "/diagnosing-bugs kenapa settlement worker postgres timeout",
+    ] {
+        let out = post_hook(
+            "UserPromptSubmit",
+            json!({
+                "session_id": "gate-sess-1",
+                "cwd": repo_dir,
+                "prompt": tech_prompt
+            }),
+        )
+        .await;
+        let ctx = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ctx.contains("PostgreSQL advisory lock timeout"),
+            "technical prompt {tech_prompt:?} must preserve relevant recall, got {out}"
+        );
+    }
+
+    let sessions_after = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/sessions?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let gate_sess_after = sessions_after["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["recall_skipped_count"].as_i64() == Some(5))
+        .expect("recall_skipped_count should remain 5 after technical hits");
+    assert!(
+        gate_sess_after["recall_footprint_bytes"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0
+    );
+}

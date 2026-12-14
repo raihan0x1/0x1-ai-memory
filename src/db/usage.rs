@@ -1,7 +1,10 @@
 use super::MemoryDb;
 use super::sessions::active_cutoff;
 use crate::config::{Settings, ensure_parent_dir};
-use crate::models::{EmbeddingSigStat, OperationUsageStat, UsageEntry, UsageSummary};
+use crate::models::{
+    ClientUsageStat, EmbeddingSigStat, HEAVY_CALL1_TOKENS, OperationUsageStat, UsageEntry,
+    UsageSummary,
+};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
@@ -154,6 +157,7 @@ impl MemoryDb {
             all_in_tok: i64,
             all_out_tok: i64,
             all_cache_read: i64,
+            all_cache_creation: i64,
             all_cost: f64,
             all_calls: i64,
             first_usage_at: Option<String>,
@@ -180,6 +184,7 @@ impl MemoryDb {
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
                 COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_creation_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0),
                 COUNT(*),
                 MIN(created_at)
@@ -201,9 +206,10 @@ impl MemoryDb {
                     all_in_tok: r.get(11)?,
                     all_out_tok: r.get(12)?,
                     all_cache_read: r.get(13)?,
-                    all_cost: r.get(14)?,
-                    all_calls: r.get(15)?,
-                    first_usage_at: r.get(16)?,
+                    all_cache_creation: r.get(14)?,
+                    all_cost: r.get(15)?,
+                    all_calls: r.get(16)?,
+                    first_usage_at: r.get(17)?,
                 })
             },
         )?;
@@ -222,6 +228,7 @@ impl MemoryDb {
             all_in_tok,
             all_out_tok,
             all_cache_read,
+            all_cache_creation,
             all_cost,
             all_calls,
             first_usage_at,
@@ -298,6 +305,51 @@ impl MemoryDb {
             .filter_map(Result::ok)
             .collect();
 
+        let mut client_stmt = conn.prepare(
+            "SELECT source_client,
+                    COUNT(*),
+                    COALESCE(SUM(session_turns_counted), 0),
+                    COALESCE(SUM(session_input_tokens), 0),
+                    COALESCE(SUM(session_output_tokens), 0),
+                    COALESCE(SUM(session_cache_read_tokens), 0),
+                    COALESCE(SUM(session_cache_creation_tokens), 0),
+                    COALESCE(SUM(CASE WHEN call1_input_tokens >= ?1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(cache_drop_count), 0),
+                    COALESCE(SUM(model_switch_count), 0),
+                    CASE WHEN COUNT(session_reported_cost_usd) > 0
+                         THEN SUM(session_reported_cost_usd) ELSE NULL END,
+                    COALESCE(SUM(recall_footprint_bytes), 0),
+                    COALESCE(SUM(recall_footprint_tokens), 0),
+                    COALESCE(SUM(recall_skipped_count), 0)
+             FROM sessions
+             WHERE session_turns_counted > 0
+                OR recall_footprint_bytes > 0
+                OR recall_skipped_count > 0
+             GROUP BY source_client
+             ORDER BY COALESCE(SUM(session_input_tokens), 0) DESC, source_client ASC",
+        )?;
+        let client_usage_by_client: Vec<ClientUsageStat> = client_stmt
+            .query_map(params![HEAVY_CALL1_TOKENS], |r| {
+                Ok(ClientUsageStat {
+                    client: r.get(0)?,
+                    sessions: r.get(1)?,
+                    turns: r.get(2)?,
+                    input_tokens: r.get(3)?,
+                    output_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                    cache_creation_tokens: r.get(6)?,
+                    heavy_call1_sessions: r.get(7)?,
+                    cache_drop_count: r.get(8)?,
+                    model_switch_count: r.get(9)?,
+                    reported_cost_usd: r.get(10)?,
+                    recall_footprint_bytes: r.get(11)?,
+                    recall_footprint_tokens: r.get(12)?,
+                    recall_skipped_count: r.get(13)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
         let total_tokens = in_tok + out_tok;
         let budget_exhausted = (settings.daily_token_cap > 0
             && total_tokens >= settings.daily_token_cap)
@@ -319,6 +371,7 @@ impl MemoryDb {
             all_time_input_tokens: all_in_tok,
             all_time_output_tokens: all_out_tok,
             all_time_cache_read_tokens: all_cache_read,
+            all_time_cache_creation_tokens: all_cache_creation,
             all_time_total_tokens: all_in_tok + all_out_tok,
             all_time_cost_usd: all_cost,
             all_time_calls: all_calls,
@@ -331,6 +384,7 @@ impl MemoryDb {
             local_only_projects,
             embeddings_by_sig,
             today_usage_by_op,
+            client_usage_by_client,
             daily_token_cap: settings.daily_token_cap,
             daily_cost_cap_usd: settings.daily_cost_cap_usd,
             budget_exhausted,

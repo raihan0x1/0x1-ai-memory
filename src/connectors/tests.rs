@@ -83,6 +83,10 @@ fn connect_and_disconnect_all_clients_idempotently_in_sandbox() {
     let oc_plugin =
         std::fs::read_to_string(home.join(".config/opencode/plugins/0x1-memory.js")).unwrap();
     assert!(oc_plugin.contains("http://127.0.0.1:10101/v1/hooks/opencode"));
+    // Keep system prompt prefix cache-stable: recall attaches as a synthetic message part, never output.system.
+    assert!(oc_plugin.contains("output.parts.push("));
+    assert!(oc_plugin.contains("synthetic: true"));
+    assert!(!oc_plugin.contains("output.system.push(st.recall)"));
 
     // Disconnect all cleanly
     assert!(!mgr.disconnect("claude-code", &db).unwrap().connected);
@@ -284,4 +288,159 @@ fn adapter_registry_has_unique_ids_and_previews_all_clients() {
     assert!(mgr.preview_connect("unknown-client").is_err());
     assert!(mgr.connect("unknown-client", &db).is_err());
     assert!(mgr.disconnect("unknown-client", &db).is_err());
+}
+
+#[test]
+fn all_connectors_enforce_cache_safe_recall_and_opencode_forwards_usage() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+
+    let db = MemoryDb::open_in_memory().unwrap();
+    let mgr = ConnectorManager::new(
+        home.clone(),
+        tmp.path().join("backups"),
+        PathBuf::from("/usr/local/bin/0x1-memory"),
+        10101,
+    );
+    for cid in ["claude-code", "codex", "antigravity", "opencode"] {
+        assert!(mgr.connect(cid, &db).unwrap().connected);
+    }
+
+    // Claude Code, Codex, Antigravity wire lifecycle hooks (Turn End + tail-only prompt hooks)
+    let claude_settings = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] {
+        assert!(claude_settings.contains(&format!("\"{ev}\"")));
+    }
+    let codex_hooks = std::fs::read_to_string(home.join(".codex/hooks.json")).unwrap();
+    for ev in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] {
+        assert!(codex_hooks.contains(&format!("\"{ev}\"")));
+    }
+    let agy_hooks =
+        std::fs::read_to_string(home.join(".gemini/config/plugins/0x1-memory/hooks.json")).unwrap();
+    for ev in ["SessionStart", "PreInvocation", "Stop"] {
+        assert!(agy_hooks.contains(&format!("\"{ev}\"")));
+    }
+
+    // Verify per-prompt Recall injection contract is strictly tail-only (never mutates system
+    // prompt prefixes) for Claude Code, Codex, Antigravity, and OpenCode.
+    let claude_recall = crate::hooks::format_context_injection(
+        "claude-code",
+        "UserPromptSubmit",
+        "RECALL_PAYLOAD",
+        1,
+    );
+    assert_eq!(
+        claude_recall["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("UserPromptSubmit")
+    );
+    assert_eq!(
+        claude_recall["hookSpecificOutput"]["additionalContext"].as_str(),
+        Some("RECALL_PAYLOAD")
+    );
+    assert!(claude_recall.get("systemPrompt").is_none());
+
+    let codex_recall =
+        crate::hooks::format_context_injection("codex", "UserPromptSubmit", "RECALL_PAYLOAD", 1);
+    assert_eq!(
+        codex_recall["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("UserPromptSubmit")
+    );
+    assert_eq!(
+        codex_recall["hookSpecificOutput"]["additionalContext"].as_str(),
+        Some("RECALL_PAYLOAD")
+    );
+    assert!(codex_recall.get("systemMessage").is_none());
+
+    let agy_recall =
+        crate::hooks::format_context_injection("antigravity", "PreInvocation", "RECALL_PAYLOAD", 1);
+    assert_eq!(
+        agy_recall["injectSteps"][0]["systemMessage"]["systemMessage"].as_str(),
+        Some("RECALL_PAYLOAD")
+    );
+
+    // OpenCode plugin upholds Cache-Safe Recall AND forwards in-band assistant usage on Turn End
+    let oc_plugin =
+        std::fs::read_to_string(home.join(".config/opencode/plugins/0x1-memory.js")).unwrap();
+    assert!(oc_plugin.contains("output.parts.push("));
+    assert!(oc_plugin.contains("synthetic: true"));
+    assert!(!oc_plugin.contains("output.system.push(st.recall)"));
+    assert!(oc_plugin.contains("ox1_usage_turns"));
+    assert!(oc_plugin.contains("info.tokens"));
+    assert!(oc_plugin.contains("info.cost"));
+
+    // Behavioral verification via Node.js: simulated message.updated + session.idle forwards
+    // deduplicated ox1_usage_turns and keeps experimental.chat.system.transform recall-free.
+    let plugin_path = home.join(".config/opencode/plugins/0x1-memory.js");
+    let harness = format!(
+        r#"
+        import {{ pathToFileURL }} from "node:url";
+        const posted = [];
+        globalThis.fetch = async (_url, opts) => {{
+          const body = JSON.parse(opts.body);
+          posted.push(body);
+          if (body.hook_event_name === "SessionStart") {{
+            return {{ ok: true, json: async () => ({{ additionalContext: "BRIEFING_V1" }}) }};
+          }}
+          if (body.hook_event_name === "UserPromptSubmit") {{
+            return {{ ok: true, json: async () => ({{ additionalContext: "RECALL_TURN_1" }}) }};
+          }}
+          return {{ ok: true, json: async () => ({{}}) }};
+        }};
+        const mod = await import(pathToFileURL({path:?}).href);
+        const hooks = await mod.default.server({{ directory: "/tmp/demo" }});
+
+        // 1. System transform gets immutable briefing only
+        const sysOut = {{ system: [] }};
+        await hooks["experimental.chat.system.transform"]({{ sessionID: "s1" }}, sysOut);
+        if (sysOut.system.length !== 1 || sysOut.system[0] !== "BRIEFING_V1") {{
+          throw new Error("unexpected system transform: " + JSON.stringify(sysOut));
+        }}
+
+        // 2. chat.message attaches recall as synthetic tail part
+        const msgOut = {{ parts: [{{ type: "text", text: "debug postgres timeout", messageID: "u1" }}] }};
+        await hooks["chat.message"]({{ sessionID: "s1", messageID: "u1" }}, msgOut);
+        if (msgOut.parts.length !== 2 || msgOut.parts[1].synthetic !== true || msgOut.parts[1].text !== "RECALL_TURN_1") {{
+          throw new Error("unexpected chat.message parts: " + JSON.stringify(msgOut.parts));
+        }}
+
+        // 3. Repeated message.updated for same assistant msg_a1 deduplicates to final tokens
+        await hooks.event({{ event: {{ type: "message.updated", properties: {{ info: {{ id: "msg_a1", sessionID: "s1", role: "assistant", modelID: "claude-sonnet-4-6", cost: 0.004, tokens: {{ input: 200, output: 40, reasoning: 0, cache: {{ read: 10000, write: 500 }} }} }} }} }} }});
+        await hooks.event({{ event: {{ type: "message.updated", properties: {{ info: {{ id: "msg_a1", sessionID: "s1", role: "assistant", modelID: "claude-sonnet-4-6", cost: 0.012, tokens: {{ input: 200, output: 180, reasoning: 20, cache: {{ read: 10000, write: 500 }} }} }} }} }} }});
+        await hooks.event({{ event: {{ type: "session.idle", properties: {{ sessionID: "s1" }} }} }});
+
+        const stopPost = posted.find((p) => p.hook_event_name === "Stop");
+        if (!stopPost || !Array.isArray(stopPost.ox1_usage_turns) || stopPost.ox1_usage_turns.length !== 1) {{
+          throw new Error("missing ox1_usage_turns on Stop: " + JSON.stringify(stopPost));
+        }}
+        const u = stopPost.ox1_usage_turns[0];
+        if (u.input_tokens !== 200 || u.output_tokens !== 180 || u.reasoning_tokens !== 20 || u.cache_read_tokens !== 10000 || u.cache_creation_tokens !== 500 || Math.abs(u.cost_usd - 0.012) > 1e-6 || u.model !== "claude-sonnet-4-6") {{
+          throw new Error("unexpected usage delta: " + JSON.stringify(u));
+        }}
+
+        // 4. Subsequent SessionEnd without new assistant messages does NOT re-send msg_a1
+        await hooks.event({{ event: {{ type: "session.deleted", properties: {{ info: {{ id: "s1" }} }} }} }});
+        const endPost = posted.find((p) => p.hook_event_name === "SessionEnd");
+        if (endPost?.ox1_usage_turns && endPost.ox1_usage_turns.length > 0) {{
+          throw new Error("duplicate usage re-sent on SessionEnd: " + JSON.stringify(endPost));
+        }}
+        "#,
+        path = plugin_path.to_string_lossy()
+    );
+    if let Ok(output) = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&harness)
+        .output()
+    {
+        assert!(
+            output.status.success(),
+            "OpenCode plugin behavioral check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

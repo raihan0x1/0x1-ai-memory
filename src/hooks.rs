@@ -141,80 +141,18 @@ pub async fn handle_hook(
             }
         }
 
-        // Bounded targeted recall: FTS5 + local ONNX or 350ms-capped cached API query embedding
-        let recall_query: String = strip_system_reminders(prompt)
-            .trim()
-            .chars()
-            .take(300)
-            .collect();
-        if recall_query.len() >= 12 && crate::db::has_meaningful_fts_tokens(&recall_query) {
-            let project_id = resolved.as_ref().map(|(p, _)| p.id.clone());
-            let is_paused = resolved
-                .as_ref()
-                .is_some_and(|(p, _)| p.privacy_mode == "paused");
-            let allow_ext = !is_paused && !db.is_project_local_only(project_id.as_deref());
-            let q_vec = match settings.embedding_mode.as_str() {
-                "local_onnx" => {
-                    embedder
-                        .embed_query(&recall_query, &settings, None, false)
-                        .await
-                }
-                "api" if allow_ext || settings.is_local_embedding_base_url() => {
-                    tokio::time::timeout(
-                        std::time::Duration::from_millis(350),
-                        embedder.embed_query(&recall_query, &settings, Some(db), allow_ext),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                }
-                _ => None,
-            };
-            let extra_project_ids = project_id
-                .as_deref()
-                .and_then(|pid| db.recall_project_ids(pid).ok())
-                .unwrap_or_default();
-            if let Ok(raw_hits) = db.search_memories_with_vector(
-                &SearchFilter {
-                    query: Some(recall_query),
-                    scope: project_id.is_none().then(|| "global".into()),
-                    project_id,
-                    extra_project_ids,
-                    explain: Some(true),
-                    limit: Some(8),
-                    ..Default::default()
-                },
-                q_vec.as_ref(),
-            ) {
-                let hits = filter_prompt_recall_hits(raw_hits, q_vec.is_some());
-                if !hits.is_empty() {
-                    let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-                    let _ = db.record_memory_recalls(&ids, &client);
-                    if let Some((ref project, ref session)) = resolved
-                        && let Ok(ev) = db.insert_daemon_event(
-                            &session.id,
-                            &project.id,
-                            &client,
-                            "recall",
-                            &json!({ "trigger": "prompt", "memory_ids": ids }).to_string(),
-                        )
-                    {
-                        let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
-                    }
-                    let lines = format_prompt_recall_lines(
-                        &hits,
-                        resolved.as_ref().map(|(p, _)| p.id.as_str()),
-                    );
-                    return format_context_injection(
-                        &client,
-                        &event_name,
-                        lines.trim(),
-                        hits.len(),
-                    );
-                }
-            }
-        }
-        return json!({});
+        // Zero-LLM Recall Precision Gate + bounded targeted recall
+        return run_prompt_recall(
+            &client,
+            &event_name,
+            prompt,
+            resolved.as_ref(),
+            &settings,
+            db,
+            embedder,
+            events_tx,
+        )
+        .await;
     }
 
     let Some((project, session)) = resolved else {
@@ -272,9 +210,13 @@ pub async fn handle_hook(
             } else {
                 "compact_resume"
             };
+            let (bytes, approx_tokens) = recall_footprint(&combined_briefing);
+            let _ = db.record_session_recall_footprint(&session.id, bytes, approx_tokens);
             let mut recall_payload = json!({
                 "trigger": trigger,
                 "memory_ids": included_ids,
+                "bytes": bytes,
+                "approx_tokens": approx_tokens,
             });
             if !handoff_session_ids.is_empty() {
                 recall_payload["handoff_session_ids"] = json!(handoff_session_ids);
@@ -385,6 +327,17 @@ pub async fn handle_hook(
                 }
                 // Trigger async 1x per-turn distillation off the hot path (<5ms hook return!)
                 distill.queue_session(session.id.clone());
+                if matches!(event_name.as_str(), "Stop" | "SessionEnd") {
+                    crate::client_usage::ingest_turn_usage(
+                        &client,
+                        &session.id,
+                        &project.id,
+                        &payload,
+                        db,
+                        events_tx,
+                    )
+                    .await;
+                }
             }
             if event_name == "SessionEnd" {
                 let _ = db.end_session(&session.id);
@@ -396,6 +349,7 @@ pub async fn handle_hook(
                     &session.id,
                     is_paused,
                     settings.session_start_token_budget,
+                    events_tx,
                 );
             }
             json!({})
@@ -434,8 +388,9 @@ fn build_opencode_precompact_response(
     session_id: &str,
     is_paused: bool,
     token_budget: usize,
+    events_tx: &broadcast::Sender<StreamEvent>,
 ) -> Value {
-    let (detail, _, _) = db
+    let (detail, included_ids, _) = db
         .build_session_briefing_for_start(project_id, session_id, token_budget, false)
         .unwrap_or_default();
     let snapshot = if is_paused {
@@ -448,7 +403,136 @@ fn build_opencode_precompact_response(
     if combined.is_empty() {
         return json!({});
     }
+    let (bytes, approx_tokens) = recall_footprint(&combined);
+    let _ = db.record_session_recall_footprint(session_id, bytes, approx_tokens);
+    if let Ok(ev) = db.insert_daemon_event(
+        session_id,
+        project_id,
+        "opencode",
+        "recall",
+        &json!({
+            "trigger": "compact_resume",
+            "memory_ids": included_ids,
+            "bytes": bytes,
+            "approx_tokens": approx_tokens,
+        })
+        .to_string(),
+    ) {
+        let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+    }
     format_context_injection("opencode", "PreCompact", &combined, detail.memory_count)
+}
+
+fn recall_footprint(text: &str) -> (i64, i64) {
+    let bytes = text.len() as i64;
+    let approx_tokens = bytes.saturating_add(3) / 4;
+    (bytes, approx_tokens)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt_recall(
+    client: &str,
+    event_name: &str,
+    prompt: &str,
+    resolved: Option<&(Project, crate::models::Session)>,
+    settings: &crate::config::Settings,
+    db: &MemoryDb,
+    embedder: &Embedder,
+    events_tx: &broadcast::Sender<StreamEvent>,
+) -> Value {
+    let stripped_prompt = strip_system_reminders(prompt);
+    let recall_query = match crate::recall_gate::evaluate_prompt_query(&stripped_prompt) {
+        crate::recall_gate::PromptGateDecision::Empty => return json!({}),
+        crate::recall_gate::PromptGateDecision::Skip => {
+            if let Some((_, session)) = resolved {
+                let _ = db.increment_session_recall_skipped(&session.id);
+            }
+            return json!({});
+        }
+        crate::recall_gate::PromptGateDecision::Allow(q) => q,
+    };
+
+    let project_id = resolved.map(|(p, _)| p.id.clone());
+    let is_paused = resolved.is_some_and(|(p, _)| p.privacy_mode == "paused");
+    let allow_ext = !is_paused && !db.is_project_local_only(project_id.as_deref());
+    let q_vec = resolve_prompt_query_vector(embedder, db, settings, &recall_query, allow_ext).await;
+    let extra_project_ids = project_id
+        .as_deref()
+        .and_then(|pid| db.recall_project_ids(pid).ok())
+        .unwrap_or_default();
+    let Ok(raw_hits) = db.search_memories_with_vector(
+        &SearchFilter {
+            query: Some(recall_query.clone()),
+            scope: project_id.is_none().then(|| "global".into()),
+            project_id,
+            extra_project_ids,
+            explain: Some(true),
+            limit: Some(8),
+            ..Default::default()
+        },
+        q_vec.as_ref(),
+    ) else {
+        return json!({});
+    };
+
+    let had_candidates = !raw_hits.is_empty();
+    let hits =
+        crate::recall_gate::filter_prompt_recall_hits(raw_hits, &recall_query, q_vec.is_some());
+    if hits.is_empty() {
+        if had_candidates && let Some((_, session)) = resolved {
+            let _ = db.increment_session_recall_skipped(&session.id);
+        }
+        return json!({});
+    }
+
+    let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
+    let _ = db.record_memory_recalls(&ids, client);
+    let lines = format_prompt_recall_lines(&hits, resolved.map(|(p, _)| p.id.as_str()));
+    let injected = lines.trim();
+    let (bytes, approx_tokens) = recall_footprint(injected);
+    if let Some((project, session)) = resolved {
+        let _ = db.record_session_recall_footprint(&session.id, bytes, approx_tokens);
+        if let Ok(ev) = db.insert_daemon_event(
+            &session.id,
+            &project.id,
+            client,
+            "recall",
+            &json!({
+                "trigger": "prompt",
+                "memory_ids": ids,
+                "bytes": bytes,
+                "approx_tokens": approx_tokens,
+            })
+            .to_string(),
+        ) {
+            let _ = events_tx.send(crate::db::raw_event_stream_event(&ev));
+        }
+    }
+    format_context_injection(client, event_name, injected, hits.len())
+}
+
+async fn resolve_prompt_query_vector(
+    embedder: &Embedder,
+    db: &MemoryDb,
+    settings: &crate::config::Settings,
+    recall_query: &str,
+    allow_ext: bool,
+) -> Option<crate::embed::EmbeddingVector> {
+    match settings.embedding_mode.as_str() {
+        "local_onnx" => {
+            embedder
+                .embed_query(recall_query, settings, None, false)
+                .await
+        }
+        "api" if allow_ext || settings.is_local_embedding_base_url() => tokio::time::timeout(
+            std::time::Duration::from_millis(350),
+            embedder.embed_query(recall_query, settings, Some(db), allow_ext),
+        )
+        .await
+        .ok()
+        .flatten(),
+        _ => None,
+    }
 }
 
 fn json_error_is_present(val: Option<&Value>) -> bool {
@@ -466,47 +550,6 @@ fn is_legacy_unknown_project_record(project: &Project) -> bool {
     project.name == "unknown-project"
         && project.root_paths.len() == 1
         && project.root_paths[0] == "/"
-}
-
-fn prompt_recall_keeps_hit(exp: &crate::models::SearchExplain, has_vector: bool) -> bool {
-    if !has_vector {
-        return exp.fts_rank.is_some() || exp.trigram_rank.is_some();
-    }
-    let sig = exp.model_sig.as_deref().unwrap_or("");
-    let (pure_knn_max, hybrid_knn_max, top_fts_knn_max) = if sig.starts_with("local_onnx:") {
-        (0.66, 0.74, 0.78)
-    } else {
-        (0.36, 0.42, 0.50)
-    };
-    let max_dist = match (exp.fts_rank, exp.trigram_rank) {
-        (Some(1), _) => top_fts_knn_max,
-        (Some(_), _) | (None, Some(_)) => hybrid_knn_max,
-        (None, None) => pure_knn_max,
-    };
-    exp.knn_distance.is_some_and(|d| d <= max_dist)
-}
-
-/// Filters prompt-hook recall hits using model-calibrated KNN distance cutoffs (when vectorized)
-/// or strict FTS matches (when vectorless), stripping `pin_boost` so SessionStart pins don't crowd hooks.
-fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<MemoryHit> {
-    let mut filtered = Vec::new();
-    for mut hit in hits {
-        let Some(exp) = hit.explain.take() else {
-            continue;
-        };
-        if prompt_recall_keeps_hit(&exp, has_vector) {
-            hit.score -= exp.pin_boost;
-            filtered.push(hit);
-        }
-    }
-    filtered.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    filtered.truncate(3);
-    filtered
 }
 
 /// Drops `<system-reminder>` blocks hosts prepend to prompts, so recall searches the user's own words.
@@ -671,7 +714,12 @@ fn extract_session_id(payload: &Value, project_id: &str) -> String {
     extract_raw_session_id(payload).unwrap_or_else(|| format!("ephemeral_{project_id}"))
 }
 
-fn format_context_injection(client: &str, event_name: &str, context: &str, count: usize) -> Value {
+pub(crate) fn format_context_injection(
+    client: &str,
+    event_name: &str,
+    context: &str,
+    count: usize,
+) -> Value {
     match client {
         // Antigravity hookcaller panics on string values inside `systemMessage.metadata`; emit systemMessage only.
         "antigravity" => json!({
@@ -1798,10 +1846,11 @@ mod tests {
                 },
             ),
         ];
-        let kept_onnx: Vec<String> = filter_prompt_recall_hits(onnx_hits, true)
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
+        let kept_onnx: Vec<String> =
+            crate::recall_gate::filter_prompt_recall_hits(onnx_hits, "", true)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
         assert_eq!(kept_onnx, vec!["m_hyb_ok", "m_pure_ok"]);
 
         // Vectorless mode keeps FTS hits only and rejects pure LIKE fallback hits.
@@ -1826,10 +1875,11 @@ mod tests {
                 },
             ),
         ];
-        let kept_fts: Vec<String> = filter_prompt_recall_hits(fts_hits, false)
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
+        let kept_fts: Vec<String> =
+            crate::recall_gate::filter_prompt_recall_hits(fts_hits, "", false)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
         assert_eq!(kept_fts, vec!["m_fts"]);
 
         // API mode grants top-ranked FTS hit up to 0.50 while capping weaker FTS at 0.42 and pure KNN at 0.36.
@@ -1880,10 +1930,11 @@ mod tests {
                 },
             ),
         ];
-        let kept_api: Vec<String> = filter_prompt_recall_hits(api_hits, true)
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
+        let kept_api: Vec<String> =
+            crate::recall_gate::filter_prompt_recall_hits(api_hits, "", true)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
         assert_eq!(kept_api, vec!["m_api_fts1_ok", "m_api_pure_ok"]);
     }
 
