@@ -66,6 +66,8 @@ pub struct Memory {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct SearchExplain {
     pub fts_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigram_rank: Option<usize>,
     pub knn_rank: Option<usize>,
     pub knn_distance: Option<f64>,
     pub like_rank: Option<usize>,
@@ -262,6 +264,10 @@ pub struct ContextPreviewDetailed {
     pub sections: Vec<BriefingSectionBreakdown>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageEntry {
     pub id: String,
@@ -270,7 +276,13 @@ pub struct UsageEntry {
     pub operation: String,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
     pub estimated_cost_usd: f64,
+    #[serde(default = "default_true")]
+    pub cost_known: bool,
     pub session_id: Option<String>,
     pub status: String,
     pub error_message: Option<String>,
@@ -298,8 +310,14 @@ pub struct OperationUsageStat {
 pub struct UsageSummary {
     pub today_input_tokens: i64,
     pub today_output_tokens: i64,
+    #[serde(default)]
+    pub today_cache_read_tokens: i64,
+    #[serde(default)]
+    pub today_cache_creation_tokens: i64,
     pub today_total_tokens: i64,
     pub today_cost_usd: f64,
+    #[serde(default)]
+    pub today_unpriced_calls: i64,
     pub today_calls: i64,
     pub today_blocked: i64,
     #[serde(default)]
@@ -312,6 +330,8 @@ pub struct UsageSummary {
     pub all_time_input_tokens: i64,
     #[serde(default)]
     pub all_time_output_tokens: i64,
+    #[serde(default)]
+    pub all_time_cache_read_tokens: i64,
     #[serde(default)]
     pub all_time_total_tokens: i64,
     #[serde(default)]

@@ -641,9 +641,11 @@ export function OnboardingPage({
                 <span>{testResult.message}</span>
                 <span className="measure">
                   {testResult.latency_ms} ms
-                  {testResult.estimated_cost_usd > 0
-                    ? ` · $${testResult.estimated_cost_usd.toPrecision(3)}`
-                    : ''}
+                  {testResult.cost_known === false
+                    ? ' · pricing unknown'
+                    : testResult.estimated_cost_usd > 0
+                      ? ` · $${testResult.estimated_cost_usd.toPrecision(3)}`
+                      : ''}
                 </span>
               </div>
             ) : null}

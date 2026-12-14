@@ -434,6 +434,12 @@ export function EnginePage({
                     Caps: {summary.daily_token_cap > 0 ? summary.daily_token_cap.toLocaleString() : 'Unlimited'} tok /{' '}
                     {summary.daily_cost_cap_usd > 0 ? formatUsd(summary.daily_cost_cap_usd) : 'Unlimited'} ·{' '}
                     {summary.today_calls.toLocaleString()} calls
+                    {(summary.today_cache_read_tokens ?? 0) > 0
+                      ? ` · ${(summary.today_cache_read_tokens ?? 0).toLocaleString()} cached`
+                      : ''}
+                    {(summary.today_unpriced_calls ?? 0) > 0
+                      ? ` · ${summary.today_unpriced_calls} unpriced`
+                      : ''}
                   </div>
                 </dd>
               </div>
@@ -632,9 +638,11 @@ export function EnginePage({
               <span>{testResult.message}</span>
               <span className="measure">
                 {testResult.latency_ms} ms
-                {testResult.estimated_cost_usd > 0
-                  ? ` · $${testResult.estimated_cost_usd.toPrecision(3)}`
-                  : ''}
+                {testResult.cost_known === false
+                  ? ' · pricing unknown'
+                  : testResult.estimated_cost_usd > 0
+                    ? ` · $${testResult.estimated_cost_usd.toPrecision(3)}`
+                    : ''}
               </span>
             </div>
           ) : null}
@@ -1009,8 +1017,20 @@ export function EnginePage({
                     <td>{u.operation}</td>
                     <td className="measure">
                       {u.input_tokens} / {u.output_tokens}
+                      {(u.cache_read_tokens ?? 0) > 0
+                        ? ` (${u.cache_read_tokens} cached)`
+                        : ''}
                     </td>
-                    <td className="measure">{formatUsd(u.estimated_cost_usd, 5)}</td>
+                    <td
+                      className="measure"
+                      title={
+                        u.cost_known === false
+                          ? 'Unknown model pricing (not estimated)'
+                          : undefined
+                      }
+                    >
+                      {u.cost_known === false ? '—' : formatUsd(u.estimated_cost_usd, 5)}
+                    </td>
                     <td>
                       <span
                         className={`tag ${

@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use ox1_memory::connectors::ConnectorManager;
-use ox1_memory::db::MemoryDb;
+use ox1_memory::db::{MemoryDb, UsageRecord};
 use ox1_memory::distill::{distill_session_once, spawn_distill_worker};
 use ox1_memory::embed::Embedder;
 use ox1_memory::hooks::HookState;
@@ -79,17 +79,20 @@ async fn daily_caps_can_be_disabled_independently() {
     let state = test_state(tmp.path());
     state
         .db
-        .record_usage(
-            "openrouter",
-            "test-model",
-            "distill",
-            900,
-            200,
-            0.75,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openrouter",
+            model: "test-model",
+            operation: "distill",
+            input_tokens: 900,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.75,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
     let app = build_router(state);
 
@@ -307,17 +310,20 @@ async fn end_to_end_cross_client_mcp_hooks_ui_and_budget_guard() {
     state.db.save_settings(&settings).unwrap();
     state
         .db
-        .record_usage(
-            "openrouter",
-            "test-model",
-            "distill",
-            800,
-            300,
-            0.01,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openrouter",
+            model: "test-model",
+            operation: "distill",
+            input_tokens: 800,
+            output_tokens: 300,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.01,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
 
     let sess = state
@@ -1429,17 +1435,20 @@ async fn pagination_across_memories_sessions_raw_events_and_usage() {
     for i in 0..55 {
         state
             .db
-            .record_usage(
-                "openrouter",
-                "test-model",
-                &format!("op-{i}"),
-                100,
-                50,
-                0.0001,
-                None,
-                "ok",
-                None,
-            )
+            .record_usage(&UsageRecord {
+                provider: "openrouter",
+                model: "test-model",
+                operation: &format!("op-{i}"),
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                estimated_cost_usd: 0.0001,
+                cost_known: true,
+                session_id: None,
+                status: "ok",
+                error_message: None,
+            })
             .unwrap();
     }
 
@@ -3474,31 +3483,37 @@ async fn usage_summary_counts_only_today_via_range_predicate() {
 
     state
         .db
-        .record_usage(
-            "openai_compatible",
-            "m-old",
-            "distill",
-            500,
-            100,
-            0.25,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openai_compatible",
+            model: "m-old",
+            operation: "distill",
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.25,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
     state
         .db
-        .record_usage(
-            "openai_compatible",
-            "m-now",
-            "distill",
-            120,
-            30,
-            0.05,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openai_compatible",
+            model: "m-now",
+            operation: "distill",
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.05,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
 
     let raw = rusqlite::Connection::open(tmp.path().join("memory.db")).unwrap();
@@ -3723,45 +3738,54 @@ async fn usage_summary_all_time_30d_and_provider_balance_work_with_mocks() {
     // Seed usage rows across >30d ago, 10d ago, and today
     state
         .db
-        .record_usage(
-            "openrouter",
-            "m-old",
-            "distill",
-            1_000,
-            200,
-            0.12,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openrouter",
+            model: "m-old",
+            operation: "distill",
+            input_tokens: 1_000,
+            output_tokens: 200,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.12,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
     state
         .db
-        .record_usage(
-            "openrouter",
-            "m-10d",
-            "distill",
-            500,
-            100,
-            0.04,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openrouter",
+            model: "m-10d",
+            operation: "distill",
+            input_tokens: 500,
+            output_tokens: 100,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.04,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
     state
         .db
-        .record_usage(
-            "openrouter",
-            "m-today",
-            "distill",
-            200,
-            50,
-            0.01,
-            None,
-            "ok",
-            None,
-        )
+        .record_usage(&UsageRecord {
+            provider: "openrouter",
+            model: "m-today",
+            operation: "distill",
+            input_tokens: 200,
+            output_tokens: 50,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.01,
+            cost_known: true,
+            session_id: None,
+            status: "ok",
+            error_message: None,
+        })
         .unwrap();
     let old_ts = (chrono::Utc::now() - chrono::Duration::days(45)).to_rfc3339();
     let d10_ts = (chrono::Utc::now() - chrono::Duration::days(10)).to_rfc3339();

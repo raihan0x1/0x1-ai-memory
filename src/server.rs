@@ -5,7 +5,7 @@ use crate::backup::{
 use crate::config::{AppPaths, SettingsPatch, is_allowed_localhost_origin, is_localhost_url};
 use crate::connectors::ConnectorManager;
 use crate::daemon::AutoStartManager;
-use crate::db::MemoryDb;
+use crate::db::{MemoryDb, UsageRecord};
 use crate::distill::DistillHandle;
 use crate::embed::Embedder;
 use crate::hooks::{HookState, handle_hook};
@@ -750,7 +750,10 @@ async fn api_test_engine(
             latency_ms: 0,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             estimated_cost_usd: 0.0,
+            cost_known: true,
             message: "Today's saved token or USD limit was reached. Wait for the UTC reset or update the limit.".into(),
         }
     } else {
@@ -758,17 +761,20 @@ async fn api_test_engine(
     };
     if result.provider != "none" {
         st.db
-            .record_usage(
-                &result.provider,
-                &result.model,
-                "test",
-                result.input_tokens,
-                result.output_tokens,
-                result.estimated_cost_usd,
-                None,
-                result.status,
-                (!result.ok).then_some(result.message.as_str()),
-            )
+            .record_usage(&UsageRecord {
+                provider: &result.provider,
+                model: &result.model,
+                operation: "test",
+                input_tokens: result.input_tokens,
+                output_tokens: result.output_tokens,
+                cache_read_tokens: result.cache_read_tokens,
+                cache_creation_tokens: result.cache_creation_tokens,
+                estimated_cost_usd: result.estimated_cost_usd,
+                cost_known: result.cost_known,
+                session_id: None,
+                status: result.status,
+                error_message: (!result.ok).then_some(result.message.as_str()),
+            })
             .map_err(internal_err)?;
     }
     Ok(Json(result))

@@ -34,7 +34,10 @@ pub struct LlmCallResult {
     pub memories: Result<Vec<ExtractedMemory>, String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub cost_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,7 +49,10 @@ pub struct ConnectionTestResult {
     pub latency_ms: u64,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub estimated_cost_usd: f64,
+    pub cost_known: bool,
     pub message: String,
 }
 
@@ -93,7 +99,10 @@ impl MemoryLlmClient {
                 .map_err(|_| "The model response did not contain a valid memory extraction".into()),
             input_tokens: raw.input_tokens,
             output_tokens: raw.output_tokens,
+            cache_read_tokens: raw.cache_read_tokens,
+            cache_creation_tokens: raw.cache_creation_tokens,
             estimated_cost_usd: raw.cost_usd,
+            cost_known: raw.cost_known,
         })
     }
 
@@ -108,12 +117,15 @@ impl MemoryLlmClient {
                 latency_ms: 0,
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
                 estimated_cost_usd: 0.0,
+                cost_known: true,
                 message: "Distillation is off. No model request was sent.".into(),
             };
         }
         let start = std::time::Instant::now();
-        let ((input_tokens, output_tokens, estimated_cost_usd), error) = match self
+        let (usage, error) = match self
             .complete_json(
                 settings,
                 r#"Return one memory as JSON in this shape: {"memories":[{"scope":"project","type":"bugfix","title":"...","summary":"...","content":"..."}]}."#,
@@ -131,13 +143,34 @@ impl MemoryLlmClient {
                 let error = (!valid).then(|| {
                     "The model responded but could not produce a valid sample memory.".into()
                 });
-                ((raw.input_tokens, raw.output_tokens, raw.cost_usd), error)
+                (
+                    (
+                        raw.input_tokens,
+                        raw.output_tokens,
+                        raw.cache_read_tokens,
+                        raw.cache_creation_tokens,
+                        raw.cost_usd,
+                        raw.cost_known,
+                    ),
+                    error,
+                )
             }
             Err(e) => (
-                (0, 0, 0.0),
-                Some(format!("Connection failed: {}", redact_secrets(&e.to_string()))),
+                (0, 0, 0, 0, 0.0, true),
+                Some(format!(
+                    "Connection failed: {}",
+                    redact_secrets(&e.to_string())
+                )),
             ),
         };
+        let (
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            estimated_cost_usd,
+            cost_known,
+        ) = usage;
         let ok = error.is_none();
         ConnectionTestResult {
             ok,
@@ -147,7 +180,10 @@ impl MemoryLlmClient {
             latency_ms: start.elapsed().as_millis() as u64,
             input_tokens,
             output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
             estimated_cost_usd,
+            cost_known,
             message: error.unwrap_or_else(|| "The model returned a valid sample memory.".into()),
         }
     }
@@ -250,20 +286,26 @@ impl MemoryLlmClient {
             .to_string();
         let input_tokens = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0).max(0);
         let output_tokens = v["usage"]["completion_tokens"].as_i64().unwrap_or(0).max(0);
+        let (cache_read_tokens, cache_creation_tokens) = extract_openai_cache_tokens(&v["usage"]);
         let reported_cost = v["usage"]["cost"].as_f64().filter(|cost| *cost >= 0.0);
-        let cost_usd = reported_cost.unwrap_or_else(|| {
-            if settings.is_local_base_url() {
-                0.0
-            } else {
-                estimate_cost_usd(&settings.provider, &model, input_tokens, output_tokens)
-            }
-        });
+        let (cost_usd, cost_known) = resolve_completion_cost(
+            reported_cost,
+            settings.is_local_base_url(),
+            &settings.provider,
+            &model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+        );
 
         Ok(RawCompletion {
             text,
             input_tokens,
             output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
             cost_usd,
+            cost_known,
         })
     }
 
@@ -325,17 +367,28 @@ impl MemoryLlmClient {
             .as_i64()
             .unwrap_or(0)
             .max(0);
-        let cost_usd = if settings.is_local_base_url() {
-            0.0
-        } else {
-            estimate_cost_usd("gemini", &model, input_tokens, output_tokens)
-        };
+        let cache_read_tokens = v["usageMetadata"]["cachedContentTokenCount"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(0);
+        let (cost_usd, cost_known) = resolve_completion_cost(
+            None,
+            settings.is_local_base_url(),
+            "gemini",
+            &model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+        );
 
         Ok(RawCompletion {
             text,
             input_tokens,
             output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens: 0,
             cost_usd,
+            cost_known,
         })
     }
 
@@ -383,11 +436,15 @@ impl MemoryLlmClient {
             .as_i64()
             .unwrap_or((text.len() / 4) as i64)
             .max(0);
+        let (cache_read_tokens, cache_creation_tokens) = extract_openai_cache_tokens(&v["usage"]);
         Ok(RawCompletion {
             text,
             input_tokens,
             output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
             cost_usd: 0.0,
+            cost_known: true,
         })
     }
 
@@ -429,8 +486,11 @@ impl MemoryLlmClient {
         Ok(RawCompletion {
             input_tokens: (combined.len() / 4) as i64,
             output_tokens: (text.len() / 4) as i64,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             text,
             cost_usd: 0.0,
+            cost_known: true,
         })
     }
 
@@ -468,8 +528,11 @@ impl MemoryLlmClient {
         Ok(RawCompletion {
             input_tokens: (combined.len() / 4) as i64,
             output_tokens: (text.len() / 4) as i64,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             text,
             cost_usd: 0.0,
+            cost_known: true,
         })
     }
 
@@ -661,7 +724,45 @@ struct RawCompletion {
     text: String,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_creation_tokens: i64,
     cost_usd: f64,
+    cost_known: bool,
+}
+
+fn extract_openai_cache_tokens(usage: &serde_json::Value) -> (i64, i64) {
+    let cache_read = usage["prompt_tokens_details"]["cached_tokens"]
+        .as_i64()
+        .or_else(|| usage["cache_read_input_tokens"].as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let cache_creation = usage["prompt_tokens_details"]["cache_write_tokens"]
+        .as_i64()
+        .or_else(|| usage["cache_creation_input_tokens"].as_i64())
+        .unwrap_or(0)
+        .max(0);
+    (cache_read, cache_creation)
+}
+
+fn resolve_completion_cost(
+    reported_cost: Option<f64>,
+    is_local: bool,
+    provider: &str,
+    model: &str,
+    in_tokens: i64,
+    out_tokens: i64,
+    cache_read_tokens: i64,
+) -> (f64, bool) {
+    if let Some(cost) = reported_cost {
+        return (cost, true);
+    }
+    if is_local {
+        return (0.0, true);
+    }
+    match estimate_cost_usd(provider, model, in_tokens, out_tokens, cache_read_tokens) {
+        Some(cost) => (cost, true),
+        None => (0.0, false),
+    }
 }
 
 /// Renders the prompt's event lines and returns how many leading events it included,
@@ -759,22 +860,46 @@ pub fn parse_extraction_json(raw: &str) -> Result<ExtractionEnvelope> {
     })
 }
 
-pub fn estimate_cost_usd(provider: &str, model: &str, in_tokens: i64, out_tokens: i64) -> f64 {
+/// Strict no-guess pricing: returns `None` when a remote model's tariff is not in the known table,
+/// so the ledger records `cost_known = false` instead of fabricating a USD estimate.
+pub fn estimate_cost_usd(
+    provider: &str,
+    model: &str,
+    in_tokens: i64,
+    out_tokens: i64,
+    cache_read_tokens: i64,
+) -> Option<f64> {
     let m = model.to_ascii_lowercase();
-    if provider == "ollama" || provider.starts_with("cli_") || m.ends_with(":free") {
-        return 0.0;
+    if provider == "none"
+        || provider == "ollama"
+        || provider.starts_with("cli_")
+        || m.ends_with(":free")
+    {
+        return Some(0.0);
     }
-    // Approximate USD per 1M tokens (input, output) for common fast distillation models
-    let (in_rate, out_rate) = if m.contains("flash-lite") || m.contains("nano") {
-        (0.10, 0.40)
+    // Approximate USD per 1M tokens (input, cache_read, output) for known models.
+    let (in_rate, cache_read_rate, out_rate) = if m.contains("flash-lite") || m.contains("nano") {
+        (0.10, 0.01, 0.40)
     } else if m.contains("flash") || m.contains("mini") || m.contains("deepseek") {
-        (0.25, 1.00)
+        (0.25, 0.025, 1.00)
     } else if m.contains("haiku") {
-        (0.80, 4.00)
+        (0.80, 0.08, 4.00)
+    } else if m.contains("sonnet") {
+        (3.00, 0.30, 15.00)
+    } else if m.contains("opus") {
+        (15.00, 1.50, 75.00)
+    } else if m.contains("gpt-4o") || m.contains("gpt-5") {
+        (2.50, 0.25, 10.00)
     } else {
-        (0.50, 2.00)
+        return None;
     };
-    ((in_tokens as f64 / 1_000_000.0) * in_rate) + ((out_tokens as f64 / 1_000_000.0) * out_rate)
+    let cached = cache_read_tokens.clamp(0, in_tokens.max(0));
+    let uncached_in = in_tokens.max(0).saturating_sub(cached);
+    Some(
+        ((uncached_in as f64 / 1_000_000.0) * in_rate)
+            + ((cached as f64 / 1_000_000.0) * cache_read_rate)
+            + ((out_tokens.max(0) as f64 / 1_000_000.0) * out_rate),
+    )
 }
 
 #[cfg(test)]
@@ -790,18 +915,56 @@ mod tests {
     }
 
     #[test]
-    fn free_and_ollama_models_estimate_zero_cost() {
+    fn free_ollama_known_and_unknown_model_pricing() {
         assert_eq!(
-            estimate_cost_usd("ollama", "qwen2.5-coder:7b", 5000, 500),
-            0.0
+            estimate_cost_usd("ollama", "qwen2.5-coder:7b", 5000, 500, 0),
+            Some(0.0)
         );
         assert_eq!(
-            estimate_cost_usd("openrouter", "cohere/north-mini:free", 5000, 500),
-            0.0
+            estimate_cost_usd("openrouter", "cohere/north-mini:free", 5000, 500, 0),
+            Some(0.0)
         );
-        assert!(
-            estimate_cost_usd("openrouter", "google/gemini-2.5-flash-lite", 10_000, 1_000) > 0.0
+        let uncached = estimate_cost_usd(
+            "openrouter",
+            "google/gemini-2.5-flash-lite",
+            10_000,
+            1_000,
+            0,
+        )
+        .unwrap();
+        let cached = estimate_cost_usd(
+            "openrouter",
+            "google/gemini-2.5-flash-lite",
+            10_000,
+            1_000,
+            8_000,
+        )
+        .unwrap();
+        assert!(uncached > cached && cached > 0.0);
+        // Unknown remote model returns None instead of fabricating a guess.
+        assert_eq!(
+            estimate_cost_usd(
+                "openai_compatible",
+                "acme/custom-distiller-v1",
+                10_000,
+                1_000,
+                0
+            ),
+            None
         );
+    }
+
+    #[test]
+    fn extracts_openai_and_anthropic_cache_token_fields() {
+        let openai = json!({
+            "prompt_tokens_details": { "cached_tokens": 1200, "cache_write_tokens": 300 }
+        });
+        assert_eq!(extract_openai_cache_tokens(&openai), (1200, 300));
+        let claude = json!({
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 150
+        });
+        assert_eq!(extract_openai_cache_tokens(&claude), (900, 150));
     }
 
     #[test]

@@ -875,29 +875,35 @@ fn usage_summary_reports_embedding_sigs_today_ops_and_local_only_projects() {
         )
         .unwrap();
 
-    db.record_usage(
-        "openrouter",
-        "deepseek",
-        "distill",
-        100,
-        20,
-        0.01,
-        None,
-        "ok",
-        None,
-    )
+    db.record_usage(&UsageRecord {
+        provider: "openrouter",
+        model: "deepseek",
+        operation: "distill",
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: 40,
+        cache_creation_tokens: 10,
+        estimated_cost_usd: 0.01,
+        cost_known: true,
+        session_id: None,
+        status: "ok",
+        error_message: None,
+    })
     .unwrap();
-    db.record_usage(
-        "openai_compatible",
-        "ads-embedding",
-        "embed",
-        50,
-        0,
-        0.0,
-        None,
-        "ok",
-        None,
-    )
+    db.record_usage(&UsageRecord {
+        provider: "openai_compatible",
+        model: "ads-embedding",
+        operation: "embed",
+        input_tokens: 50,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        estimated_cost_usd: 0.0,
+        cost_known: false,
+        session_id: None,
+        status: "ok",
+        error_message: None,
+    })
     .unwrap();
 
     let summary = db
@@ -1367,4 +1373,188 @@ fn search_memories_with_extra_project_ids_includes_child_projects() {
     assert!(strict_ids.contains(&m_global.id.as_str()));
     assert!(!strict_ids.contains(&m_child.id.as_str()));
     assert!(!strict_ids.contains(&m_other.id.as_str()));
+}
+
+#[test]
+fn trigram_fts_finds_substring_paths_and_camel_case_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryDb::open(&dir.path().join("trigram.db")).unwrap();
+    db.upsert_project(&ProjectIdentity {
+        id: "proj_tri".into(),
+        name: "app".into(),
+        remote_url: None,
+        root_path: "/tmp/app".into(),
+        branch: None,
+    })
+    .unwrap();
+
+    let created = db
+        .create_memory(
+            NewMemoryInput {
+                scope: Some("project".into()),
+                project_id: Some("proj_tri".into()),
+                session_id: None,
+                source_client: Some("antigravity".into()),
+                memory_type: "architecture".into(),
+                title: "useStreamData hook retries SSE reconnects".into(),
+                summary: "Handles EventSource reconnect backoff".into(),
+                content: "Keeps UI synced cleanly".into(),
+                files: Some(vec!["ui/src/controllers/useStreamData.ts".into()]),
+                tags: Some(vec!["sqlite_vec_index".into()]),
+                status: Some("active".into()),
+                supersedes_id: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Mid-identifier substring ("StreamData") fails unicode61 prefix match, succeeds via trigram.
+    let hits = db
+        .search_memories(
+            &SearchFilter {
+                query: Some("StreamData".into()),
+                project_id: Some("proj_tri".into()),
+                explain: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, created.id);
+    let exp = hits[0].explain.as_ref().unwrap();
+    assert_eq!(exp.fts_rank, None);
+    assert_eq!(exp.trigram_rank, Some(1));
+
+    // Path substring ("controllers/useStreamData.ts") also resolves via trigram index.
+    let path_hits = db
+        .search_memories(
+            &SearchFilter {
+                query: Some("controllers/useStreamData.ts".into()),
+                project_id: Some("proj_tri".into()),
+                explain: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(path_hits.len(), 1);
+    assert_eq!(path_hits[0].explain.as_ref().unwrap().trigram_rank, Some(1));
+}
+
+#[test]
+fn compaction_snapshot_summarizes_session_state_and_redacts_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryDb::open(&dir.path().join("compact.db")).unwrap();
+    db.upsert_project(&ProjectIdentity {
+        id: "proj_c".into(),
+        name: "demo".into(),
+        remote_url: None,
+        root_path: "/tmp/demo".into(),
+        branch: Some("feat/compact".into()),
+    })
+    .unwrap();
+    let sess = db
+        .upsert_session("proj_c", "claude-code", "ext-c1", Some("feat/compact"))
+        .unwrap();
+
+    // Empty session yields empty snapshot.
+    assert!(
+        db.build_compaction_snapshot(&sess.id, 1_200)
+            .unwrap()
+            .is_empty()
+    );
+
+    db.insert_raw_event(
+        &sess.id,
+        "proj_c",
+        "claude-code",
+        "prompt",
+        None,
+        r#"{"prompt":"Fix auth middleware with Bearer sk-or-v1-1234567890abcdefghijklmnop"}"#,
+    )
+    .unwrap();
+    db.insert_raw_event(
+        &sess.id,
+        "proj_c",
+        "claude-code",
+        "tool_use",
+        Some("Edit"),
+        r#"{"tool":"Edit","input":{"file_path":"src/server.rs"}}"#,
+    )
+    .unwrap();
+    db.insert_raw_event(
+        &sess.id,
+        "proj_c",
+        "claude-code",
+        "tool_error",
+        Some("Bash"),
+        r#"{"tool":"Bash","input":{"command":"cargo test"},"output":"error[E0425]: cannot find value"}"#,
+    )
+    .unwrap();
+
+    let snap = db.build_compaction_snapshot(&sess.id, 1_200).unwrap();
+    assert!(snap.contains("## Compaction Resume"), "{snap}");
+    assert!(snap.contains("feat/compact"), "{snap}");
+    assert!(snap.contains("src/server.rs"), "{snap}");
+    assert!(snap.contains("error[E0425]"), "{snap}");
+    assert!(!snap.contains("sk-or-v1-1234567890"), "{snap}");
+    assert!(snap.len() <= 1_200);
+}
+
+#[test]
+fn usage_ledger_tracks_cache_tokens_and_unpriced_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MemoryDb::open(&dir.path().join("usage_cache.db")).unwrap();
+    db.record_usage(&UsageRecord {
+        provider: "openrouter",
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        operation: "distill",
+        input_tokens: 1_000,
+        output_tokens: 120,
+        cache_read_tokens: 750,
+        cache_creation_tokens: 50,
+        estimated_cost_usd: 0.00025,
+        cost_known: true,
+        session_id: None,
+        status: "ok",
+        error_message: None,
+    })
+    .unwrap();
+    db.record_usage(&UsageRecord {
+        provider: "openai_compatible",
+        model: "custom/internal-model",
+        operation: "embed",
+        input_tokens: 400,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        estimated_cost_usd: 0.0,
+        cost_known: false,
+        session_id: None,
+        status: "ok",
+        error_message: None,
+    })
+    .unwrap();
+
+    let summary = db
+        .usage_summary(&Settings::for_testing(), "fts_only".into())
+        .unwrap();
+    assert_eq!(summary.today_cache_read_tokens, 750);
+    assert_eq!(summary.today_cache_creation_tokens, 50);
+    assert_eq!(summary.all_time_cache_read_tokens, 750);
+    assert_eq!(summary.today_unpriced_calls, 1);
+
+    let entries = db.recent_usage(10).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.cost_known && e.cache_read_tokens == 750)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| !e.cost_known && e.model == "custom/internal-model")
+    );
 }

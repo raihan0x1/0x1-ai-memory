@@ -243,7 +243,11 @@ pub async fn handle_hook(
                     distill.queue_session(h.session_id.clone());
                 }
             }
-            if detail.briefing.is_empty() {
+            let compaction_snapshot =
+                load_compaction_snapshot(db, &session.id, source.as_deref(), is_paused);
+            let combined_briefing =
+                combine_briefing_and_compaction(&detail.briefing, &compaction_snapshot);
+            if combined_briefing.is_empty() {
                 return json!({});
             }
             if !included_ids.is_empty() {
@@ -263,8 +267,13 @@ pub async fn handle_hook(
                     })
                 })
                 .collect();
+            let trigger = if compaction_snapshot.is_empty() {
+                "session_start"
+            } else {
+                "compact_resume"
+            };
             let mut recall_payload = json!({
-                "trigger": "session_start",
+                "trigger": trigger,
                 "memory_ids": included_ids,
             });
             if !handoff_session_ids.is_empty() {
@@ -283,7 +292,7 @@ pub async fn handle_hook(
             format_context_injection(
                 &client,
                 "SessionStart",
-                &detail.briefing,
+                &combined_briefing,
                 detail.memory_count,
             )
         }
@@ -381,27 +390,65 @@ pub async fn handle_hook(
                 let _ = db.end_session(&session.id);
             }
             if client == "opencode" && event_name == "PreCompact" {
-                let (detail, _, _) = db
-                    .build_session_briefing_for_start(
-                        &project.id,
-                        &session.id,
-                        settings.session_start_token_budget,
-                        false,
-                    )
-                    .unwrap_or_default();
-                if !detail.briefing.is_empty() {
-                    return format_context_injection(
-                        &client,
-                        "PreCompact",
-                        &detail.briefing,
-                        detail.memory_count,
-                    );
-                }
+                return build_opencode_precompact_response(
+                    db,
+                    &project.id,
+                    &session.id,
+                    is_paused,
+                    settings.session_start_token_budget,
+                );
             }
             json!({})
         }
         _ => json!({}),
     }
+}
+
+const COMPACTION_SNAPSHOT_MAX_CHARS: usize = 1_200;
+
+fn load_compaction_snapshot(
+    db: &MemoryDb,
+    session_id: &str,
+    source: Option<&str>,
+    is_paused: bool,
+) -> String {
+    if is_paused || source != Some("compact") {
+        return String::new();
+    }
+    db.build_compaction_snapshot(session_id, COMPACTION_SNAPSHOT_MAX_CHARS)
+        .unwrap_or_default()
+}
+
+fn combine_briefing_and_compaction(briefing: &str, snapshot: &str) -> String {
+    match (briefing.trim().is_empty(), snapshot.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => briefing.to_string(),
+        (true, false) => format!("# 0x1-ai-memory (Compaction Resume)\n{snapshot}"),
+        (false, false) => format!("{briefing}\n\n{snapshot}"),
+    }
+}
+
+fn build_opencode_precompact_response(
+    db: &MemoryDb,
+    project_id: &str,
+    session_id: &str,
+    is_paused: bool,
+    token_budget: usize,
+) -> Value {
+    let (detail, _, _) = db
+        .build_session_briefing_for_start(project_id, session_id, token_budget, false)
+        .unwrap_or_default();
+    let snapshot = if is_paused {
+        String::new()
+    } else {
+        db.build_compaction_snapshot(session_id, COMPACTION_SNAPSHOT_MAX_CHARS)
+            .unwrap_or_default()
+    };
+    let combined = combine_briefing_and_compaction(&detail.briefing, &snapshot);
+    if combined.is_empty() {
+        return json!({});
+    }
+    format_context_injection("opencode", "PreCompact", &combined, detail.memory_count)
 }
 
 fn json_error_is_present(val: Option<&Value>) -> bool {
@@ -421,6 +468,24 @@ fn is_legacy_unknown_project_record(project: &Project) -> bool {
         && project.root_paths[0] == "/"
 }
 
+fn prompt_recall_keeps_hit(exp: &crate::models::SearchExplain, has_vector: bool) -> bool {
+    if !has_vector {
+        return exp.fts_rank.is_some() || exp.trigram_rank.is_some();
+    }
+    let sig = exp.model_sig.as_deref().unwrap_or("");
+    let (pure_knn_max, hybrid_knn_max, top_fts_knn_max) = if sig.starts_with("local_onnx:") {
+        (0.66, 0.74, 0.78)
+    } else {
+        (0.36, 0.42, 0.50)
+    };
+    let max_dist = match (exp.fts_rank, exp.trigram_rank) {
+        (Some(1), _) => top_fts_knn_max,
+        (Some(_), _) | (None, Some(_)) => hybrid_knn_max,
+        (None, None) => pure_knn_max,
+    };
+    exp.knn_distance.is_some_and(|d| d <= max_dist)
+}
+
 /// Filters prompt-hook recall hits using model-calibrated KNN distance cutoffs (when vectorized)
 /// or strict FTS matches (when vectorless), stripping `pin_boost` so SessionStart pins don't crowd hooks.
 fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<MemoryHit> {
@@ -429,24 +494,7 @@ fn filter_prompt_recall_hits(hits: Vec<MemoryHit>, has_vector: bool) -> Vec<Memo
         let Some(exp) = hit.explain.take() else {
             continue;
         };
-        let keep = if has_vector {
-            let sig = exp.model_sig.as_deref().unwrap_or("");
-            let (pure_knn_max, hybrid_knn_max, top_fts_knn_max) = if sig.starts_with("local_onnx:")
-            {
-                (0.66, 0.74, 0.78)
-            } else {
-                (0.36, 0.42, 0.50)
-            };
-            let max_dist = match exp.fts_rank {
-                Some(1) => top_fts_knn_max,
-                Some(_) => hybrid_knn_max,
-                None => pure_knn_max,
-            };
-            exp.knn_distance.is_some_and(|d| d <= max_dist)
-        } else {
-            exp.fts_rank.is_some()
-        };
-        if keep {
+        if prompt_recall_keeps_hit(&exp, has_vector) {
             hit.score -= exp.pin_boost;
             filtered.push(hit);
         }
@@ -2026,5 +2074,106 @@ mod tests {
         )
         .await;
         assert!(!out.to_string().contains(&shared), "{out}");
+    }
+
+    #[tokio::test]
+    async fn compaction_resume_injects_session_state_on_claude_compact_start_and_opencode_precompact()
+     {
+        let (_tmp, repo) = make_temp_git_repo("compact-proj");
+        let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
+        let cwd = repo.to_string_lossy().to_string();
+
+        // Capture a prompt + edit + error in a brand-new project with zero distilled memories.
+        let _ = handle_hook(
+            "claude-code",
+            Some("UserPromptSubmit"),
+            json!({ "cwd": cwd, "session_id": "s-cmp", "prompt": "Refactor compaction resume hook" }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let _ = handle_hook(
+            "claude-code",
+            Some("PostToolUse"),
+            json!({
+                "cwd": cwd,
+                "session_id": "s-cmp",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "src/hooks.rs" }
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let _ = handle_hook(
+            "claude-code",
+            Some("PostToolUseFailure"),
+            json!({
+                "cwd": cwd,
+                "session_id": "s-cmp",
+                "tool_name": "Bash",
+                "tool_input": { "command": "cargo test" },
+                "error": "test hooks::compact failed"
+            }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+
+        // Post-compact SessionStart injects the deterministic Compaction Resume block even with 0 memories.
+        let claude_res = handle_hook(
+            "claude-code",
+            Some("SessionStart"),
+            json!({ "cwd": cwd, "session_id": "s-cmp", "source": "compact" }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let ctx = claude_res["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(ctx.contains("Compaction Resume"), "{ctx}");
+        assert!(ctx.contains("src/hooks.rs"), "{ctx}");
+        assert!(ctx.contains("Refactor compaction resume hook"), "{ctx}");
+        assert!(ctx.contains("test hooks::compact failed"), "{ctx}");
+
+        // OpenCode PreCompact also includes the live session Compaction Resume block.
+        let _ = handle_hook(
+            "opencode",
+            Some("UserPromptSubmit"),
+            json!({ "directory": cwd, "sessionID": "oc-cmp", "prompt": "Fix trigram FTS migration" }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let oc_res = handle_hook(
+            "opencode",
+            Some("PreCompact"),
+            json!({ "directory": cwd, "sessionID": "oc-cmp" }),
+            &db,
+            &embedder,
+            &distill,
+            &tx,
+            &state,
+        )
+        .await;
+        let oc_ctx = oc_res["additionalContext"].as_str().unwrap_or_default();
+        assert!(oc_ctx.contains("Compaction Resume"), "{oc_ctx}");
+        assert!(oc_ctx.contains("Fix trigram FTS migration"), "{oc_ctx}");
     }
 }

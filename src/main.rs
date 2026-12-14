@@ -1063,6 +1063,9 @@ async fn run_mcp_stdio(paths: AppPaths, port: u16) -> Result<()> {
 
 fn format_explain_line(score: f64, exp: &SearchExplain) -> String {
     let fts = exp.fts_rank.map_or_else(|| "-".into(), |r| format!("#{r}"));
+    let tri = exp
+        .trigram_rank
+        .map_or_else(|| "-".into(), |r| format!("#{r}"));
     let knn = match (exp.knn_rank, exp.knn_distance) {
         (Some(r), Some(d)) => format!("#{r} (dist={d:.3})"),
         _ => "-".into(),
@@ -1072,7 +1075,7 @@ fn format_explain_line(score: f64, exp: &SearchExplain) -> String {
         .map_or_else(|| "-".into(), |r| format!("#{r}"));
     let sig = exp.model_sig.as_deref().unwrap_or("-");
     format!(
-        "  explain: score={score:.5} fts={fts} knn={knn} like={like} pin={:.3} rec={:.5} sig={sig}",
+        "  explain: score={score:.5} fts={fts} tri={tri} knn={knn} like={like} pin={:.3} rec={:.5} sig={sig}",
         exp.pin_boost, exp.recency_boost
     )
 }

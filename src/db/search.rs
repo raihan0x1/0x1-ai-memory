@@ -116,6 +116,18 @@ impl MemoryDb {
             }
         }
 
+        // 1b. FTS5 trigram pass for substring paths, filenames, and camelCase/snake_case symbols
+        run_trigram_fts_pass(
+            conn,
+            filter,
+            query,
+            include_inactive,
+            want_explain,
+            &mut rrf_scores,
+            &mut explain_map,
+            &mut fts_rowids,
+        )?;
+
         // 2. sqlite-vec KNN pass (isolated to the same embedding model signature)
         if let Some((vec, sig_opt)) = query_embedding
             && vec.len() == EMBEDDING_DIM
@@ -744,4 +756,84 @@ pub(super) fn sanitize_fts_query(raw: &str) -> Option<String> {
         })
         .collect();
     Some(tokens.join(" OR "))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_trigram_fts_pass(
+    conn: &Connection,
+    filter: &SearchFilter,
+    query: &str,
+    include_inactive: bool,
+    want_explain: bool,
+    rrf_scores: &mut HashMap<i64, f64>,
+    explain_map: &mut HashMap<i64, SearchExplain>,
+    fts_rowids: &mut Vec<i64>,
+) -> Result<()> {
+    const TRIGRAM_RRF_K: f64 = 15.0;
+    const TRIGRAM_WEIGHT: f64 = 0.75;
+    // When word-level FTS already matched, restrict trigram to path/code-shaped tokens so plain
+    // words like "port" or "log" do not pull in unrelated substrings ("import", "catalog").
+    let code_tokens_only = !fts_rowids.is_empty();
+    let Some(trigram_query) = sanitize_trigram_query(query, code_tokens_only) else {
+        return Ok(());
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.rowid FROM memories_fts_trigram
+             JOIN memories m ON m.rowid = memories_fts_trigram.rowid
+             WHERE memories_fts_trigram MATCH ?1 AND {MEMORY_FILTER_PREDICATE}
+             ORDER BY bm25(memories_fts_trigram, 4.0, 2.5, 3.0) LIMIT 40"
+    ))?;
+    let rows = stmt
+        .query_map(
+            memory_filter_params(trigram_query, filter, include_inactive),
+            |r| r.get::<_, i64>(0),
+        )?
+        .filter_map(Result::ok);
+    for (rank, rowid) in rows.enumerate() {
+        if !fts_rowids.contains(&rowid) {
+            *rrf_scores.entry(rowid).or_insert(0.0) +=
+                TRIGRAM_WEIGHT / (TRIGRAM_RRF_K + (rank as f64) + 1.0);
+            fts_rowids.push(rowid);
+        }
+        if want_explain {
+            explain_map.entry(rowid).or_default().trigram_rank = Some(rank + 1);
+        }
+    }
+    Ok(())
+}
+
+fn is_code_or_path_token(tok: &str) -> bool {
+    let has_delimiter = tok
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '.' | '_' | '-' | ':'));
+    let has_inner_camel =
+        tok.chars().skip(1).any(char::is_uppercase) && tok.chars().any(char::is_lowercase);
+    has_delimiter || has_inner_camel
+}
+
+pub(super) fn sanitize_trigram_query(raw: &str, code_tokens_only: bool) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut terms: Vec<String> = Vec::new();
+    for piece in raw.split_whitespace() {
+        let trimmed = piece.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '?' | '!'
+            )
+        });
+        if trimmed.chars().count() < 3 || is_fts_stopword(trimmed) {
+            continue;
+        }
+        if code_tokens_only && !is_code_or_path_token(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            let escaped = trimmed.replace('"', "\"\"");
+            terms.push(format!("\"{escaped}\""));
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    (!terms.is_empty()).then(|| terms.join(" OR "))
 }

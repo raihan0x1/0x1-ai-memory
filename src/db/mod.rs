@@ -14,6 +14,7 @@ pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
     display_client_name, display_host_name, raw_event_stream_event, summarize_raw_payload,
 };
+pub use usage::UsageRecord;
 
 use crate::config::{EMBEDDING_DIM, Settings, ensure_parent_dir};
 use crate::models::*;
@@ -175,6 +176,30 @@ impl MemoryDb {
                 VALUES (new.rowid, new.title, new.summary, new.content, new.tags_json, new.files_json);
             END;
 
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts_trigram USING fts5(
+                title,
+                tags_json,
+                files_json,
+                content='memories',
+                content_rowid='rowid',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS memories_trigram_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts_trigram(rowid, title, tags_json, files_json)
+                VALUES (new.rowid, new.title, new.tags_json, new.files_json);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_trigram_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, title, tags_json, files_json)
+                VALUES ('delete', old.rowid, old.title, old.tags_json, old.files_json);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memories_trigram_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts_trigram(memories_fts_trigram, rowid, title, tags_json, files_json)
+                VALUES ('delete', old.rowid, old.title, old.tags_json, old.files_json);
+                INSERT INTO memories_fts_trigram(rowid, title, tags_json, files_json)
+                VALUES (new.rowid, new.title, new.tags_json, new.files_json);
+            END;
+
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
                 memory_rowid INTEGER PRIMARY KEY,
                 embedding float[{EMBEDDING_DIM}] distance_metric=cosine
@@ -187,7 +212,10 @@ impl MemoryDb {
                 operation TEXT NOT NULL,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                 estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                cost_known INTEGER NOT NULL DEFAULT 1,
                 session_id TEXT,
                 status TEXT NOT NULL DEFAULT 'ok',
                 error_message TEXT,
@@ -247,22 +275,26 @@ impl MemoryDb {
                 params![Utc::now().to_rfc3339()],
             )?;
         }
-        let has_host: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'host')",
-            [],
-            |r| r.get(0),
+        ensure_column_locked(&conn, "sessions", "host", "host TEXT")?;
+        ensure_column_locked(&conn, "memories", "deleted_at", "deleted_at TEXT")?;
+        ensure_column_locked(
+            &conn,
+            "usage_ledger",
+            "cache_read_tokens",
+            "cache_read_tokens INTEGER NOT NULL DEFAULT 0",
         )?;
-        if !has_host {
-            conn.execute("ALTER TABLE sessions ADD COLUMN host TEXT", [])?;
-        }
-        let has_deleted_at: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'deleted_at')",
-            [],
-            |r| r.get(0),
+        ensure_column_locked(
+            &conn,
+            "usage_ledger",
+            "cache_creation_tokens",
+            "cache_creation_tokens INTEGER NOT NULL DEFAULT 0",
         )?;
-        if !has_deleted_at {
-            conn.execute("ALTER TABLE memories ADD COLUMN deleted_at TEXT", [])?;
-        }
+        ensure_column_locked(
+            &conn,
+            "usage_ledger",
+            "cost_known",
+            "cost_known INTEGER NOT NULL DEFAULT 1",
+        )?;
         // Backfill model metadata for pre-existing vectors idempotently.
         let fallback_sig = fallback_embedding_signature_locked(&conn);
         conn.execute(
@@ -270,6 +302,25 @@ impl MemoryDb {
              SELECT memory_rowid, ?1, ?2 FROM memories_vec",
             params![fallback_sig, Utc::now().to_rfc3339()],
         )?;
+        // One-time rebuild of trigram FTS index for existing databases.
+        let trigram_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = '_meta:trigram_fts_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if trigram_done.is_none() {
+            conn.execute(
+                "INSERT INTO memories_fts_trigram(memories_fts_trigram) VALUES('rebuild')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('_meta:trigram_fts_v1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
         Ok(())
     }
 
@@ -610,6 +661,23 @@ pub(super) fn read_active_embedding_signature_locked(conn: &Connection) -> Optio
     get_settings_locked(conn)
         .ok()
         .and_then(|s| crate::embed::active_embedding_signature(&s))
+}
+
+fn ensure_column_locked(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_ddl: &str,
+) -> Result<()> {
+    let has_col: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+        params![column],
+        |r| r.get(0),
+    )?;
+    if !has_col {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_ddl}"), [])?;
+    }
+    Ok(())
 }
 
 pub(super) fn fallback_embedding_signature_locked(conn: &Connection) -> String {

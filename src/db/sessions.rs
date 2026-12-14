@@ -1,7 +1,7 @@
 use super::MemoryDb;
 use crate::models::*;
 use crate::project::ProjectIdentity;
-use crate::scrub::{scrub_and_truncate, scrub_json_bounded};
+use crate::scrub::{redact_secrets, scrub_and_truncate, scrub_json_bounded};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -697,6 +697,237 @@ impl MemoryDb {
         )?;
         Ok(n1 + n2)
     }
+
+    /// Builds a deterministic (<300 token, 0 LLM) snapshot of the active session's state
+    /// for post-compaction recovery from already-captured `raw_events` and session memories.
+    pub fn build_compaction_snapshot(&self, session_id: &str, max_chars: usize) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        let branch: Option<String> = conn
+            .query_row(
+                "SELECT branch FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|b: &String| !b.trim().is_empty());
+
+        let mut ev_stmt = conn.prepare(
+            "SELECT event_type, tool_name, payload_json FROM raw_events
+             WHERE session_id = ?1 AND event_type IN ('prompt', 'tool_use', 'tool_error')
+             ORDER BY created_at DESC, id DESC LIMIT 40",
+        )?;
+        let raw_rows: Vec<(String, Option<String>, String)> = ev_stmt
+            .query_map(params![session_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut mem_stmt = conn.prepare(
+            "SELECT id, title FROM memories
+             WHERE session_id = ?1 AND status IN ('active', 'pinned')
+             ORDER BY updated_at DESC LIMIT 3",
+        )?;
+        let memories: Vec<(String, String)> = mem_stmt
+            .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+
+        let items = collect_compaction_items(&raw_rows);
+        Ok(render_compaction_snapshot(
+            branch.as_deref(),
+            &items,
+            &memories,
+            max_chars,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct CompactionItems {
+    prompts: Vec<String>,
+    files: Vec<String>,
+    errors: Vec<String>,
+    commands: Vec<String>,
+}
+
+fn collect_compaction_items(rows: &[(String, Option<String>, String)]) -> CompactionItems {
+    let mut items = CompactionItems::default();
+    for (event_type, tool_name, payload_json) in rows {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(payload_json) {
+            record_compaction_event(&mut items, event_type, tool_name.as_deref(), &parsed);
+        }
+    }
+    items.prompts.reverse();
+    items.errors.reverse();
+    items.commands.reverse();
+    items
+}
+
+fn record_compaction_event(
+    items: &mut CompactionItems,
+    event_type: &str,
+    tool_name: Option<&str>,
+    parsed: &serde_json::Value,
+) {
+    match event_type {
+        "prompt" => push_opt(&mut items.prompts, extract_snapshot_prompt(parsed), 3),
+        "tool_error" => {
+            push_opt(
+                &mut items.errors,
+                extract_snapshot_error(tool_name, parsed),
+                2,
+            );
+            push_opt(&mut items.files, extract_snapshot_file(parsed), 8);
+        }
+        "tool_use" => match extract_snapshot_file(parsed) {
+            Some(file) => push_unique_bounded(&mut items.files, file, 8),
+            None => push_opt(&mut items.commands, extract_snapshot_command(parsed), 3),
+        },
+        _ => {}
+    }
+}
+
+fn push_opt(target: &mut Vec<String>, item: Option<String>, max_items: usize) {
+    if let Some(val) = item {
+        push_unique_bounded(target, val, max_items);
+    }
+}
+
+fn extract_snapshot_prompt(parsed: &serde_json::Value) -> Option<String> {
+    let raw = parsed.get("prompt")?.as_str()?;
+    let cleaned = redact_secrets(raw).replace("[PRIVATE]", "");
+    collapse_and_truncate(&cleaned, 140)
+}
+
+fn extract_snapshot_file(parsed: &serde_json::Value) -> Option<String> {
+    let input = parsed.get("input")?;
+    let raw = input
+        .get("file_path")
+        .or_else(|| input.get("Path"))
+        .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("path"))
+        .and_then(|v| v.as_str())?;
+    let cleaned = redact_secrets(raw);
+    collapse_and_truncate(&cleaned, 120)
+}
+
+fn extract_snapshot_command(parsed: &serde_json::Value) -> Option<String> {
+    let input = parsed.get("input")?;
+    let raw = input
+        .get("CommandLine")
+        .or_else(|| input.get("command"))
+        .or_else(|| input.get("cmd"))
+        .and_then(|v| v.as_str())?;
+    let cleaned = redact_secrets(raw);
+    collapse_and_truncate(&cleaned, 100)
+}
+
+fn extract_snapshot_error(tool_name: Option<&str>, parsed: &serde_json::Value) -> Option<String> {
+    let tool = tool_name.unwrap_or("tool");
+    let raw_out = parsed
+        .get("output")
+        .and_then(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    v.get("message")
+                        .and_then(|m| m.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .or_else(|| Some(v.to_string()))
+        })
+        .unwrap_or_default();
+    let detail = collapse_and_truncate(&redact_secrets(&raw_out), 140)
+        .or_else(|| extract_snapshot_command(parsed))
+        .unwrap_or_else(|| "tool failed".into());
+    Some(format!("[{tool}] {detail}"))
+}
+
+fn push_unique_bounded(target: &mut Vec<String>, item: String, max_items: usize) {
+    if target.len() < max_items && !target.iter().any(|existing| existing == &item) {
+        target.push(item);
+    }
+}
+
+fn collapse_and_truncate(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= max_chars {
+        return Some(collapsed);
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect();
+    Some(format!("{prefix}..."))
+}
+
+fn append_bounded_line(buf: &mut String, line: &str, max_chars: usize) -> bool {
+    if buf.len() + line.len() > max_chars {
+        return false;
+    }
+    buf.push_str(line);
+    true
+}
+
+fn render_compaction_snapshot(
+    branch: Option<&str>,
+    items: &CompactionItems,
+    memories: &[(String, String)],
+    max_chars: usize,
+) -> String {
+    let has_activity = !items.prompts.is_empty()
+        || !items.files.is_empty()
+        || !items.errors.is_empty()
+        || !items.commands.is_empty()
+        || !memories.is_empty();
+    if !has_activity || max_chars < 64 {
+        return String::new();
+    }
+    let mut buf = String::from("## Compaction Resume (Current Session State)\n");
+    if let Some(b) = branch {
+        append_bounded_line(&mut buf, &format!("- Branch: `{b}`\n"), max_chars);
+    }
+    if !items.files.is_empty() {
+        let joined = items
+            .files
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        append_bounded_line(&mut buf, &format!("- Files touched: {joined}\n"), max_chars);
+    }
+    for err in &items.errors {
+        append_bounded_line(&mut buf, &format!("- Recent error: {err}\n"), max_chars);
+    }
+    for prompt in &items.prompts {
+        append_bounded_line(&mut buf, &format!("- Prompt: \"{prompt}\"\n"), max_chars);
+    }
+    if !items.commands.is_empty() {
+        let joined = items
+            .commands
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        append_bounded_line(
+            &mut buf,
+            &format!("- Recent commands: {joined}\n"),
+            max_chars,
+        );
+    }
+    for (id, title) in memories {
+        append_bounded_line(
+            &mut buf,
+            &format!("- Session memory: {title} (id:{id})\n"),
+            max_chars,
+        );
+    }
+    buf.trim_end().to_string()
 }
 
 /// An unended session is an Active Session when its last activity is within this window.
@@ -821,6 +1052,7 @@ pub fn summarize_raw_payload(
             } else {
                 let prefix = match parsed.get("trigger").and_then(|v| v.as_str()) {
                     Some("session_start") => "Briefing",
+                    Some("compact_resume") => "Compaction resume",
                     _ => "Prompt recall",
                 };
                 format!("{prefix} · {mem_label}")

@@ -120,8 +120,11 @@ export interface MemoryContextResponse {
 export interface UsageSummary {
   today_input_tokens: number;
   today_output_tokens: number;
+  today_cache_read_tokens?: number;
+  today_cache_creation_tokens?: number;
   today_total_tokens: number;
   today_cost_usd: number;
+  today_unpriced_calls?: number;
   today_calls: number;
   today_blocked: number;
   last_30d_total_tokens?: number;
@@ -129,6 +132,7 @@ export interface UsageSummary {
   last_30d_calls?: number;
   all_time_input_tokens?: number;
   all_time_output_tokens?: number;
+  all_time_cache_read_tokens?: number;
   all_time_total_tokens?: number;
   all_time_cost_usd?: number;
   all_time_calls?: number;
@@ -173,7 +177,10 @@ export interface UsageEntry {
   operation: string;
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
   estimated_cost_usd: number;
+  cost_known?: boolean;
   session_id: string | null;
   status: string;
   error_message: string | null;
@@ -314,7 +321,10 @@ export interface ConnectionTestResult {
   latency_ms: number;
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
   estimated_cost_usd: number;
+  cost_known?: boolean;
   status: 'ok' | 'error' | 'budget_blocked';
   message: string;
 }

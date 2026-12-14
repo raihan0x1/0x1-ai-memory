@@ -8,6 +8,22 @@ use rusqlite::params;
 use std::path::Path;
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct UsageRecord<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub operation: &'a str,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub cost_known: bool,
+    pub session_id: Option<&'a str>,
+    pub status: &'a str,
+    pub error_message: Option<&'a str>,
+}
+
 impl MemoryDb {
     pub fn vacuum_backup_to(&self, dest: &Path) -> Result<u64> {
         if dest.exists() {
@@ -34,50 +50,47 @@ impl MemoryDb {
 
     // --- Usage Ledger & Budget ---
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_usage(
-        &self,
-        provider: &str,
-        model: &str,
-        operation: &str,
-        input_tokens: i64,
-        output_tokens: i64,
-        estimated_cost_usd: f64,
-        session_id: Option<&str>,
-        status: &str,
-        error_message: Option<&str>,
-    ) -> Result<UsageEntry> {
+    pub fn record_usage(&self, rec: &UsageRecord<'_>) -> Result<UsageEntry> {
         let conn = self.conn.lock().unwrap();
         let id = format!("usg_{}", Uuid::now_v7().simple());
         let now = Utc::now().to_rfc3339();
+        let cache_read = rec.cache_read_tokens.max(0);
+        let cache_creation = rec.cache_creation_tokens.max(0);
+        let cost_known_int = i64::from(rec.cost_known);
         conn.execute(
-            "INSERT INTO usage_ledger(id, provider, model, operation, input_tokens, output_tokens, estimated_cost_usd, session_id, status, error_message, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO usage_ledger(id, provider, model, operation, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, estimated_cost_usd, cost_known, session_id, status, error_message, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
-                provider,
-                model,
-                operation,
-                input_tokens,
-                output_tokens,
-                estimated_cost_usd,
-                session_id,
-                status,
-                error_message,
+                rec.provider,
+                rec.model,
+                rec.operation,
+                rec.input_tokens,
+                rec.output_tokens,
+                cache_read,
+                cache_creation,
+                rec.estimated_cost_usd,
+                cost_known_int,
+                rec.session_id,
+                rec.status,
+                rec.error_message,
                 now
             ],
         )?;
         Ok(UsageEntry {
             id,
-            provider: provider.to_string(),
-            model: model.to_string(),
-            operation: operation.to_string(),
-            input_tokens,
-            output_tokens,
-            estimated_cost_usd,
-            session_id: session_id.map(ToOwned::to_owned),
-            status: status.to_string(),
-            error_message: error_message.map(ToOwned::to_owned),
+            provider: rec.provider.to_string(),
+            model: rec.model.to_string(),
+            operation: rec.operation.to_string(),
+            input_tokens: rec.input_tokens,
+            output_tokens: rec.output_tokens,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation,
+            estimated_cost_usd: rec.estimated_cost_usd,
+            cost_known: rec.cost_known,
+            session_id: rec.session_id.map(ToOwned::to_owned),
+            status: rec.status.to_string(),
+            error_message: rec.error_message.map(ToOwned::to_owned),
             created_at: now,
         })
     }
@@ -97,7 +110,7 @@ impl MemoryDb {
         let conn = self.conn.lock().unwrap();
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM usage_ledger", [], |r| r.get(0))?;
         let mut stmt = conn.prepare(
-            "SELECT id, provider, model, operation, input_tokens, output_tokens, estimated_cost_usd, session_id, status, error_message, created_at
+            "SELECT id, provider, model, operation, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, estimated_cost_usd, cost_known, session_id, status, error_message, created_at
              FROM usage_ledger ORDER BY created_at DESC LIMIT ?1 OFFSET ?2",
         )?;
         let rows = stmt.query_map(params![limit, offset], |r| {
@@ -108,11 +121,14 @@ impl MemoryDb {
                 operation: r.get(3)?,
                 input_tokens: r.get(4)?,
                 output_tokens: r.get(5)?,
-                estimated_cost_usd: r.get(6)?,
-                session_id: r.get(7)?,
-                status: r.get(8)?,
-                error_message: r.get(9)?,
-                created_at: r.get(10)?,
+                cache_read_tokens: r.get(6)?,
+                cache_creation_tokens: r.get(7)?,
+                estimated_cost_usd: r.get(8)?,
+                cost_known: r.get::<_, i64>(9)? != 0,
+                session_id: r.get(10)?,
+                status: r.get(11)?,
+                error_message: r.get(12)?,
+                created_at: r.get(13)?,
             })
         })?;
         Ok((rows.filter_map(Result::ok).collect(), total.max(0) as usize))
@@ -126,7 +142,10 @@ impl MemoryDb {
         struct UsageAggregates {
             in_tok: i64,
             out_tok: i64,
+            cache_read: i64,
+            cache_creation: i64,
             cost: f64,
+            unpriced: i64,
             calls: i64,
             blocked: i64,
             tokens_30d: i64,
@@ -134,6 +153,7 @@ impl MemoryDb {
             calls_30d: i64,
             all_in_tok: i64,
             all_out_tok: i64,
+            all_cache_read: i64,
             all_cost: f64,
             all_calls: i64,
             first_usage_at: Option<String>,
@@ -148,7 +168,10 @@ impl MemoryDb {
             "SELECT
                 COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN input_tokens ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN cache_read_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN cache_creation_tokens ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+                COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 AND cost_known = 0 AND status = 'ok' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_at >= ?1 AND created_at < ?2 AND status = 'budget_blocked' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN created_at >= ?3 THEN input_tokens + output_tokens ELSE 0 END), 0),
@@ -156,6 +179,7 @@ impl MemoryDb {
                 COALESCE(SUM(CASE WHEN created_at >= ?3 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(input_tokens), 0),
                 COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0),
                 COUNT(*),
                 MIN(created_at)
@@ -165,24 +189,31 @@ impl MemoryDb {
                 Ok(UsageAggregates {
                     in_tok: r.get(0)?,
                     out_tok: r.get(1)?,
-                    cost: r.get(2)?,
-                    calls: r.get(3)?,
-                    blocked: r.get(4)?,
-                    tokens_30d: r.get(5)?,
-                    cost_30d: r.get(6)?,
-                    calls_30d: r.get(7)?,
-                    all_in_tok: r.get(8)?,
-                    all_out_tok: r.get(9)?,
-                    all_cost: r.get(10)?,
-                    all_calls: r.get(11)?,
-                    first_usage_at: r.get(12)?,
+                    cache_read: r.get(2)?,
+                    cache_creation: r.get(3)?,
+                    cost: r.get(4)?,
+                    unpriced: r.get(5)?,
+                    calls: r.get(6)?,
+                    blocked: r.get(7)?,
+                    tokens_30d: r.get(8)?,
+                    cost_30d: r.get(9)?,
+                    calls_30d: r.get(10)?,
+                    all_in_tok: r.get(11)?,
+                    all_out_tok: r.get(12)?,
+                    all_cache_read: r.get(13)?,
+                    all_cost: r.get(14)?,
+                    all_calls: r.get(15)?,
+                    first_usage_at: r.get(16)?,
                 })
             },
         )?;
         let UsageAggregates {
             in_tok,
             out_tok,
+            cache_read,
+            cache_creation,
             cost,
+            unpriced,
             calls,
             blocked,
             tokens_30d,
@@ -190,6 +221,7 @@ impl MemoryDb {
             calls_30d,
             all_in_tok,
             all_out_tok,
+            all_cache_read,
             all_cost,
             all_calls,
             first_usage_at,
@@ -274,8 +306,11 @@ impl MemoryDb {
         Ok(UsageSummary {
             today_input_tokens: in_tok,
             today_output_tokens: out_tok,
+            today_cache_read_tokens: cache_read,
+            today_cache_creation_tokens: cache_creation,
             today_total_tokens: total_tokens,
             today_cost_usd: cost,
+            today_unpriced_calls: unpriced,
             today_calls: calls,
             today_blocked: blocked,
             last_30d_total_tokens: tokens_30d,
@@ -283,6 +318,7 @@ impl MemoryDb {
             last_30d_calls: calls_30d,
             all_time_input_tokens: all_in_tok,
             all_time_output_tokens: all_out_tok,
+            all_time_cache_read_tokens: all_cache_read,
             all_time_total_tokens: all_in_tok + all_out_tok,
             all_time_cost_usd: all_cost,
             all_time_calls: all_calls,

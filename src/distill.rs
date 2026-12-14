@@ -1,4 +1,4 @@
-use crate::db::{MemoryDb, memory_to_hit};
+use crate::db::{MemoryDb, UsageRecord, memory_to_hit};
 use crate::embed::Embedder;
 use crate::llm::{MemoryLlmClient, distill_events_block};
 use crate::models::{
@@ -147,17 +147,20 @@ async fn distill_session_pass(
         }
     };
     if summary.budget_exhausted {
-        let _ = db.record_usage(
-            &settings.provider,
-            &settings.model,
-            "distill",
-            0,
-            0,
-            0.0,
-            Some(session_id),
-            "budget_blocked",
-            Some("Daily token or USD budget cap reached"),
-        );
+        let _ = db.record_usage(&UsageRecord {
+            provider: &settings.provider,
+            model: &settings.model,
+            operation: "distill",
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.0,
+            cost_known: true,
+            session_id: Some(session_id),
+            status: "budget_blocked",
+            error_message: Some("Daily token or USD budget cap reached"),
+        });
         let _ = db.mark_events_distilled(&event_ids);
         let _ = events_tx.send(StreamEvent {
             kind: "usage_recorded".into(),
@@ -203,7 +206,7 @@ async fn distill_session_pass(
         }
     }
 
-    let (memories, input_tokens, output_tokens, cost_usd) = match llm
+    let call = match llm
         .distill_turn(
             &settings,
             &project.name,
@@ -213,27 +216,42 @@ async fn distill_session_pass(
         )
         .await
     {
-        Ok(result) => (
-            result.memories,
-            result.input_tokens,
-            result.output_tokens,
-            result.estimated_cost_usd,
-        ),
-        Err(error) => (Err(redact_secrets(&error.to_string())), 0, 0, 0.0),
+        Ok(result) => result,
+        Err(error) => crate::llm::LlmCallResult {
+            memories: Err(redact_secrets(&error.to_string())),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            estimated_cost_usd: 0.0,
+            cost_known: true,
+        },
     };
+    let crate::llm::LlmCallResult {
+        memories,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        estimated_cost_usd: cost_usd,
+        cost_known,
+    } = call;
     match memories {
         Ok(memories) => {
-            let _ = db.record_usage(
-                &settings.provider,
-                &settings.model,
-                "distill",
+            let _ = db.record_usage(&UsageRecord {
+                provider: &settings.provider,
+                model: &settings.model,
+                operation: "distill",
                 input_tokens,
                 output_tokens,
-                cost_usd,
-                Some(session_id),
-                "ok",
-                None,
-            );
+                cache_read_tokens,
+                cache_creation_tokens,
+                estimated_cost_usd: cost_usd,
+                cost_known,
+                session_id: Some(session_id),
+                status: "ok",
+                error_message: None,
+            });
             let _ = db.mark_events_distilled(event_ids);
 
             let mut created = 0;
@@ -341,17 +359,20 @@ async fn distill_session_pass(
         Err(msg) => {
             // Strict zero-silent-fallback: record error and mark events so we don't spin-loop burn.
             tracing::warn!(session_id, error = %msg, "Distillation failed (zero silent fallback)");
-            let _ = db.record_usage(
-                &settings.provider,
-                &settings.model,
-                "distill",
+            let _ = db.record_usage(&UsageRecord {
+                provider: &settings.provider,
+                model: &settings.model,
+                operation: "distill",
                 input_tokens,
                 output_tokens,
-                cost_usd,
-                Some(session_id),
-                "error",
-                Some(&msg),
-            );
+                cache_read_tokens,
+                cache_creation_tokens,
+                estimated_cost_usd: cost_usd,
+                cost_known,
+                session_id: Some(session_id),
+                status: "error",
+                error_message: Some(&msg),
+            });
             let _ = db.mark_events_distilled(event_ids);
             record_distill_result(
                 db,

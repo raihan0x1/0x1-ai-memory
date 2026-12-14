@@ -1,5 +1,5 @@
 use crate::config::{EMBEDDING_DIM, ProviderHttp, Settings};
-use crate::db::MemoryDb;
+use crate::db::{MemoryDb, UsageRecord};
 use crate::scrub::redact_secrets;
 use anyhow::{Context, Result};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
@@ -256,56 +256,58 @@ impl Embedder {
                 };
                 let provider_label = settings.embedding_provider_label();
                 if summary.budget_exhausted {
-                    let _ = ledger_db.record_usage(
-                        provider_label,
-                        &settings.embedding_model,
-                        "embed",
-                        0,
-                        0,
-                        0.0,
-                        None,
-                        "budget_blocked",
-                        Some("Daily budget cap reached before API embedding"),
-                    );
+                    let _ = ledger_db.record_usage(&UsageRecord {
+                        provider: provider_label,
+                        model: &settings.embedding_model,
+                        operation: "embed",
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                        estimated_cost_usd: 0.0,
+                        cost_known: true,
+                        session_id: None,
+                        status: "budget_blocked",
+                        error_message: Some("Daily budget cap reached before API embedding"),
+                    });
                     return None;
                 }
                 match self.embed_via_api(trimmed, settings).await {
                     Ok((vec, tokens, reported_cost)) => {
-                        let cost = reported_cost.unwrap_or_else(|| {
-                            if settings.is_local_embedding_base_url()
-                                || settings.has_custom_embedding_endpoint()
-                            {
-                                0.0
-                            } else {
-                                (tokens as f64 / 1_000_000.0) * 0.02
-                            }
+                        let (cost, cost_known) =
+                            resolve_embedding_cost(settings, tokens, reported_cost);
+                        let _ = ledger_db.record_usage(&UsageRecord {
+                            provider: provider_label,
+                            model: &settings.embedding_model,
+                            operation: "embed",
+                            input_tokens: tokens,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
+                            estimated_cost_usd: cost,
+                            cost_known,
+                            session_id: None,
+                            status: "ok",
+                            error_message: None,
                         });
-                        let _ = ledger_db.record_usage(
-                            provider_label,
-                            &settings.embedding_model,
-                            "embed",
-                            tokens,
-                            0,
-                            cost,
-                            None,
-                            "ok",
-                            None,
-                        );
                         Some(vec)
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        let _ = ledger_db.record_usage(
-                            provider_label,
-                            &settings.embedding_model,
-                            "embed",
-                            0,
-                            0,
-                            0.0,
-                            None,
-                            "error",
-                            Some(&msg),
-                        );
+                        let _ = ledger_db.record_usage(&UsageRecord {
+                            provider: provider_label,
+                            model: &settings.embedding_model,
+                            operation: "embed",
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_creation_tokens: 0,
+                            estimated_cost_usd: 0.0,
+                            cost_known: true,
+                            session_id: None,
+                            status: "error",
+                            error_message: Some(&msg),
+                        });
                         tracing::warn!(error = %msg, "API embedding failed; falling back to FTS5");
                         None
                     }
@@ -436,6 +438,33 @@ impl Embedder {
             .context("Embedding API returned an empty or zero vector")?;
         Ok((vec, tokens, reported_cost))
     }
+}
+
+fn resolve_embedding_cost(
+    settings: &Settings,
+    tokens: i64,
+    reported_cost: Option<f64>,
+) -> (f64, bool) {
+    if let Some(cost) = reported_cost {
+        return (cost, true);
+    }
+    if settings.is_local_embedding_base_url() {
+        return (0.0, true);
+    }
+    if settings.has_custom_embedding_endpoint() {
+        return (0.0, false);
+    }
+    let m = settings.embedding_model.to_ascii_lowercase();
+    let rate_per_m = if m.contains("text-embedding-3-large") {
+        0.13
+    } else if m.contains("text-embedding-3-small") || m.contains("qwen3-embedding") {
+        0.02
+    } else if m.contains("gemini-embedding") || m.contains("text-embedding-004") {
+        0.15
+    } else {
+        return (0.0, false);
+    };
+    ((tokens.max(0) as f64 / 1_000_000.0) * rate_per_m, true)
 }
 
 fn resolve_gemini_embedding_model(configured: &str) -> String {
