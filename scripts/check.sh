@@ -56,26 +56,27 @@ if len(set(versions.values())) != 1:
 PY
 
 echo "==> Checking Rim UI guardrails (no raw <select, valid number input steps)"
-if grep -rnE '<select([[:space:]]|>)' ui/src/pages/; then
-  echo "ERROR: Use <RimSelect /> instead of native <select> in ui/src/pages/" >&2
+if grep -rnE '<select([[:space:]]|>)' ui/src/pages/ ui/src/components/; then
+  echo "ERROR: Use <RimSelect /> instead of native <select> in ui/src/pages/ and ui/src/components/" >&2
   exit 1
 fi
 python3 - <<'PY'
 import pathlib, re
-for path in sorted(pathlib.Path("ui/src/pages").glob("*.tsx")):
-    text = path.read_text()
-    for m in re.finditer(r'<input\b[\s\S]*?/>', text):
-        tag = m.group(0)
-        if 'type="number"' not in tag:
-            continue
-        min_m = re.search(r'\bmin=\{([^}]+)\}', tag)
-        step_m = re.search(r'\bstep=(?:\{([^}]+)\}|"([^"]+)")', tag)
-        if min_m and step_m:
-            raw_step = step_m.group(1) or step_m.group(2)
-            if raw_step != "any":
-                min_v, step_v = float(min_m.group(1)), float(raw_step)
-                if step_v > 1 and (min_v % step_v) != 0:
-                    raise SystemExit(f"HTML5 stepMismatch trap in {path}: min={min_v}, step={step_v}")
+for folder in ("ui/src/pages", "ui/src/components"):
+    for path in sorted(pathlib.Path(folder).glob("*.tsx")):
+        text = path.read_text()
+        for m in re.finditer(r'<input\b[\s\S]*?/>', text):
+            tag = m.group(0)
+            if 'type="number"' not in tag:
+                continue
+            min_m = re.search(r'\bmin=\{([^}]+)\}', tag)
+            step_m = re.search(r'\bstep=(?:\{([^}]+)\}|"([^"]+)")', tag)
+            if min_m and step_m:
+                raw_step = step_m.group(1) or step_m.group(2)
+                if raw_step != "any":
+                    min_v, step_v = float(min_m.group(1)), float(raw_step)
+                    if step_v > 1 and (min_v % step_v) != 0:
+                        raise SystemExit(f"HTML5 stepMismatch trap in {path}: min={min_v}, step={step_v}")
 PY
 
 echo "==> Checking SonarCloud static guardrails"

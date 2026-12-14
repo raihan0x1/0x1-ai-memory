@@ -38,3 +38,7 @@ The daemon binds exclusively to `127.0.0.1`. Keep both CORS origin filtering and
 - Delegate `start`, `restart`, and local installs to the active OS service manager (`launchd` / `systemd --user`) whenever **Auto-Start** is enabled on the target port, rather than spawning inside the caller GUI app coalition.
 - Under `launchd` / `systemd`, self-update must exit with `SELF_UPDATE_RESTART_EXIT_CODE` (`75`) instead of spawning a child process, and `AutoStartManager::disable()` must skip `bootout` when invoked inside the supervised Daemon itself.
 - Replace installed binaries atomically via a same-directory temp file and `rename` / `mv -f` (never overwrite Mach-O executables in-place with `cp`).
+
+## 7. Daemon `raw_events` & Client-activity queries (`src/db/`, `ADR-0003`)
+
+- When adding a new Daemon-produced `raw_events.event_type` (`distilled = 1`, e.g. `recall`, `distill_result`, `cache_drop`, `model_switch`), never touch `sessions.last_turn_at` and audit every "Client activity" query (such as `query_handoff_sessions_locked`) so Daemon rows do not masquerade as Client turns.
