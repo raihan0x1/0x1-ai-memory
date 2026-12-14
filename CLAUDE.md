@@ -8,7 +8,7 @@ Single Rust binary (`0x1-memory`) with an embedded React/Vite Web UI (`ui/dist/`
 - **Pointers**:
   - Changing client hooks or MCP configs → read `docs/research/client-integrations.md` (Codex `timeoutSec`/no-`systemMessage`, Antigravity `injectSteps`/`PreInvocation` dedup, why Antigravity inside T3 Code is not captured).
   - Changing daemon lifecycle, Auto-Start, or self-update → read `docs/adr/0004-service-manager-supervision-and-restart-handoff.md`.
-  - Changing schema, distillation, budget caps, or privacy → read `docs/ARCHITECTURE.md`.
+  - Changing schema, distillation, budget caps, or privacy → read `docs/ARCHITECTURE.md` (and `docs/adr/0003-raw-events-as-event-log.md` + `docs/adr/0005-passive-client-usage-and-cache-safe-recall.md` for `raw_events` and Client telemetry).
   - Reviewing diffs or PRs → read `CODING_STANDARDS.md`.
 
 ## Agent skills
