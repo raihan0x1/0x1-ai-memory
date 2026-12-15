@@ -2134,7 +2134,7 @@ mod tests {
         let (db, embedder, tx, distill, state) = setup_hook_env(&repo);
         let cwd = repo.to_string_lossy().to_string();
 
-        // Capture a prompt + edit + error in a brand-new project with zero distilled memories.
+        // Capture a prompt + edit + error in a brand-new project with zero memories.
         let _ = handle_hook(
             "claude-code",
             Some("UserPromptSubmit"),

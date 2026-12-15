@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+pub const RAW_EVENT_STATE_PENDING: &str = "pending";
+pub const RAW_EVENT_STATE_DEFERRED: &str = "deferred";
+pub const RAW_EVENT_STATE_PROCESSED: &str = "processed";
+pub const RAW_EVENT_STATE_FAILED: &str = "failed";
+pub const RAW_EVENT_STATE_DISCARDED: &str = "discarded";
+
+pub const RAW_EVENT_DEFER_NO_PROVIDER: &str = "no_provider";
+pub const RAW_EVENT_DEFER_BUDGET_EXHAUSTED: &str = "budget_exhausted";
+pub const RAW_EVENT_DEFER_LOCAL_ONLY: &str = "local_only";
+pub const RAW_EVENT_DEFER_PAUSED: &str = "paused";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -33,7 +44,8 @@ pub struct RawEvent {
     pub event_type: String, // "prompt" | "tool_use" | "tool_error" | "turn_stop"
     pub tool_name: Option<String>,
     pub payload_json: String,
-    pub distilled: bool,
+    pub state: String,
+    pub deferred_reason: Option<String>,
     pub created_at: String,
 }
 
@@ -167,6 +179,10 @@ pub struct SessionSummary {
     pub last_turn_at: String,
     pub status: String,
     pub pending_events: i64,
+    #[serde(default)]
+    pub deferred_events: i64,
+    #[serde(default)]
+    pub deferred_reason: Option<String>,
     pub memory_count: i64,
     #[serde(default)]
     pub call1_input_tokens: i64,
@@ -208,7 +224,8 @@ pub struct RawEventView {
     pub event_type: String,
     pub tool_name: Option<String>,
     pub preview: String,
-    pub distilled: bool,
+    pub state: String,
+    pub deferred_reason: Option<String>,
     pub created_at: String,
 }
 
@@ -393,6 +410,10 @@ pub struct UsageSummary {
     pub total_memories: i64,
     pub total_projects: i64,
     pub pending_raw_events: i64,
+    #[serde(default)]
+    pub deferred_raw_events: i64,
+    #[serde(default)]
+    pub deferred_reason: Option<String>,
     #[serde(default)]
     pub total_recalls: i64,
     #[serde(default)]

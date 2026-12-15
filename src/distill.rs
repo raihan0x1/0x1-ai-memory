@@ -1,9 +1,12 @@
+use crate::clock::Clock;
+use crate::config::Settings;
 use crate::db::{MemoryDb, UsageRecord, memory_to_hit};
 use crate::embed::Embedder;
 use crate::llm::{MemoryLlmClient, distill_events_block};
 use crate::models::{
-    MemoryHit, NewMemoryInput, RawEvent, SearchFilter, StreamEvent, normalize_memory_type,
-    normalize_scope,
+    MemoryHit, NewMemoryInput, RAW_EVENT_DEFER_BUDGET_EXHAUSTED, RAW_EVENT_DEFER_LOCAL_ONLY,
+    RAW_EVENT_DEFER_NO_PROVIDER, RAW_EVENT_DEFER_PAUSED, RawEvent, SearchFilter, StreamEvent,
+    normalize_memory_type, normalize_scope,
 };
 use crate::scrub::redact_secrets;
 use chrono::Utc;
@@ -40,7 +43,27 @@ pub fn spawn_distill_worker_with_shutdown(
     embedder: Embedder,
     llm: MemoryLlmClient,
     events_tx: broadcast::Sender<StreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (DistillHandle, tokio::task::JoinHandle<()>) {
+    spawn_distill_worker_with_clock_and_shutdown(
+        db,
+        embedder,
+        llm,
+        events_tx,
+        shutdown_rx,
+        Clock::system(),
+    )
+}
+
+/// The clock-injectable worker seam. Tests drive time-dependent behaviour through `Clock::manual`
+/// without waiting in real time.
+pub fn spawn_distill_worker_with_clock_and_shutdown(
+    db: MemoryDb,
+    embedder: Embedder,
+    llm: MemoryLlmClient,
+    events_tx: broadcast::Sender<StreamEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
+    clock: Clock,
 ) -> (DistillHandle, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -61,7 +84,7 @@ pub fn spawn_distill_worker_with_shutdown(
                     distill_session_once(&db, &embedder, &llm, &events_tx, &session_id).await;
                 }
                 _ = sweep_interval.tick() => {
-                    run_periodic_maintenance(&db, &embedder, &llm, &events_tx).await;
+                    run_periodic_maintenance(&db, &embedder, &llm, &events_tx, &clock).await;
                 }
             }
         }
@@ -85,6 +108,102 @@ pub async fn distill_session_once(
     }
 }
 
+fn blocked_distillation_reason(privacy_mode: &str, settings: &Settings) -> Option<&'static str> {
+    if privacy_mode == "paused" {
+        Some(RAW_EVENT_DEFER_PAUSED)
+    } else if settings.provider == "none" {
+        // Zero-LLM safe mode: capture at 0 tokens; a provider can distil the Deferred events later.
+        Some(RAW_EVENT_DEFER_NO_PROVIDER)
+    } else if privacy_mode == "local_only" && settings.is_external_destination() {
+        Some(RAW_EVENT_DEFER_LOCAL_ONLY)
+    } else {
+        None
+    }
+}
+
+fn defer_blocked_events(
+    db: &MemoryDb,
+    events_tx: &broadcast::Sender<StreamEvent>,
+    session_id: &str,
+    settings: &Settings,
+    reason: &str,
+    project_name: &str,
+) {
+    let changed = db
+        .mark_session_waiting_events_deferred(session_id, reason)
+        .unwrap_or(0);
+    if changed == 0 {
+        return;
+    }
+    if reason == RAW_EVENT_DEFER_LOCAL_ONLY {
+        tracing::info!(
+            project = %project_name,
+            provider = %settings.provider,
+            "Deferring off-machine LLM distillation for local_only project"
+        );
+        return;
+    }
+    if reason != RAW_EVENT_DEFER_BUDGET_EXHAUSTED {
+        return;
+    }
+    let _ = db.record_usage(&UsageRecord {
+        provider: &settings.provider,
+        model: &settings.model,
+        operation: "distill",
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        estimated_cost_usd: 0.0,
+        cost_known: true,
+        session_id: Some(session_id),
+        status: "budget_blocked",
+        error_message: Some("Daily token or USD budget cap reached"),
+    });
+    let _ = events_tx.send(StreamEvent {
+        kind: "usage_recorded".into(),
+        timestamp: Utc::now().to_rfc3339(),
+        payload: json!({ "status": "budget_blocked", "session_id": session_id }),
+    });
+}
+
+fn prepare_distillation_batch(
+    db: &MemoryDb,
+    embedder: &Embedder,
+    events_tx: &broadcast::Sender<StreamEvent>,
+    session_id: &str,
+    settings: &Settings,
+    privacy_mode: &str,
+    project_name: &str,
+) -> bool {
+    if let Some(reason) = blocked_distillation_reason(privacy_mode, settings) {
+        defer_blocked_events(db, events_tx, session_id, settings, reason, project_name);
+        return false;
+    }
+    let emb_status = embedder.status_label(settings);
+    let Ok(summary) = db.usage_summary(settings, emb_status) else {
+        tracing::warn!(
+            session_id,
+            "Distillation postponed because usage could not be read"
+        );
+        return false;
+    };
+    if summary.budget_exhausted {
+        defer_blocked_events(
+            db,
+            events_tx,
+            session_id,
+            settings,
+            RAW_EVENT_DEFER_BUDGET_EXHAUSTED,
+            project_name,
+        );
+        return false;
+    }
+    // The blocking conditions are gone; Deferred events are eligible again.
+    let _ = db.mark_session_deferred_events_pending(session_id);
+    true
+}
+
 async fn distill_session_pass(
     db: &MemoryDb,
     embedder: &Embedder,
@@ -92,7 +211,7 @@ async fn distill_session_pass(
     events_tx: &broadcast::Sender<StreamEvent>,
     session_id: &str,
 ) -> bool {
-    let Ok(events) = db.pending_events_for_session(session_id, 40) else {
+    let Ok(events) = db.queue_events_for_session(session_id, 40) else {
         return false;
     };
     if events.is_empty() {
@@ -117,56 +236,15 @@ async fn distill_session_pass(
     };
     let privacy_mode = project.privacy_mode.as_str();
 
-    if privacy_mode == "paused" {
-        let _ = db.mark_events_distilled(&event_ids);
-        return false;
-    }
-
-    if settings.provider == "none" {
-        // Zero-LLM safe mode: keep capture overhead at 0 tokens; user uses memory_save or enables a provider later.
-        let _ = db.mark_events_distilled(&event_ids);
-        return false;
-    }
-
-    if privacy_mode == "local_only" && settings.is_external_destination() {
-        tracing::info!(
-            project = %project.name,
-            provider = %settings.provider,
-            "Skipping off-machine LLM distillation for local_only project"
-        );
-        let _ = db.mark_events_distilled(&event_ids);
-        return false;
-    }
-
-    let emb_status = embedder.status_label(&settings);
-    let summary = match db.usage_summary(&settings, emb_status) {
-        Ok(summary) => summary,
-        Err(error) => {
-            tracing::warn!(session_id, %error, "Distillation postponed because usage could not be read");
-            return false;
-        }
-    };
-    if summary.budget_exhausted {
-        let _ = db.record_usage(&UsageRecord {
-            provider: &settings.provider,
-            model: &settings.model,
-            operation: "distill",
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            estimated_cost_usd: 0.0,
-            cost_known: true,
-            session_id: Some(session_id),
-            status: "budget_blocked",
-            error_message: Some("Daily token or USD budget cap reached"),
-        });
-        let _ = db.mark_events_distilled(&event_ids);
-        let _ = events_tx.send(StreamEvent {
-            kind: "usage_recorded".into(),
-            timestamp: Utc::now().to_rfc3339(),
-            payload: json!({ "status": "budget_blocked", "session_id": session_id }),
-        });
+    if !prepare_distillation_batch(
+        db,
+        embedder,
+        events_tx,
+        session_id,
+        &settings,
+        privacy_mode,
+        &project.name,
+    ) {
         return false;
     }
 
@@ -252,7 +330,7 @@ async fn distill_session_pass(
                 status: "ok",
                 error_message: None,
             });
-            let _ = db.mark_events_distilled(event_ids);
+            let _ = db.mark_events_processed(event_ids);
 
             let mut created = 0;
             let mut accepted_in_turn: Vec<MemoryHit> = Vec::new();
@@ -357,7 +435,7 @@ async fn distill_session_pass(
             sent < total_fetched || total_fetched == 40
         }
         Err(msg) => {
-            // Strict zero-silent-fallback: record error and mark events so we don't spin-loop burn.
+            // Strict zero-silent-fallback: record error and keep the existing no-spin behaviour.
             tracing::warn!(session_id, error = %msg, "Distillation failed (zero silent fallback)");
             let _ = db.record_usage(&UsageRecord {
                 provider: &settings.provider,
@@ -373,7 +451,7 @@ async fn distill_session_pass(
                 status: "error",
                 error_message: Some(&msg),
             });
-            let _ = db.mark_events_distilled(event_ids);
+            let _ = db.mark_events_processed(event_ids);
             record_distill_result(
                 db,
                 events_tx,
@@ -415,22 +493,40 @@ fn record_distill_result(
     }
 }
 
-async fn run_periodic_maintenance(
+async fn sweep_queued_sessions(
     db: &MemoryDb,
     embedder: &Embedder,
     llm: &MemoryLlmClient,
     events_tx: &broadcast::Sender<StreamEvent>,
+    settings: &Settings,
 ) {
-    let Ok(settings) = db.get_settings() else {
-        return;
-    };
-
-    // 1. Idle / crash-recovery sweep for sessions that didn't emit Stop
+    // 1. Idle / crash-recovery sweep for sessions that didn't emit Stop.
     if let Ok(idle_sessions) = db.sessions_with_idle_pending_events(settings.distill_idle_seconds) {
         for sid in idle_sessions {
             distill_session_once(db, embedder, llm, events_tx, &sid).await;
         }
     }
+    // Deferred events have no LLM work until their blocking condition clears; re-check them so
+    // they become Pending again without requiring a new Turn End.
+    if let Ok(deferred_sessions) = db.sessions_with_deferred_events() {
+        for sid in deferred_sessions {
+            distill_session_once(db, embedder, llm, events_tx, &sid).await;
+        }
+    }
+}
+
+pub async fn run_periodic_maintenance(
+    db: &MemoryDb,
+    embedder: &Embedder,
+    llm: &MemoryLlmClient,
+    events_tx: &broadcast::Sender<StreamEvent>,
+    clock: &Clock,
+) {
+    let Ok(settings) = db.get_settings() else {
+        return;
+    };
+
+    sweep_queued_sessions(db, embedder, llm, events_tx, &settings).await;
 
     // 2. Backfill missing vectors (skip local_only rows when external API is enabled, avoid retry storms).
     if settings.embedding_mode != "fts_only" {
@@ -459,7 +555,7 @@ async fn run_periodic_maintenance(
     }
 
     // 3. Retention pruning for old raw_events
-    let _ = db.prune_old_raw_events(settings.raw_event_retention_days);
+    let _ = db.prune_old_raw_events(settings.raw_event_retention_days, clock.now());
 }
 
 fn effective_distill_scope(

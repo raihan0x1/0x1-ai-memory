@@ -1,9 +1,10 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use ox1_memory::clock::Clock;
 use ox1_memory::connectors::ConnectorManager;
 use ox1_memory::db::{MemoryDb, UsageRecord};
-use ox1_memory::distill::{distill_session_once, spawn_distill_worker};
+use ox1_memory::distill::{distill_session_once, run_periodic_maintenance, spawn_distill_worker};
 use ox1_memory::embed::Embedder;
 use ox1_memory::hooks::HookState;
 use ox1_memory::llm::MemoryLlmClient;
@@ -2577,7 +2578,7 @@ async fn distill_results_are_stored_events_that_never_revive_a_session() {
     assert_eq!(results["total"], 2, "{results}");
     let rows = results["events"].as_array().unwrap();
     assert!(rows.iter().all(|r| r["event_type"] == "distill_result"));
-    assert!(rows.iter().all(|r| r["distilled"] == true));
+    assert!(rows.iter().all(|r| r["state"] == "processed"));
     assert!(
         rows[0]["preview"].as_str().unwrap().starts_with("Failed:"),
         "{}",
@@ -3209,7 +3210,7 @@ async fn recall_events_recorded_for_briefing_and_prompt_recall() {
     assert_eq!(recalls["total"], 2, "{recalls}");
     let rows = recalls["events"].as_array().unwrap();
     assert!(rows.iter().all(|r| r["event_type"] == "recall"));
-    assert!(rows.iter().all(|r| r["distilled"] == true));
+    assert!(rows.iter().all(|r| r["state"] == "processed"));
     assert_eq!(rows[0]["preview"], "Prompt recall · 1 memory");
     assert_eq!(rows[0]["source_client"], "codex");
     assert_eq!(rows[1]["preview"], "Briefing · 1 memory");
@@ -5126,12 +5127,12 @@ async fn passive_client_usage_tracks_all_four_clients_incrementally_with_anomali
         .iter()
         .find(|e| e["event_type"] == "cache_drop")
         .expect("cache_drop anomaly event should appear in signal feed");
-    assert_eq!(cache_drop_ev["distilled"].as_bool(), Some(true));
+    assert_eq!(cache_drop_ev["state"], "processed");
     let model_switch_ev = events
         .iter()
         .find(|e| e["event_type"] == "model_switch")
         .expect("model_switch anomaly event should appear in signal feed");
-    assert_eq!(model_switch_ev["distilled"].as_bool(), Some(true));
+    assert_eq!(model_switch_ev["state"], "processed");
     let ev_dump = ev_json.to_string();
     assert!(
         !ev_dump.contains("SECRET_RAW_TRANSCRIPT_DO_NOT_STORE"),
@@ -5380,4 +5381,684 @@ async fn recall_precision_gate_skips_conversational_noise_and_keeps_technical_ma
             .unwrap_or(0)
             > 0
     );
+}
+
+#[tokio::test]
+async fn deferred_raw_events_are_reported_and_resume_when_the_provider_is_configured() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                let content = json!({"memories": []});
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": content.to_string() } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0 }
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    let app = build_router(state.clone());
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "deferred-session", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"remember this while no provider is configured"}"#,
+        )
+        .unwrap();
+
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 0);
+
+    // The blocked batch is visible as Deferred, separately from Pending.
+    let sessions = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let row = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session.id)
+        .expect("session should be listed");
+    assert_eq!(row["pending_events"], 0, "{row}");
+    assert_eq!(row["deferred_events"], 1, "{row}");
+    assert_eq!(row["deferred_reason"], "no_provider", "{row}");
+
+    let summary = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/summary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(summary["pending_raw_events"], 0, "{summary}");
+    assert_eq!(summary["deferred_raw_events"], 1, "{summary}");
+    assert_eq!(summary["deferred_reason"], "no_provider", "{summary}");
+
+    let raw_events = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/raw-events?kind=prompts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let deferred_event = raw_events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "prompt")
+        .expect("prompt raw event should be listed");
+    assert_eq!(deferred_event["state"], "deferred", "{deferred_event}");
+    assert_eq!(
+        deferred_event["deferred_reason"], "no_provider",
+        "{deferred_event}"
+    );
+
+    // Configuring a provider makes the Deferred Raw Event eligible again.
+    let mut settings = state.db.get_settings().unwrap();
+    settings.provider = "openai_compatible".into();
+    settings.base_url = format!("http://{mock_addr}/v1");
+    settings.model = "mock-model".into();
+    state.db.save_settings(&settings).unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    let sessions = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let row = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session.id)
+        .expect("session should be listed");
+    assert_eq!(row["pending_events"], 0, "{row}");
+    assert_eq!(row["deferred_events"], 0, "{row}");
+    assert!(row["deferred_reason"].is_null(), "{row}");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn budget_local_only_and_paused_batches_defer_without_calling_the_provider() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                let content = json!({"memories": []});
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": content.to_string() } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0 }
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    for (case, expected_reason) in [
+        ("budget", "budget_exhausted"),
+        ("local_only", "local_only"),
+        ("paused", "paused"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        tokio::fs::create_dir_all(&repo).await.unwrap();
+        let state = test_state(tmp.path());
+        let project = ox1_memory::project::resolve_project(&repo);
+        state.db.upsert_project(&project).unwrap();
+        let session = state
+            .db
+            .upsert_session(&project.id, "claude-code", case, None)
+            .unwrap();
+        state
+            .db
+            .insert_raw_event(
+                &session.id,
+                &project.id,
+                "claude-code",
+                "prompt",
+                None,
+                r#"{"prompt":"blocked by configuration"}"#,
+            )
+            .unwrap();
+
+        let mut settings = state.db.get_settings().unwrap();
+        settings.provider = "openrouter".into();
+        settings.base_url = format!("http://{mock_addr}/v1");
+        settings.model = "mock-model".into();
+        settings.api_key = "test-key".into();
+        if case == "budget" {
+            settings.daily_token_cap = 1_000;
+            settings.daily_cost_cap_usd = 0.0;
+            state.db.save_settings(&settings).unwrap();
+            state
+                .db
+                .record_usage(&UsageRecord {
+                    provider: "openrouter",
+                    model: "mock-model",
+                    operation: "distill",
+                    input_tokens: 800,
+                    output_tokens: 300,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    cost_known: true,
+                    session_id: None,
+                    status: "ok",
+                    error_message: None,
+                })
+                .unwrap();
+        } else {
+            state.db.save_settings(&settings).unwrap();
+        }
+        if case == "local_only" {
+            state
+                .db
+                .set_project_privacy(&project.id, "local_only")
+                .unwrap();
+        }
+        if case == "paused" {
+            state.db.set_project_privacy(&project.id, "paused").unwrap();
+        }
+
+        let hits_before = llm_hits.load(Ordering::SeqCst);
+        distill_session_once(
+            &state.db,
+            &state.embedder,
+            &state.llm,
+            &state.events_tx,
+            &session.id,
+        )
+        .await;
+        assert_eq!(
+            llm_hits.load(Ordering::SeqCst),
+            hits_before,
+            "{case}: Deferred events must not call the provider"
+        );
+        let events = state
+            .db
+            .recent_raw_events(Some(&project.id), None, 10)
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.event_type == "prompt")
+            .expect("prompt event should exist");
+        assert_eq!(event.state, "deferred", "{case}");
+        assert_eq!(
+            event.deferred_reason.as_deref(),
+            Some(expected_reason),
+            "{case}"
+        );
+
+        if case == "budget" {
+            let budget_rows = || {
+                state
+                    .db
+                    .recent_usage(20)
+                    .unwrap()
+                    .iter()
+                    .filter(|usage| usage.status == "budget_blocked")
+                    .count()
+            };
+            assert_eq!(budget_rows(), 1);
+            let clock = Clock::manual(chrono::Utc::now());
+            run_periodic_maintenance(
+                &state.db,
+                &state.embedder,
+                &state.llm,
+                &state.events_tx,
+                &clock,
+            )
+            .await;
+            assert_eq!(
+                budget_rows(),
+                1,
+                "periodic sweeps must not add budget_blocked rows for an unchanged Deferred batch"
+            );
+            assert_eq!(llm_hits.load(Ordering::SeqCst), hits_before);
+        }
+    }
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn deferred_events_are_rechecked_by_periodic_maintenance() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                let content = json!({"memories": []});
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": content.to_string() } }],
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 2, "cost": 0.0 }
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "maintenance-resume", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"resume me on maintenance"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+
+    let mut settings = state.db.get_settings().unwrap();
+    settings.provider = "openai_compatible".into();
+    settings.base_url = format!("http://{mock_addr}/v1");
+    settings.model = "mock-model".into();
+    state.db.save_settings(&settings).unwrap();
+    let clock = Clock::manual(chrono::Utc::now());
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    let events = state
+        .db
+        .recent_raw_events(Some(&project.id), None, 10)
+        .unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.event_type == "prompt")
+        .expect("prompt event should exist");
+    assert_eq!(event.state, "processed");
+    assert!(event.deferred_reason.is_none());
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn retention_prunes_by_lifecycle_state_against_the_worker_clock() {
+    use axum::{Router, routing::post};
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let content = json!({"memories": [{
+                "scope": "project",
+                "type": "decision",
+                "title": "Keep this memory",
+                "summary": "A memory that outlives its raw events",
+                "content": "The memory itself is not raw-event retention."
+            }]});
+            axum::Json(json!({
+                "choices": [{ "message": { "content": content.to_string() } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 4, "cost": 0.0 }
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "retention", None)
+        .unwrap();
+
+    let mut settings = state.db.get_settings().unwrap();
+    settings.provider = "openai_compatible".into();
+    settings.base_url = format!("http://{mock_addr}/v1");
+    settings.model = "mock-model".into();
+    settings.raw_event_retention_days = 14;
+    state.db.save_settings(&settings).unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"this becomes a memory"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+
+    settings.provider = "none".into();
+    state.db.save_settings(&settings).unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"this waits while no provider is configured"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+
+    let prompt_events = || {
+        state
+            .db
+            .recent_raw_events(Some(&project.id), None, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "prompt")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prompt_events().len(), 2);
+
+    let clock = Clock::manual(chrono::Utc::now());
+    clock.advance(chrono::Duration::days(13));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(
+        prompt_events().len(),
+        2,
+        "neither Processed nor Deferred events expire before the retention window"
+    );
+
+    clock.advance(chrono::Duration::days(2));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    let remaining = prompt_events();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "Processed raw events expire after one window; Deferred events wait longer"
+    );
+    assert_eq!(remaining[0].state, "deferred");
+    let memories = state.db.search_memories(&Default::default(), None).unwrap();
+    assert!(
+        memories.iter().any(|m| m.title == "Keep this memory"),
+        "stored memories must survive raw-event retention"
+    );
+
+    clock.advance(chrono::Duration::days(14));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert!(
+        prompt_events().is_empty(),
+        "every remaining Raw Event must expire after twice the retention window"
+    );
+    mock_task.abort();
+}
+
+#[test]
+fn migration_maps_legacy_consumed_rows_to_the_new_lifecycle_state() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("memory.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE raw_events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                source_client TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                tool_name TEXT,
+                payload_json TEXT NOT NULL,
+                distilled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_raw_events_pending
+                ON raw_events(distilled, session_id, created_at);
+            INSERT INTO raw_events
+                (id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at)
+            VALUES
+                ('legacy-consumed', 'legacy-session', 'p', 'claude-code', 'prompt', NULL, '{}', 1, '2026-12-01T00:00:00Z'),
+                ('legacy-pending', 'legacy-session', 'p', 'claude-code', 'prompt', NULL, '{}', 0, '2026-12-01T00:00:01Z'),
+                ('daemon-recall', 'legacy-session', 'p', 'claude-code', 'recall', NULL, '{}', 1, '2026-12-01T00:00:02Z');",
+        )
+        .unwrap();
+    }
+
+    let db = MemoryDb::open(&path).unwrap();
+    let pending = db.pending_events_for_session("legacy-session", 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, "legacy-pending");
+    assert_eq!(pending[0].state, "pending");
+    let queue = db.queue_events_for_session("legacy-session", 10).unwrap();
+    assert_eq!(queue.len(), 1, "consumed and Daemon rows must not queue");
+
+    let views = db.recent_raw_events(None, None, 10).unwrap();
+    let state_of = |id: &str| {
+        views
+            .iter()
+            .find(|event| event.id == id)
+            .unwrap_or_else(|| panic!("missing legacy event {id}"))
+            .state
+            .clone()
+    };
+    assert_eq!(state_of("legacy-consumed"), "processed");
+    assert_eq!(state_of("legacy-pending"), "pending");
+    assert_eq!(state_of("daemon-recall"), "processed");
+    drop(db);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('raw_events')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(columns.iter().any(|column| column == "state"));
+    assert!(columns.iter().any(|column| column == "deferred_reason"));
+    assert!(
+        !columns.iter().any(|column| column == "distilled"),
+        "the legacy consumed marker should be removed: {columns:?}"
+    );
+}
+
+#[test]
+fn daemon_generated_events_never_enter_the_distillation_queue() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let event = db
+        .insert_daemon_event("s", "p", "claude-code", "recall", "{}")
+        .unwrap();
+    assert_eq!(event.state, "processed");
+    assert!(db.pending_events_for_session("s", 10).unwrap().is_empty());
+    assert!(db.queue_events_for_session("s", 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn blocked_session_defers_every_waiting_event_beyond_one_batch() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "many-deferred", None)
+        .unwrap();
+    for index in 0..45 {
+        state
+            .db
+            .insert_raw_event(
+                &session.id,
+                &project.id,
+                "claude-code",
+                "prompt",
+                None,
+                &json!({ "prompt": format!("waiting event {index}") }).to_string(),
+            )
+            .unwrap();
+    }
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    let sessions = state
+        .db
+        .list_sessions_paged(None, None, false, 10, 0)
+        .unwrap()
+        .0;
+    let row = sessions
+        .iter()
+        .find(|row| row.id == session.id)
+        .expect("session should be listed");
+    assert_eq!(row.pending_events, 0);
+    assert_eq!(row.deferred_events, 45);
+    assert_eq!(row.deferred_reason.as_deref(), Some("no_provider"));
 }

@@ -36,6 +36,17 @@ export function viaHost(host: string | null): string {
   return host ? ` via ${HOST_LABELS[host] ?? host}` : '';
 }
 
+const DEFERRED_REASON_LABELS: Record<string, string> = {
+  no_provider: 'No provider configured',
+  budget_exhausted: 'Daily budget reached',
+  local_only: 'Local-only project',
+  paused: 'Project paused',
+};
+
+export function deferredReasonLabel(reason: string | null | undefined): string {
+  return reason ? (DEFERRED_REASON_LABELS[reason] ?? reason) : 'Waiting for the condition to clear';
+}
+
 export const PRIVACY_OPTIONS = [
   { value: 'full', label: 'Full', meta: 'distill' },
   { value: 'local_only', label: 'Local-only', meta: 'no API' },

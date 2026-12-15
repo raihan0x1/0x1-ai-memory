@@ -28,6 +28,7 @@ import {
   aggregateTail,
   buildClientFilterOptions,
   computeBudgetMeter,
+  deferredReasonLabel,
   EVENT_LABELS,
   groupMemories,
   MEM_PAGE_SIZE,
@@ -444,7 +445,8 @@ export function StreamPage({
               <>
                 <span className="nowrap">{summary?.total_projects ?? 0} projects</span> ·{' '}
                 <span className="nowrap">{totalRecalls} agent recalls</span> ·{' '}
-                <span className="nowrap">{summary?.pending_raw_events ?? 0} queued</span>
+                <span className="nowrap">{summary?.pending_raw_events ?? 0} pending</span> ·{' '}
+                <span className="nowrap">{summary?.deferred_raw_events ?? 0} deferred</span>
               </>
             )}
           </span>
@@ -468,6 +470,20 @@ export function StreamPage({
           <button type="button" className="btn" onClick={() => onNavigate('engine')}>
             Adjust budget
           </button>
+        </div>
+      ) : null}
+
+      {(summary?.deferred_raw_events ?? 0) > 0 ? (
+        <div className="callout warn" role="status" style={{ marginBottom: 'var(--space-md)' }}>
+          <span>
+            <strong>{summary?.deferred_raw_events ?? 0}</strong>{' '}
+            {(summary?.deferred_raw_events ?? 0) === 1 ? 'Raw Event is' : 'Raw Events are'}{' '}
+            Deferred — {deferredReasonLabel(summary?.deferred_reason)}. They resume automatically
+            when the blocking condition clears.
+            {summary?.deferred_reason === 'no_provider'
+              ? ' Configure a provider in Engine to distill them.'
+              : ''}
+          </span>
         </div>
       ) : null}
 
@@ -807,15 +823,6 @@ export function StreamPage({
                 </div>
               ) : null}
 
-              {isZeroLlm && (summary?.pending_raw_events ?? 0) > 0 ? (
-                <div className="callout warn" style={{ margin: 'var(--space-sm)' }}>
-                  <span>
-                    Zero-LLM mode active: configure a provider in Engine to auto-distill raw
-                    events.
-                  </span>
-                </div>
-              ) : null}
-
               {sessionsLoading && sessions.length === 0 ? (
                 <div className="skeleton-row">
                   <div className="skeleton-bar skeleton-bar--wide" />
@@ -868,7 +875,16 @@ export function StreamPage({
 
                       <div className="session-row-meta">
                         <span className="field-hint measure">
-                          <span className="nowrap">{s.pending_events} queued</span> ·{' '}
+                          <span className="nowrap">{s.pending_events} pending</span> ·{' '}
+                          {s.deferred_events && s.deferred_events > 0 ? (
+                            <>
+                              <span className="nowrap">
+                                {s.deferred_events} deferred ·{' '}
+                                {deferredReasonLabel(s.deferred_reason)}
+                              </span>{' '}
+                              ·{' '}
+                            </>
+                          ) : null}
                           <span className="nowrap">{s.memory_count} mem</span> ·{' '}
                           <span className="nowrap">
                             started{' '}
@@ -892,7 +908,7 @@ export function StreamPage({
                             onClick={() => void handleDistillSession(s.id)}
                           >
                             <IconBolt size={11} />
-                            {distillingId === s.id ? 'Queuing...' : 'Distill now'}
+                            {distillingId === s.id ? 'Starting...' : 'Distill now'}
                           </button>
                         ) : null}
                       </div>

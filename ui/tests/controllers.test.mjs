@@ -20,10 +20,19 @@ import {
 import {
   aggregateTail,
   computeBudgetMeter,
+  deferredReasonLabel,
   groupMemories,
   mergeOlderTail,
   pickDefaultTargetProject,
 } from '../src/controllers/streamModel.ts';
+
+test('deferred reasons use the lifecycle vocabulary', () => {
+  assert.equal(deferredReasonLabel('no_provider'), 'No provider configured');
+  assert.equal(deferredReasonLabel('budget_exhausted'), 'Daily budget reached');
+  assert.equal(deferredReasonLabel('local_only'), 'Local-only project');
+  assert.equal(deferredReasonLabel('paused'), 'Project paused');
+  assert.equal(deferredReasonLabel(null), 'Waiting for the condition to clear');
+});
 
 function makeRawEvent(overrides = {}) {
   return {
@@ -35,7 +44,8 @@ function makeRawEvent(overrides = {}) {
     event_type: 'tool_use',
     tool_name: 'run_command',
     preview: 'cargo test',
-    distilled: false,
+    state: 'pending',
+    deferred_reason: null,
     created_at: '2026-12-01T10:00:00Z',
     ...overrides,
   };

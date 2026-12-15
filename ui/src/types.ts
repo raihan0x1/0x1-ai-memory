@@ -46,6 +46,8 @@ export interface SessionSummary {
   last_turn_at: string;
   status: 'active' | 'idle' | 'ended';
   pending_events: number;
+  deferred_events?: number;
+  deferred_reason?: string | null;
   memory_count: number;
   call1_input_tokens?: number;
   heavy_call1?: boolean;
@@ -89,7 +91,8 @@ export interface RawEventView {
   event_type: string;
   tool_name: string | null;
   preview: string;
-  distilled: boolean;
+  state: string;
+  deferred_reason?: string | null;
   created_at: string;
 }
 
@@ -172,6 +175,8 @@ export interface UsageSummary {
   total_memories: number;
   total_projects: number;
   pending_raw_events: number;
+  deferred_raw_events?: number;
+  deferred_reason?: string | null;
   total_recalls?: number;
   active_sessions?: number;
   client_usage_by_client?: ClientUsageStat[];

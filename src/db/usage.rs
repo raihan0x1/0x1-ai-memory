@@ -7,7 +7,7 @@ use crate::models::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -241,10 +241,24 @@ impl MemoryDb {
         let total_projects: i64 =
             conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
         let pending_raw_events: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM raw_events WHERE distilled = 0",
+            "SELECT COUNT(*) FROM raw_events WHERE state = 'pending'",
             [],
             |r| r.get(0),
         )?;
+        let deferred_raw_events: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM raw_events WHERE state = 'deferred'",
+            [],
+            |r| r.get(0),
+        )?;
+        let deferred_reason: Option<String> = conn
+            .query_row(
+                "SELECT deferred_reason FROM raw_events
+                 WHERE state = 'deferred' AND deferred_reason IS NOT NULL
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         let total_recalls: i64 = conn.query_row(
             "SELECT COALESCE(SUM(recall_count), 0) FROM memory_recall_stats",
             [],
@@ -379,6 +393,8 @@ impl MemoryDb {
             total_memories,
             total_projects,
             pending_raw_events,
+            deferred_raw_events,
+            deferred_reason,
             total_recalls,
             active_sessions,
             local_only_projects,

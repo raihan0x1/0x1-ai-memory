@@ -3,7 +3,7 @@ use crate::models::*;
 use crate::project::ProjectIdentity;
 use crate::scrub::{redact_secrets, scrub_and_truncate, scrub_json_bounded};
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -295,7 +295,9 @@ impl MemoryDb {
                     params![s.id, project_id, now, branch],
                 )?;
                 conn.execute(
-                    "UPDATE raw_events SET project_id = ?2 WHERE session_id = ?1 AND project_id = ?3 AND distilled = 0",
+                    "UPDATE raw_events SET project_id = ?2
+                     WHERE session_id = ?1 AND project_id = ?3
+                       AND state NOT IN ('processed', 'discarded')",
                     params![s.id, project_id, old_project_id],
                 )?;
                 s.project_id = project_id.to_string();
@@ -399,7 +401,7 @@ impl MemoryDb {
                AND (?2 IS NULL OR s.source_client = ?2)
                AND (?3 = 0
                     OR EXISTS (SELECT 1 FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
-                    OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0))",
+                    OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.state NOT IN ('processed', 'discarded')))",
             params![project_id, client, hide_empty_flag],
             |r| r.get(0),
         )?;
@@ -411,7 +413,7 @@ impl MemoryDb {
                   AND (?2 IS NULL OR s.source_client = ?2)
                   AND (?3 = 0
                        OR EXISTS (SELECT 1 FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted')
-                       OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0))
+                       OR EXISTS (SELECT 1 FROM raw_events r WHERE r.session_id = s.id AND r.state NOT IN ('processed', 'discarded')))
                 ORDER BY s.last_turn_at DESC, s.id
                 LIMIT ?4 OFFSET ?5
              )
@@ -419,13 +421,17 @@ impl MemoryDb {
                     s.started_at, s.ended_at, s.last_turn_at,
                     CASE WHEN s.ended_at IS NOT NULL OR s.status = 'ended' THEN 'ended'
                          WHEN s.last_turn_at >= ?6 THEN 'active' ELSE 'idle' END,
-                    (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0),
+                    (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.state = 'pending'),
                     (SELECT COUNT(*) FROM memories m WHERE m.session_id = s.id AND m.status != 'deleted'),
                     s.call1_input_tokens, s.session_input_tokens, s.session_output_tokens,
                     s.session_cache_read_tokens, s.session_cache_creation_tokens,
                     s.session_reported_cost_usd, s.session_turns_counted,
                     s.cache_drop_count, s.model_switch_count, s.last_model,
-                    s.recall_footprint_bytes, s.recall_footprint_tokens, s.recall_skipped_count
+                    s.recall_footprint_bytes, s.recall_footprint_tokens, s.recall_skipped_count,
+                    (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.state = 'deferred'),
+                    (SELECT r.deferred_reason FROM raw_events r
+                     WHERE r.session_id = s.id AND r.state = 'deferred'
+                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
              FROM page s
              LEFT JOIN projects p ON p.id = s.project_id
              ORDER BY s.last_turn_at DESC, s.id",
@@ -468,6 +474,8 @@ impl MemoryDb {
                     recall_footprint_bytes: r.get(22)?,
                     recall_footprint_tokens: r.get(23)?,
                     recall_skipped_count: r.get(24)?,
+                    deferred_events: r.get(25)?,
+                    deferred_reason: r.get(26)?,
                 })
             },
         )?;
@@ -496,8 +504,8 @@ impl MemoryDb {
         )
     }
 
-    /// An event the Daemon produced itself (ADR 0003): stored already distilled, so it is never
-    /// Distillation input, and it never touches the session's last activity.
+    /// An event the Daemon produced itself (ADR 0003): stored in the terminal state directly, so
+    /// it is never Distillation input, and it never touches the session's last activity.
     pub fn insert_daemon_event(
         &self,
         session_id: &str,
@@ -548,9 +556,27 @@ impl MemoryDb {
     ) -> Result<Vec<RawEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at
-             FROM raw_events WHERE session_id = ?1 AND distilled = 0
-             ORDER BY created_at ASC LIMIT ?2",
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, state, deferred_reason, created_at
+             FROM raw_events WHERE session_id = ?1 AND state = 'pending'
+             ORDER BY created_at ASC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit as i64], row_to_raw_event)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Distillation input for a session: Pending events plus Deferred events that must be
+    /// re-evaluated when their blocking condition may have cleared.
+    pub fn queue_events_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RawEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, state, deferred_reason, created_at
+             FROM raw_events
+             WHERE session_id = ?1 AND state IN ('pending', 'deferred')
+             ORDER BY created_at ASC, id ASC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![session_id, limit as i64], row_to_raw_event)?;
         Ok(rows.filter_map(Result::ok).collect())
@@ -562,12 +588,25 @@ impl MemoryDb {
         let mut stmt = conn.prepare(
             "SELECT r.session_id
              FROM raw_events r
-             WHERE r.distilled = 0
+             WHERE r.state = 'pending'
              GROUP BY r.session_id
              HAVING MAX(r.created_at) <= ?1
              LIMIT 10",
         )?;
         let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn sessions_with_deferred_events(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT r.session_id
+             FROM raw_events r
+             WHERE r.state = 'deferred'
+             GROUP BY r.session_id
+             ORDER BY MAX(r.created_at) DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -577,7 +616,7 @@ impl MemoryDb {
         let mut stmt = conn.prepare(
             "SELECT r.session_id
              FROM raw_events r
-             WHERE r.distilled = 0
+             WHERE r.state = 'pending'
              GROUP BY r.session_id
              ORDER BY MAX(r.created_at) DESC
              LIMIT ?1",
@@ -636,7 +675,7 @@ impl MemoryDb {
             tx.query_row(&count_sql, params![project_id, norm_client], |r| r.get(0))?;
         let query_sql = format!(
             "SELECT r.id, r.session_id, r.project_id, p.name, r.source_client,
-                    r.event_type, r.tool_name, r.payload_json, r.distilled, r.created_at
+                    r.event_type, r.tool_name, r.payload_json, r.state, r.deferred_reason, r.created_at
              FROM raw_events r
              LEFT JOIN projects p ON p.id = r.project_id
              WHERE (?1 IS NULL OR r.project_id = ?1)
@@ -673,8 +712,9 @@ impl MemoryDb {
                         ),
                         event_type,
                         tool_name,
-                        distilled: r.get::<_, i64>(8)? != 0,
-                        created_at: r.get(9)?,
+                        state: r.get(8)?,
+                        deferred_reason: r.get(9)?,
+                        created_at: r.get(10)?,
                     })
                 },
             )?
@@ -694,31 +734,56 @@ impl MemoryDb {
         Ok((items, total.max(0) as usize, next_cursor))
     }
 
-    pub fn mark_events_distilled(&self, event_ids: &[String]) -> Result<()> {
+    pub fn mark_events_processed(&self, event_ids: &[String]) -> Result<usize> {
         if event_ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
+        let mut changed = 0;
         for id in event_ids {
-            tx.execute(
-                "UPDATE raw_events SET distilled = 1 WHERE id = ?1",
+            changed += tx.execute(
+                "UPDATE raw_events SET state = 'processed', deferred_reason = NULL
+                 WHERE id = ?1 AND state IN ('pending', 'deferred', 'failed')",
                 params![id],
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
-    pub fn prune_old_raw_events(&self, retention_days: i64) -> Result<usize> {
+    pub fn mark_session_waiting_events_deferred(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let cutoff_distilled =
-            (Utc::now() - chrono::Duration::days(retention_days.max(1))).to_rfc3339();
-        let cutoff_stale =
-            (Utc::now() - chrono::Duration::days((retention_days * 2).max(2))).to_rfc3339();
+        let changed = conn.execute(
+            "UPDATE raw_events SET state = 'deferred', deferred_reason = ?2
+             WHERE session_id = ?1 AND state IN ('pending', 'deferred')
+               AND (state != 'deferred' OR deferred_reason IS NOT ?2)",
+            params![session_id, reason],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn mark_session_deferred_events_pending(&self, session_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE raw_events SET state = 'pending', deferred_reason = NULL
+             WHERE session_id = ?1 AND state = 'deferred'",
+            params![session_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn prune_old_raw_events(&self, retention_days: i64, now: DateTime<Utc>) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff_processed = (now - chrono::Duration::days(retention_days.max(1))).to_rfc3339();
+        let cutoff_stale = (now - chrono::Duration::days((retention_days * 2).max(2))).to_rfc3339();
         let n1 = conn.execute(
-            "DELETE FROM raw_events WHERE distilled = 1 AND created_at < ?1",
-            params![cutoff_distilled],
+            "DELETE FROM raw_events WHERE state = 'processed' AND created_at < ?1",
+            params![cutoff_processed],
         )?;
         let n2 = conn.execute(
             "DELETE FROM raw_events WHERE created_at < ?1",
@@ -998,7 +1063,8 @@ pub fn raw_event_stream_event(ev: &RawEvent) -> StreamEvent {
         event_type: ev.event_type.clone(),
         tool_name: ev.tool_name.clone(),
         preview: summarize_raw_payload(&ev.event_type, ev.tool_name.as_deref(), &ev.payload_json),
-        distilled: ev.distilled,
+        state: ev.state.clone(),
+        deferred_reason: ev.deferred_reason.clone(),
         created_at: ev.created_at.clone(),
     };
     StreamEvent {
@@ -1212,15 +1278,20 @@ fn insert_event_locked(
     let id = format!("evt_{}", Uuid::now_v7().simple());
     let now = Utc::now().to_rfc3339();
     let client = normalize_client(Some(source_client));
+    let state = if daemon {
+        RAW_EVENT_STATE_PROCESSED
+    } else {
+        RAW_EVENT_STATE_PENDING
+    };
     // Truncate per field so a stored payload stays valid JSON and previews keep working.
     let clean_payload = match serde_json::from_str::<serde_json::Value>(payload_json) {
         Ok(v) => scrub_json_bounded(&v, 6_000),
         Err(_) => scrub_and_truncate(payload_json, 6_000),
     };
     conn.execute(
-        "INSERT INTO raw_events(id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![id, session_id, project_id, client, event_type, tool_name, clean_payload, daemon, now],
+        "INSERT INTO raw_events(id, session_id, project_id, source_client, event_type, tool_name, payload_json, state, deferred_reason, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9)",
+        params![id, session_id, project_id, client, event_type, tool_name, clean_payload, state, now],
     )?;
     if !daemon {
         conn.execute(
@@ -1236,7 +1307,8 @@ fn insert_event_locked(
         event_type: event_type.to_string(),
         tool_name: tool_name.map(ToOwned::to_owned),
         payload_json: clean_payload,
-        distilled: daemon,
+        state: state.to_string(),
+        deferred_reason: None,
         created_at: now,
     })
 }
@@ -1250,7 +1322,8 @@ pub(super) fn row_to_raw_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEve
         event_type: r.get(4)?,
         tool_name: r.get(5)?,
         payload_json: r.get(6)?,
-        distilled: r.get::<_, i64>(7)? != 0,
-        created_at: r.get(8)?,
+        state: r.get(7)?,
+        deferred_reason: r.get(8)?,
+        created_at: r.get(9)?,
     })
 }

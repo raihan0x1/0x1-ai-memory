@@ -766,7 +766,7 @@ fn resolve_completion_cost(
 }
 
 /// Renders the prompt's event lines and returns how many leading events it included,
-/// so the caller marks only those as distilled and leaves the rest pending.
+/// so the caller marks only those as Processed and leaves the rest pending.
 pub fn distill_events_block(events: &[RawEvent]) -> (String, usize) {
     let mut block = String::new();
     let mut included = 0;
@@ -1000,7 +1000,8 @@ mod tests {
             event_type: "prompt".into(),
             tool_name: None,
             payload_json: "{\"prompt\":\"hi\"}".into(),
-            distilled: false,
+            state: "pending".into(),
+            deferred_reason: None,
             created_at: "2026-11-28T00:00:00Z".into(),
         }];
 

@@ -1,8 +1,55 @@
 //! Time anchoring shared by every Briefing, Recall and MCP search result, so agents can tell
 //! "14 minutes ago" from "yesterday" instead of guessing.
 
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, TimeZone, Utc};
 use std::fmt::Display;
+use std::sync::{Arc, Mutex};
+
+/// Clock seam for time-dependent background work. Production uses the system clock; tests can
+/// advance a manual clock instead of waiting for real time.
+#[derive(Clone)]
+pub struct Clock {
+    source: Arc<ClockSource>,
+}
+
+enum ClockSource {
+    System,
+    Manual(Mutex<DateTime<Utc>>),
+}
+
+impl Clock {
+    pub fn system() -> Self {
+        Self {
+            source: Arc::new(ClockSource::System),
+        }
+    }
+
+    pub fn manual(now: DateTime<Utc>) -> Self {
+        Self {
+            source: Arc::new(ClockSource::Manual(Mutex::new(now))),
+        }
+    }
+
+    pub fn now(&self) -> DateTime<Utc> {
+        match &*self.source {
+            ClockSource::System => Utc::now(),
+            ClockSource::Manual(now) => *now.lock().unwrap(),
+        }
+    }
+
+    /// Moves a manual clock forward. Does nothing for the system clock.
+    pub fn advance(&self, delta: chrono::Duration) {
+        if let ClockSource::Manual(now) = &*self.source {
+            *now.lock().unwrap() += delta;
+        }
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
 
 /// When the Briefing, Recall or search result was generated: local time with UTC offset.
 pub fn generated_at<Tz: TimeZone>(now: &DateTime<Tz>) -> String

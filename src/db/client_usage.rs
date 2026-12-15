@@ -41,7 +41,7 @@ impl MemoryDb {
     }
 
     /// Applies parsed Client Session Usage deltas atomically inside one SQLite transaction.
-    /// Emits lightweight `distilled = 1` anomaly rows (`cache_drop`, `model_switch`) without
+    /// Emits lightweight terminal-state anomaly rows (`cache_drop`, `model_switch`) without
     /// modifying `sessions.last_turn_at` or `sessions.status` (ADR-0003 & ADR-0005).
     pub fn apply_client_usage_deltas(
         &self,

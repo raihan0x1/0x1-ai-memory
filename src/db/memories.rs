@@ -669,7 +669,8 @@ fn query_handoff_sessions_locked(
     let cutoff = (Utc::now() - chrono::Duration::hours(HANDOFF_WINDOW_HOURS)).to_rfc3339();
     let mut stmt = conn.prepare(
         "SELECT s.id, s.source_client, s.host, s.last_turn_at,
-                (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.distilled = 0)
+                (SELECT COUNT(*) FROM raw_events r
+                 WHERE r.session_id = s.id AND r.state NOT IN ('processed', 'discarded'))
          FROM sessions s
          JOIN projects p ON p.id = s.project_id
          WHERE s.project_id = ?1

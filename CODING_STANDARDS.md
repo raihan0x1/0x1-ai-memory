@@ -41,4 +41,4 @@ The daemon binds exclusively to `127.0.0.1`. Keep both CORS origin filtering and
 
 ## 7. Daemon `raw_events` & Client-activity queries (`src/db/`, `ADR-0003`)
 
-- When adding a new Daemon-produced `raw_events.event_type` (`distilled = 1`, e.g. `recall`, `distill_result`, `cache_drop`, `model_switch`), never touch `sessions.last_turn_at` and audit every "Client activity" query (such as `query_handoff_sessions_locked`) so Daemon rows do not masquerade as Client turns.
+- When adding a new Daemon-produced `raw_events.event_type` (stored in the terminal `processed` lifecycle state, e.g. `recall`, `distill_result`, `cache_drop`, `model_switch`), never touch `sessions.last_turn_at` and audit every "Client activity" query (such as `query_handoff_sessions_locked`) so Daemon rows do not masquerade as Client turns.

@@ -121,10 +121,10 @@ impl MemoryDb {
                 event_type TEXT NOT NULL,
                 tool_name TEXT,
                 payload_json TEXT NOT NULL,
-                distilled INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending',
+                deferred_reason TEXT,
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_raw_events_pending ON raw_events(distilled, session_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_raw_events_session ON raw_events(session_id, event_type, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_raw_events_created ON raw_events(created_at);
             CREATE INDEX IF NOT EXISTS idx_raw_events_created_id ON raw_events(created_at DESC, id DESC);
@@ -352,6 +352,35 @@ impl MemoryDb {
             "usage_ledger",
             "cost_known",
             "cost_known INTEGER NOT NULL DEFAULT 1",
+        )?;
+        let had_raw_event_state = column_exists_locked(&conn, "raw_events", "state")?;
+        ensure_column_locked(
+            &conn,
+            "raw_events",
+            "state",
+            "state TEXT NOT NULL DEFAULT 'pending'",
+        )?;
+        ensure_column_locked(
+            &conn,
+            "raw_events",
+            "deferred_reason",
+            "deferred_reason TEXT",
+        )?;
+        if column_exists_locked(&conn, "raw_events", "distilled")? {
+            if !had_raw_event_state {
+                conn.execute(
+                    "UPDATE raw_events
+                     SET state = CASE WHEN distilled = 1 THEN 'processed' ELSE 'pending' END",
+                    [],
+                )?;
+            }
+            conn.execute("DROP INDEX IF EXISTS idx_raw_events_pending", [])?;
+            conn.execute("ALTER TABLE raw_events DROP COLUMN distilled", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_events_state
+             ON raw_events(state, session_id, created_at)",
+            [],
         )?;
         // Backfill model metadata for pre-existing vectors idempotently.
         let fallback_sig = fallback_embedding_signature_locked(&conn);
@@ -721,18 +750,22 @@ pub(super) fn read_active_embedding_signature_locked(conn: &Connection) -> Optio
         .and_then(|s| crate::embed::active_embedding_signature(&s))
 }
 
+fn column_exists_locked(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
+        params![column],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
 fn ensure_column_locked(
     conn: &Connection,
     table: &str,
     column: &str,
     column_ddl: &str,
 ) -> Result<()> {
-    let has_col: bool = conn.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"),
-        params![column],
-        |r| r.get(0),
-    )?;
-    if !has_col {
+    if !column_exists_locked(conn, table, column)? {
         conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_ddl}"), [])?;
     }
     Ok(())

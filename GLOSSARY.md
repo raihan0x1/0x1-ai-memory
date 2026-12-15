@@ -40,9 +40,37 @@ _Avoid_: Open session, live session
 The agent's final message at the close of one turn.
 _Avoid_: Turn stop, Distill
 
+**Raw Event**:
+One piece of activity captured from a **Client**, such as a prompt, tool use, tool error, or turn end, that may become **Distillation** input.
+_Avoid_: Log line, log entry
+
 **Distillation**:
 The Daemon's background process that turns a session's captured activity into memories.
 _Avoid_: Summarization, extraction
+
+**Distillation Batch**:
+The ordered set of **Raw Events** included in one **Distillation** call.
+_Avoid_: Chunk, job, queue item
+
+**Pending**:
+The state of a **Raw Event** that is eligible for **Distillation** and waiting for an automatic attempt or retry.
+_Avoid_: Queued, new
+
+**Processed**:
+The state of a **Raw Event** whose **Distillation** succeeded and whose resulting memories were stored; it is never offered to **Distillation** again.
+_Avoid_: Distilled, consumed, done
+
+**Deferred**:
+The state of a **Raw Event** that cannot be distilled yet because of the current provider, budget, privacy, or paused state; it remains eligible for **Distillation** once the condition clears.
+_Avoid_: Skipped, dropped
+
+**Failed**:
+The state of a **Raw Event** whose **Distillation** attempts ran out without succeeding; it is not **Processed** and remains available for a manual retry or discard.
+_Avoid_: Lost, errored
+
+**Discarded**:
+A **Raw Event** deliberately removed without **Distillation**, either by the user or by retention.
+_Avoid_: Expired, lost
 
 **Briefing**:
 The set of memories the Daemon gives a new session before its first prompt.
@@ -67,4 +95,3 @@ _Avoid_: Session cost, client spend, overall usage
 **Client Session Usage**:
 Tokens, cache hit rate, Call-1 size, and cache-drop signals captured passively from a Client's own coding session.
 _Avoid_: Daemon usage, billing, host telemetry
-
