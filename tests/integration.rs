@@ -5696,6 +5696,41 @@ async fn budget_local_only_and_paused_batches_defer_without_calling_the_provider
             );
             assert_eq!(llm_hits.load(Ordering::SeqCst), hits_before);
         }
+
+        match case {
+            "budget" => {
+                settings.daily_token_cap = 0;
+                settings.daily_cost_cap_usd = 0.0;
+                state.db.save_settings(&settings).unwrap();
+            }
+            _ => {
+                state.db.set_project_privacy(&project.id, "full").unwrap();
+            }
+        }
+        let clock = Clock::manual(chrono::Utc::now());
+        run_periodic_maintenance(
+            &state.db,
+            &state.embedder,
+            &state.llm,
+            &state.events_tx,
+            &clock,
+        )
+        .await;
+        assert_eq!(
+            llm_hits.load(Ordering::SeqCst),
+            hits_before + 1,
+            "{case}: clearing the blocking condition should distill the Deferred event"
+        );
+        let events = state
+            .db
+            .recent_raw_events(Some(&project.id), None, 10)
+            .unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.event_type == "prompt")
+            .expect("prompt event should exist");
+        assert_eq!(event.state, "processed", "{case}");
+        assert!(event.deferred_reason.is_none(), "{case}");
     }
 
     mock_task.abort();
@@ -6003,6 +6038,62 @@ fn migration_maps_legacy_consumed_rows_to_the_new_lifecycle_state() {
         !columns.iter().any(|column| column == "distilled"),
         "the legacy consumed marker should be removed: {columns:?}"
     );
+}
+
+#[test]
+fn interrupted_lifecycle_migration_still_maps_consumed_rows() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("memory.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE raw_events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                source_client TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                tool_name TEXT,
+                payload_json TEXT NOT NULL,
+                distilled INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            ALTER TABLE raw_events ADD COLUMN state TEXT NOT NULL DEFAULT 'pending';
+            ALTER TABLE raw_events ADD COLUMN deferred_reason TEXT;
+            INSERT INTO raw_events
+                (id, session_id, project_id, source_client, event_type, tool_name, payload_json, distilled, state, created_at)
+            VALUES
+                ('legacy-consumed', 's', 'p', 'claude-code', 'prompt', NULL, '{}', 1, 'pending', '2026-12-01T00:00:00Z'),
+                ('legacy-pending', 's', 'p', 'claude-code', 'prompt', NULL, '{}', 0, 'pending', '2026-12-01T00:00:01Z');",
+        )
+        .unwrap();
+    }
+
+    let db = MemoryDb::open(&path).unwrap();
+    let views = db.recent_raw_events(None, None, 10).unwrap();
+    let state_of = |id: &str| {
+        views
+            .iter()
+            .find(|event| event.id == id)
+            .unwrap_or_else(|| panic!("missing legacy event {id}"))
+            .state
+            .clone()
+    };
+    assert_eq!(state_of("legacy-consumed"), "processed");
+    assert_eq!(state_of("legacy-pending"), "pending");
+    let queue = db.queue_events_for_session("s", 10).unwrap();
+    assert_eq!(queue.len(), 1, "consumed legacy rows must not be re-queued");
+    drop(db);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let flag: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = '_meta:raw_event_lifecycle_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert!(flag.is_some(), "migration flag must be persisted");
 }
 
 #[test]

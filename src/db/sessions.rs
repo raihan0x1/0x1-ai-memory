@@ -744,7 +744,7 @@ impl MemoryDb {
         for id in event_ids {
             changed += tx.execute(
                 "UPDATE raw_events SET state = 'processed', deferred_reason = NULL
-                 WHERE id = ?1 AND state IN ('pending', 'deferred', 'failed')",
+                 WHERE id = ?1 AND state IN ('pending', 'deferred')",
                 params![id],
             )?;
         }

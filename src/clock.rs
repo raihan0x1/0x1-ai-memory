@@ -45,12 +45,6 @@ impl Clock {
     }
 }
 
-impl Default for Clock {
-    fn default() -> Self {
-        Self::system()
-    }
-}
-
 /// When the Briefing, Recall or search result was generated: local time with UTC offset.
 pub fn generated_at<Tz: TimeZone>(now: &DateTime<Tz>) -> String
 where

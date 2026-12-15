@@ -353,7 +353,6 @@ impl MemoryDb {
             "cost_known",
             "cost_known INTEGER NOT NULL DEFAULT 1",
         )?;
-        let had_raw_event_state = column_exists_locked(&conn, "raw_events", "state")?;
         ensure_column_locked(
             &conn,
             "raw_events",
@@ -366,16 +365,31 @@ impl MemoryDb {
             "deferred_reason",
             "deferred_reason TEXT",
         )?;
-        if column_exists_locked(&conn, "raw_events", "distilled")? {
-            if !had_raw_event_state {
-                conn.execute(
+        let lifecycle_migrated: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = '_meta:raw_event_lifecycle_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if lifecycle_migrated.is_none() {
+            let has_distilled = column_exists_locked(&conn, "raw_events", "distilled")?;
+            let tx = conn.unchecked_transaction()?;
+            if has_distilled {
+                tx.execute(
                     "UPDATE raw_events
                      SET state = CASE WHEN distilled = 1 THEN 'processed' ELSE 'pending' END",
                     [],
                 )?;
+                tx.execute("DROP INDEX IF EXISTS idx_raw_events_pending", [])?;
+                tx.execute("ALTER TABLE raw_events DROP COLUMN distilled", [])?;
             }
-            conn.execute("DROP INDEX IF EXISTS idx_raw_events_pending", [])?;
-            conn.execute("ALTER TABLE raw_events DROP COLUMN distilled", [])?;
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES ('_meta:raw_event_lifecycle_v1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_events_state
