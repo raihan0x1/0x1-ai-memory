@@ -123,6 +123,7 @@ impl MemoryDb {
                 payload_json TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'pending',
                 deferred_reason TEXT,
+                deferred_at TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_raw_events_session ON raw_events(session_id, event_type, created_at DESC, id DESC);
@@ -365,6 +366,7 @@ impl MemoryDb {
             "deferred_reason",
             "deferred_reason TEXT",
         )?;
+        ensure_column_locked(&conn, "raw_events", "deferred_at", "deferred_at TEXT")?;
         let lifecycle_migrated: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = '_meta:raw_event_lifecycle_v1'",

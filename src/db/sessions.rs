@@ -431,7 +431,7 @@ impl MemoryDb {
                     (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.state = 'deferred'),
                     (SELECT r.deferred_reason FROM raw_events r
                      WHERE r.session_id = s.id AND r.state = 'deferred'
-                     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+                     ORDER BY COALESCE(r.deferred_at, r.created_at) DESC, r.id DESC LIMIT 1)
              FROM page s
              LEFT JOIN projects p ON p.id = s.project_id
              ORDER BY s.last_turn_at DESC, s.id",
@@ -743,7 +743,7 @@ impl MemoryDb {
         let mut changed = 0;
         for id in event_ids {
             changed += tx.execute(
-                "UPDATE raw_events SET state = 'processed', deferred_reason = NULL
+                "UPDATE raw_events SET state = 'processed', deferred_reason = NULL, deferred_at = NULL
                  WHERE id = ?1 AND state IN ('pending', 'deferred')",
                 params![id],
             )?;
@@ -758,11 +758,12 @@ impl MemoryDb {
         reason: &str,
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
         let changed = conn.execute(
-            "UPDATE raw_events SET state = 'deferred', deferred_reason = ?2
+            "UPDATE raw_events SET state = 'deferred', deferred_reason = ?2, deferred_at = ?3
              WHERE session_id = ?1 AND state IN ('pending', 'deferred')
                AND (state != 'deferred' OR deferred_reason IS NOT ?2)",
-            params![session_id, reason],
+            params![session_id, reason, now],
         )?;
         Ok(changed)
     }
@@ -770,7 +771,7 @@ impl MemoryDb {
     pub fn mark_session_deferred_events_pending(&self, session_id: &str) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE raw_events SET state = 'pending', deferred_reason = NULL
+            "UPDATE raw_events SET state = 'pending', deferred_reason = NULL, deferred_at = NULL
              WHERE session_id = ?1 AND state = 'deferred'",
             params![session_id],
         )?;

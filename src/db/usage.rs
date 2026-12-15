@@ -254,7 +254,7 @@ impl MemoryDb {
             .query_row(
                 "SELECT deferred_reason FROM raw_events
                  WHERE state = 'deferred' AND deferred_reason IS NOT NULL
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                 ORDER BY COALESCE(deferred_at, created_at) DESC, id DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
