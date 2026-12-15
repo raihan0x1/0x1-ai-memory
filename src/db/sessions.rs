@@ -7,6 +7,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct BatchFailureOutcome {
+    pub state: String,
+    pub attempts: i64,
+    pub next_attempt_at: Option<String>,
+}
+
 impl MemoryDb {
     // --- Projects & Sessions ---
 
@@ -431,7 +438,11 @@ impl MemoryDb {
                     (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.state = 'deferred'),
                     (SELECT r.deferred_reason FROM raw_events r
                      WHERE r.session_id = s.id AND r.state = 'deferred'
-                     ORDER BY COALESCE(r.deferred_at, r.created_at) DESC, r.id DESC LIMIT 1)
+                     ORDER BY COALESCE(r.deferred_at, r.created_at) DESC, r.id DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM raw_events r WHERE r.session_id = s.id AND r.state = 'failed'),
+                    (SELECT r.failure_reason FROM raw_events r
+                     WHERE r.session_id = s.id AND r.state = 'failed'
+                     ORDER BY COALESCE(r.failed_at, r.created_at) DESC, r.id DESC LIMIT 1)
              FROM page s
              LEFT JOIN projects p ON p.id = s.project_id
              ORDER BY s.last_turn_at DESC, s.id",
@@ -476,6 +487,8 @@ impl MemoryDb {
                     recall_skipped_count: r.get(24)?,
                     deferred_events: r.get(25)?,
                     deferred_reason: r.get(26)?,
+                    failed_events: r.get(27)?,
+                    failed_reason: r.get(28)?,
                 })
             },
         )?;
@@ -556,7 +569,8 @@ impl MemoryDb {
     ) -> Result<Vec<RawEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, state, deferred_reason, created_at
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json,
+                    state, deferred_reason, created_at, batch_id, attempts, next_attempt_at, failure_reason
              FROM raw_events WHERE session_id = ?1 AND state = 'pending'
              ORDER BY created_at ASC, id ASC LIMIT ?2",
         )?;
@@ -573,7 +587,8 @@ impl MemoryDb {
     ) -> Result<Vec<RawEvent>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json, state, deferred_reason, created_at
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json,
+                    state, deferred_reason, created_at, batch_id, attempts, next_attempt_at, failure_reason
              FROM raw_events
              WHERE session_id = ?1 AND state IN ('pending', 'deferred')
              ORDER BY created_at ASC, id ASC LIMIT ?2",
@@ -582,18 +597,203 @@ impl MemoryDb {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    pub fn sessions_with_idle_pending_events(&self, idle_seconds: i64) -> Result<Vec<String>> {
+    /// The earliest Raw Event still on the lifecycle path for a session. Only this event's
+    /// unresolved Distillation Batch may be offered to the model.
+    pub fn earliest_unresolved_event(&self, session_id: &str) -> Result<Option<RawEvent>> {
         let conn = self.conn.lock().unwrap();
-        let cutoff = (Utc::now() - chrono::Duration::seconds(idle_seconds)).to_rfc3339();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json,
+                    state, deferred_reason, created_at, batch_id, attempts, next_attempt_at, failure_reason
+             FROM raw_events
+             WHERE session_id = ?1 AND state IN ('pending', 'deferred', 'failed')
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![session_id], row_to_raw_event)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn batch_events(&self, batch_id: &str) -> Result<Vec<RawEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, project_id, source_client, event_type, tool_name, payload_json,
+                    state, deferred_reason, created_at, batch_id, attempts, next_attempt_at, failure_reason
+             FROM raw_events
+             WHERE batch_id = ?1 AND state IN ('pending', 'deferred', 'failed')
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![batch_id], row_to_raw_event)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Stamps the first attempts of a new Distillation Batch before the model is called. The
+    /// events keep their capture order; later Pending events are not part of this batch.
+    pub fn claim_distillation_batch(
+        &self,
+        session_id: &str,
+        event_ids: &[String],
+    ) -> Result<Option<String>> {
+        if event_ids.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let unresolved_batches: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM raw_events
+             WHERE session_id = ?1 AND batch_id IS NOT NULL
+               AND state IN ('pending', 'deferred', 'failed')",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        if unresolved_batches > 0 {
+            return Ok(None);
+        }
+        let batch_id = format!("bat_{}", Uuid::now_v7().simple());
+        for id in event_ids {
+            let changed = tx.execute(
+                "UPDATE raw_events SET batch_id = ?2
+                 WHERE id = ?1 AND session_id = ?3 AND state = 'pending' AND batch_id IS NULL",
+                params![id, batch_id, session_id],
+            )?;
+            if changed != 1 {
+                anyhow::bail!("Raw Event {id} is no longer eligible for a new Distillation Batch");
+            }
+        }
+        tx.commit()?;
+        Ok(Some(batch_id))
+    }
+
+    pub fn record_batch_failure(
+        &self,
+        batch_id: &str,
+        failure_reason: &str,
+        retryable: bool,
+        now: DateTime<Utc>,
+    ) -> Result<BatchFailureOutcome> {
+        let conn = self.conn.lock().unwrap();
+        let reason = scrub_and_truncate(failure_reason, 800);
+        let tx = conn.unchecked_transaction()?;
+        let attempts: i64 = tx
+            .query_row(
+                "SELECT attempts FROM raw_events
+                 WHERE batch_id = ?1 AND state = 'pending'
+                 ORDER BY created_at ASC, id ASC LIMIT 1",
+                params![batch_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("No unresolved Distillation Batch {batch_id}"))?;
+        let attempts = attempts + 1;
+        let failed = !retryable || attempts >= 3;
+        let (state, next_attempt_at, failed_at) = if failed {
+            (RAW_EVENT_STATE_FAILED, None, Some(now.to_rfc3339()))
+        } else {
+            let delay = if attempts == 1 { 1 } else { 10 };
+            (
+                RAW_EVENT_STATE_PENDING,
+                Some((now + chrono::Duration::minutes(delay)).to_rfc3339()),
+                None,
+            )
+        };
+        tx.execute(
+            "UPDATE raw_events
+             SET state = ?2, attempts = ?3, next_attempt_at = ?4,
+                 failure_reason = ?5, failed_at = ?6, deferred_reason = NULL, deferred_at = NULL
+             WHERE batch_id = ?1 AND state = 'pending'",
+            params![
+                batch_id,
+                state,
+                attempts,
+                next_attempt_at,
+                reason,
+                failed_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(BatchFailureOutcome {
+            state: state.to_string(),
+            attempts,
+            next_attempt_at,
+        })
+    }
+
+    /// Resets the blocking Failed batch so the next attempt is due immediately. Returns the
+    /// number of Raw Events reset; zero means there was no Failed batch to resolve.
+    pub fn retry_blocking_failed_batch(&self, session_id: &str) -> Result<usize> {
+        self.resolve_blocking_failed_batch(session_id, RAW_EVENT_STATE_PENDING)
+    }
+
+    /// Removes the blocking Failed batch from the queue without creating memories.
+    pub fn discard_blocking_failed_batch(&self, session_id: &str) -> Result<usize> {
+        self.resolve_blocking_failed_batch(session_id, RAW_EVENT_STATE_DISCARDED)
+    }
+
+    fn resolve_blocking_failed_batch(&self, session_id: &str, target_state: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let Some((earliest_state, batch_id, event_id)) =
+            earliest_unresolved_identity(&tx, session_id)?
+        else {
+            return Ok(0);
+        };
+        if earliest_state != RAW_EVENT_STATE_FAILED {
+            return Ok(0);
+        }
+        let changed = if let Some(batch_id) = batch_id {
+            tx.execute(
+                "UPDATE raw_events
+                 SET state = ?2, attempts = 0, next_attempt_at = NULL,
+                     failure_reason = NULL, failed_at = NULL, deferred_reason = NULL, deferred_at = NULL
+                 WHERE batch_id = ?1 AND state = 'failed'",
+                params![batch_id, target_state],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE raw_events
+                 SET state = ?2, attempts = 0, next_attempt_at = NULL,
+                     failure_reason = NULL, failed_at = NULL, deferred_reason = NULL, deferred_at = NULL
+                 WHERE id = ?1 AND state = 'failed'",
+                params![event_id, target_state],
+            )?
+        };
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn sessions_with_due_retries(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let now = now.to_rfc3339();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT session_id
+             FROM raw_events
+             WHERE state = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?1
+             ORDER BY next_attempt_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn sessions_with_idle_pending_events(
+        &self,
+        idle_seconds: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let cutoff = (now - chrono::Duration::seconds(idle_seconds)).to_rfc3339();
+        let now_str = now.to_rfc3339();
         let mut stmt = conn.prepare(
             "SELECT r.session_id
              FROM raw_events r
              WHERE r.state = 'pending'
+               AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM raw_events f
+                   WHERE f.session_id = r.session_id AND f.state = 'failed'
+               )
              GROUP BY r.session_id
              HAVING MAX(r.created_at) <= ?1
              LIMIT 10",
         )?;
-        let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![cutoff, now_str], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(Result::ok).collect())
     }
 
@@ -617,6 +817,10 @@ impl MemoryDb {
             "SELECT r.session_id
              FROM raw_events r
              WHERE r.state = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM raw_events f
+                   WHERE f.session_id = r.session_id AND f.state = 'failed'
+               )
              GROUP BY r.session_id
              ORDER BY MAX(r.created_at) DESC
              LIMIT ?1",
@@ -675,7 +879,8 @@ impl MemoryDb {
             tx.query_row(&count_sql, params![project_id, norm_client], |r| r.get(0))?;
         let query_sql = format!(
             "SELECT r.id, r.session_id, r.project_id, p.name, r.source_client,
-                    r.event_type, r.tool_name, r.payload_json, r.state, r.deferred_reason, r.created_at
+                    r.event_type, r.tool_name, r.payload_json, r.state, r.deferred_reason, r.created_at,
+                    r.failure_reason, r.attempts, r.next_attempt_at
              FROM raw_events r
              LEFT JOIN projects p ON p.id = r.project_id
              WHERE (?1 IS NULL OR r.project_id = ?1)
@@ -715,6 +920,9 @@ impl MemoryDb {
                         state: r.get(8)?,
                         deferred_reason: r.get(9)?,
                         created_at: r.get(10)?,
+                        failure_reason: r.get(11)?,
+                        attempts: r.get(12)?,
+                        next_attempt_at: r.get(13)?,
                     })
                 },
             )?
@@ -734,33 +942,18 @@ impl MemoryDb {
         Ok((items, total.max(0) as usize, next_cursor))
     }
 
-    pub fn mark_events_processed(&self, event_ids: &[String]) -> Result<usize> {
-        if event_ids.is_empty() {
-            return Ok(0);
-        }
-        let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
-        let mut changed = 0;
-        for id in event_ids {
-            changed += tx.execute(
-                "UPDATE raw_events SET state = 'processed', deferred_reason = NULL, deferred_at = NULL
-                 WHERE id = ?1 AND state IN ('pending', 'deferred')",
-                params![id],
-            )?;
-        }
-        tx.commit()?;
-        Ok(changed)
-    }
-
     pub fn mark_session_waiting_events_deferred(
         &self,
         session_id: &str,
         reason: &str,
+        now: DateTime<Utc>,
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         let changed = conn.execute(
-            "UPDATE raw_events SET state = 'deferred', deferred_reason = ?2, deferred_at = ?3
+            "UPDATE raw_events
+             SET state = 'deferred', deferred_reason = ?2, deferred_at = ?3,
+                 next_attempt_at = NULL, failure_reason = NULL, failed_at = NULL
              WHERE session_id = ?1 AND state IN ('pending', 'deferred')
                AND (state != 'deferred' OR deferred_reason IS NOT ?2)",
             params![session_id, reason, now],
@@ -1066,6 +1259,9 @@ pub fn raw_event_stream_event(ev: &RawEvent) -> StreamEvent {
         preview: summarize_raw_payload(&ev.event_type, ev.tool_name.as_deref(), &ev.payload_json),
         state: ev.state.clone(),
         deferred_reason: ev.deferred_reason.clone(),
+        failure_reason: ev.failure_reason.clone(),
+        attempts: ev.attempts,
+        next_attempt_at: ev.next_attempt_at.clone(),
         created_at: ev.created_at.clone(),
     };
     StreamEvent {
@@ -1073,6 +1269,45 @@ pub fn raw_event_stream_event(ev: &RawEvent) -> StreamEvent {
         timestamp: Utc::now().to_rfc3339(),
         payload: serde_json::to_value(view).unwrap_or_default(),
     }
+}
+
+fn summarize_distill_result(parsed: &serde_json::Value) -> String {
+    let count = |key: &str, one: &str, many: &str| {
+        let n = parsed.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+        format!("{n} {}", if n == 1 { one } else { many })
+    };
+    if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+        let outcome = parsed.get("outcome").and_then(|v| v.as_str());
+        let attempts = parsed.get("attempts").and_then(|v| v.as_i64());
+        return match (outcome, attempts) {
+            (Some(RAW_EVENT_STATE_PENDING), Some(n)) => {
+                format!("Failed: {err} (attempt {n}/3, retry scheduled)")
+            }
+            _ => format!("Failed: {err}"),
+        };
+    }
+    let mut summary = format!(
+        "{} from {}",
+        count("memories_created", "memory", "memories"),
+        count("events", "event", "events")
+    );
+    let skipped = parsed
+        .get("skipped_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if skipped > 0 {
+        let first_reason = parsed
+            .get("skipped")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("reason"))
+            .and_then(|v| v.as_str());
+        match first_reason {
+            Some(reason) => summary.push_str(&format!(" · {skipped} skipped ({reason})")),
+            None => summary.push_str(&format!(" · {skipped} skipped")),
+        }
+    }
+    summary
 }
 
 pub fn summarize_raw_payload(
@@ -1092,20 +1327,7 @@ pub fn summarize_raw_payload(
             .and_then(|v| v.as_str())
             .unwrap_or("Turn finished")
             .to_string(),
-        "distill_result" => {
-            let count = |key: &str, one: &str, many: &str| {
-                let n = parsed.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
-                format!("{n} {}", if n == 1 { one } else { many })
-            };
-            match parsed.get("error").and_then(|v| v.as_str()) {
-                Some(err) => format!("Failed: {err}"),
-                None => format!(
-                    "{} from {}",
-                    count("memories_created", "memory", "memories"),
-                    count("events", "event", "events")
-                ),
-            }
-        }
+        "distill_result" => summarize_distill_result(&parsed),
         "recall" => {
             let mem_count = parsed
                 .get("memory_ids")
@@ -1245,6 +1467,21 @@ pub(super) fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session>
     })
 }
 
+fn earliest_unresolved_identity(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(String, Option<String>, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT state, batch_id, id FROM raw_events
+             WHERE session_id = ?1 AND state IN ('pending', 'deferred', 'failed')
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
 pub(super) fn insert_daemon_event_locked(
     conn: &Connection,
     session_id: &str,
@@ -1311,6 +1548,10 @@ fn insert_event_locked(
         state: state.to_string(),
         deferred_reason: None,
         created_at: now,
+        batch_id: None,
+        attempts: 0,
+        next_attempt_at: None,
+        failure_reason: None,
     })
 }
 
@@ -1326,5 +1567,9 @@ pub(super) fn row_to_raw_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEve
         state: r.get(7)?,
         deferred_reason: r.get(8)?,
         created_at: r.get(9)?,
+        batch_id: r.get(10)?,
+        attempts: r.get(11)?,
+        next_attempt_at: r.get(12)?,
+        failure_reason: r.get(13)?,
     })
 }

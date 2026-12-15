@@ -78,11 +78,13 @@ export function aggregateTail(items: RawEventView[]): AggregatedTailRow[] {
   for (const item of items) {
     const canAggregate =
       (item.event_type === 'tool_use' || item.event_type === 'tool_error') &&
-      Boolean(item.tool_name);
+      Boolean(item.tool_name) &&
+      item.state !== 'failed';
     const prev = out[out.length - 1];
     if (
       canAggregate &&
       prev &&
+      prev.item.state === item.state &&
       prev.item.session_id === item.session_id &&
       prev.item.event_type === item.event_type &&
       prev.item.tool_name === item.tool_name

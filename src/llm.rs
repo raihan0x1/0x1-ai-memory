@@ -1,10 +1,11 @@
 use crate::config::{ProviderHttp, Settings};
 use crate::models::{MemoryHit, ProviderBalanceView, RawEvent};
 use crate::scrub::{redact_secrets, truncate_head_tail};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::fmt;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -23,21 +24,130 @@ pub struct ExtractedMemory {
     pub supersedes_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkippedExtractionItem {
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExtractionEnvelope {
-    #[serde(default)]
     pub memories: Vec<ExtractedMemory>,
+    pub skipped: Vec<SkippedExtractionItem>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LlmCallResult {
-    pub memories: Result<Vec<ExtractedMemory>, String>,
+    pub memories: Result<ExtractionEnvelope, LlmFailure>,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_creation_tokens: i64,
     pub estimated_cost_usd: f64,
     pub cost_known: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmFailureClass {
+    Retryable,
+    Terminal,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmFailure {
+    pub class: LlmFailureClass,
+    pub message: String,
+}
+
+#[derive(Debug)]
+struct ProviderError {
+    class: LlmFailureClass,
+    message: String,
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+fn provider_error(class: LlmFailureClass, message: impl Into<String>) -> anyhow::Error {
+    ProviderError {
+        class,
+        message: message.into(),
+    }
+    .into()
+}
+
+fn failure_from_anyhow(error: &anyhow::Error) -> LlmFailure {
+    let class = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<ProviderError>())
+        .map(|error| error.class)
+        .unwrap_or_else(|| {
+            let message = error.to_string().to_ascii_lowercase();
+            let retryable = message.contains("timed out")
+                || message.contains("timeout")
+                || message.contains("request failed")
+                || message.contains("connection")
+                || message.contains("invalid json")
+                || message.contains("failed to read")
+                || message.contains("rate limit")
+                || message.contains("overloaded")
+                || message.contains("temporarily unavailable");
+            if retryable {
+                LlmFailureClass::Retryable
+            } else {
+                LlmFailureClass::Terminal
+            }
+        });
+    LlmFailure {
+        class,
+        message: redact_secrets(&error.to_string()),
+    }
+}
+
+fn http_status_error(provider: &str, status: reqwest::StatusCode) -> anyhow::Error {
+    let class = if status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error() {
+        LlmFailureClass::Retryable
+    } else {
+        LlmFailureClass::Terminal
+    };
+    provider_error(class, format!("Provider {provider} returned HTTP {status}"))
+}
+
+fn cli_exit_error(name: &str, stderr: &str) -> anyhow::Error {
+    let lower = stderr.to_ascii_lowercase();
+    let retryable = [
+        "rate limit",
+        "too many requests",
+        "429",
+        "timeout",
+        "timed out",
+        "overloaded",
+        "temporarily unavailable",
+        "connection",
+        "network",
+        "500",
+        "502",
+        "503",
+        "504",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    provider_error(
+        if retryable {
+            LlmFailureClass::Retryable
+        } else {
+            LlmFailureClass::Terminal
+        },
+        format!(
+            "{name} failed: {}",
+            truncate_head_tail(&redact_secrets(stderr), 300)
+        ),
+    )
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,28 +192,54 @@ impl MemoryLlmClient {
         source_client: &str,
         events: &[RawEvent],
         existing_recent: &[MemoryHit],
-    ) -> Result<LlmCallResult> {
+    ) -> LlmCallResult {
         if settings.provider == "none" {
-            bail!("Zero-LLM mode is active (provider = none)");
+            return LlmCallResult {
+                memories: Err(LlmFailure {
+                    class: LlmFailureClass::Terminal,
+                    message: "Zero-LLM mode is active (provider = none)".into(),
+                }),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                estimated_cost_usd: 0.0,
+                cost_known: true,
+            };
         }
         let (system_prompt, user_prompt) =
             build_distill_prompts(project_name, source_client, events, existing_recent);
 
-        let raw = self
+        let raw = match self
             .complete_json(settings, &system_prompt, &user_prompt, 900)
-            .await?;
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                return LlmCallResult {
+                    memories: Err(failure_from_anyhow(&error)),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    estimated_cost_usd: 0.0,
+                    cost_known: true,
+                };
+            }
+        };
 
-        Ok(LlmCallResult {
-            memories: parse_extraction_json(&raw.text)
-                .map(|envelope| envelope.memories)
-                .map_err(|_| "The model response did not contain a valid memory extraction".into()),
+        LlmCallResult {
+            memories: parse_extraction_json(&raw.text).map_err(|_| LlmFailure {
+                class: LlmFailureClass::Retryable,
+                message: "The model response did not contain a valid memory extraction".into(),
+            }),
             input_tokens: raw.input_tokens,
             output_tokens: raw.output_tokens,
             cache_read_tokens: raw.cache_read_tokens,
             cache_creation_tokens: raw.cache_creation_tokens,
             estimated_cost_usd: raw.cost_usd,
             cost_known: raw.cost_known,
-        })
+        }
     }
 
     /// Check the provider with a synthetic extraction and preserve the usage it reports.
@@ -217,7 +353,10 @@ impl MemoryLlmClient {
                 self.call_cli_agy(settings, system_prompt, user_prompt)
                     .await
             }
-            other => bail!("Unsupported provider: {other}"),
+            other => Err(provider_error(
+                LlmFailureClass::Terminal,
+                format!("Unsupported provider: {other}"),
+            )),
         }
     }
 
@@ -233,7 +372,10 @@ impl MemoryLlmClient {
         let url = format!("{base}/chat/completions");
         let api_key = settings.resolve_api_key();
         if is_openrouter && api_key.is_none() {
-            bail!("Missing OpenRouter API key (set api_key or env:OPENROUTER_API_KEY)");
+            return Err(provider_error(
+                LlmFailureClass::Terminal,
+                "Missing OpenRouter API key (set api_key or env:OPENROUTER_API_KEY)",
+            ));
         }
         let model = if settings.model.trim().is_empty() {
             if settings.provider == "ollama" {
@@ -274,7 +416,7 @@ impl MemoryLlmClient {
         let resp = req.send().await.context("HTTP LLM request failed")?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("Provider {} returned HTTP {}", settings.provider, status);
+            return Err(http_status_error(&settings.provider, status));
         }
 
         let resp_text = resp.text().await.context("Failed to read LLM response")?;
@@ -347,14 +489,15 @@ impl MemoryLlmClient {
             .context("Gemini request failed")?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("Gemini returned HTTP {status}");
+            return Err(http_status_error("gemini", status));
         }
 
         let resp_text = resp
             .text()
             .await
             .context("Failed to read Gemini response")?;
-        let v: serde_json::Value = serde_json::from_str(&resp_text)?;
+        let v: serde_json::Value =
+            serde_json::from_str(&resp_text).context("Invalid JSON from Gemini provider")?;
         let text = v["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -422,7 +565,7 @@ impl MemoryLlmClient {
             .context("Failed to spawn `claude` CLI")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            bail!("claude -p failed: {}", truncate_head_tail(&err, 300));
+            return Err(cli_exit_error("claude -p", &err));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let v: serde_json::Value =
@@ -480,7 +623,7 @@ impl MemoryLlmClient {
             .context("Failed to spawn `codex` CLI")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            bail!("codex exec failed: {}", truncate_head_tail(&err, 300));
+            return Err(cli_exit_error("codex exec", &err));
         }
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         Ok(RawCompletion {
@@ -519,7 +662,7 @@ impl MemoryLlmClient {
             .context("Failed to spawn `agy` CLI")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            bail!("agy -p failed: {}", truncate_head_tail(&err, 300));
+            return Err(cli_exit_error("agy -p", &err));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
         let v: serde_json::Value =
@@ -833,31 +976,79 @@ Respond ONLY with valid JSON matching:
     (system, user)
 }
 
-pub fn parse_extraction_json(raw: &str) -> Result<ExtractionEnvelope> {
-    let trimmed = raw.trim();
-    if let Ok(env) = serde_json::from_str::<ExtractionEnvelope>(trimmed) {
-        return Ok(env);
+fn parse_extraction_value(trimmed: &str) -> Result<serde_json::Value> {
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Ok(value);
     }
     // Extract from ```json ... ``` or outermost { ... }
-    let candidate = if let Some(start) = trimmed.find('{') {
-        if let Some(end) = trimmed.rfind('}') {
-            if end > start {
-                &trimmed[start..=end]
-            } else {
-                trimmed
-            }
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    serde_json::from_str::<ExtractionEnvelope>(candidate).with_context(|| {
+    let candidate = trimmed
+        .find('{')
+        .zip(trimmed.rfind('}'))
+        .filter(|(start, end)| end > start)
+        .map_or(trimmed, |(start, end)| &trimmed[start..=end]);
+    serde_json::from_str(candidate).with_context(|| {
         format!(
             "Failed to parse extraction JSON: {}",
-            truncate_head_tail(trimmed, 240)
+            truncate_head_tail(&redact_secrets(trimmed), 240)
         )
     })
+}
+
+fn parse_extraction_item(
+    item: &serde_json::Value,
+) -> std::result::Result<ExtractedMemory, SkippedExtractionItem> {
+    let fallback_title = item
+        .as_object()
+        .and_then(|obj| obj.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mem = serde_json::from_value::<ExtractedMemory>(item.clone()).map_err(|err| {
+        SkippedExtractionItem {
+            title: fallback_title,
+            reason: truncate_head_tail(&redact_secrets(&err.to_string()), 160),
+        }
+    })?;
+    match (mem.title.trim().is_empty(), mem.summary.trim().is_empty()) {
+        (true, true) => Err(SkippedExtractionItem {
+            title: mem.title,
+            reason: "missing title and summary".into(),
+        }),
+        (true, false) => Err(SkippedExtractionItem {
+            title: mem.title,
+            reason: "missing title".into(),
+        }),
+        (false, true) => Err(SkippedExtractionItem {
+            title: mem.title,
+            reason: "missing summary".into(),
+        }),
+        (false, false) => Ok(mem),
+    }
+}
+
+pub fn parse_extraction_json(raw: &str) -> Result<ExtractionEnvelope> {
+    let trimmed = raw.trim();
+    let value = parse_extraction_value(trimmed)?;
+    let items = value
+        .as_object()
+        .and_then(|obj| obj.get("memories"))
+        .and_then(|memories| memories.as_array())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Extraction JSON must be an object with a memories array: {}",
+                truncate_head_tail(&redact_secrets(trimmed), 240)
+            )
+        })?;
+    let mut memories = Vec::with_capacity(items.len());
+    let mut skipped = Vec::new();
+    for item in items {
+        match parse_extraction_item(item) {
+            Ok(mem) => memories.push(mem),
+            Err(skip) => skipped.push(skip),
+        }
+    }
+    Ok(ExtractionEnvelope { memories, skipped })
 }
 
 /// Strict no-guess pricing: returns `None` when a remote model's tariff is not in the known table,
@@ -911,7 +1102,42 @@ mod tests {
         let fenced = "```json\n{\"memories\":[{\"scope\":\"project\",\"type\":\"bugfix\",\"title\":\"Fix CORS header\",\"summary\":\"Added localhost origin\",\"content\":\"Allowed 127.0.0.1\",\"files\":[\"src/server.rs\"],\"tags\":[\"cors\"],\"supersedes_id\":null}]}\n```";
         let env = parse_extraction_json(fenced).unwrap();
         assert_eq!(env.memories.len(), 1);
+        assert!(env.skipped.is_empty());
         assert_eq!(env.memories[0].title, "Fix CORS header");
+    }
+
+    #[test]
+    fn parse_extraction_json_accepts_empty_skips_invalid_items_and_rejects_malformed() {
+        let empty = parse_extraction_json(r#"{"memories":[]}"#).unwrap();
+        assert!(empty.memories.is_empty());
+        assert!(empty.skipped.is_empty());
+
+        for malformed in [
+            "{}",
+            r#"{"status":"ok"}"#,
+            r#"{"memories":"not-an-array"}"#,
+            "not json at all",
+        ] {
+            assert!(
+                parse_extraction_json(malformed).is_err(),
+                "expected malformed output to fail: {malformed}"
+            );
+        }
+
+        let mixed = r#"{
+            "memories": [
+                {"scope":"project","type":"decision","title":"Use WAL","summary":"Enable SQLite WAL","content":"Better concurrency"},
+                {"scope":"project","type":"decision","title":"Missing content","summary":"Incomplete"},
+                {"scope":"project","type":"decision","title":"   ","summary":"Blank title","content":"Body"}
+            ]
+        }"#;
+        let env = parse_extraction_json(mixed).unwrap();
+        assert_eq!(env.memories.len(), 1);
+        assert_eq!(env.memories[0].title, "Use WAL");
+        assert_eq!(env.skipped.len(), 2);
+        assert_eq!(env.skipped[0].title, "Missing content");
+        assert!(env.skipped[0].reason.contains("content"));
+        assert_eq!(env.skipped[1].reason, "missing title");
     }
 
     #[test]
@@ -1003,6 +1229,10 @@ mod tests {
             state: "pending".into(),
             deferred_reason: None,
             created_at: "2026-11-28T00:00:00Z".into(),
+            batch_id: None,
+            attempts: 0,
+            next_attempt_at: None,
+            failure_reason: None,
         }];
 
         let (sys, user) = build_distill_prompts("demo", "codex", &events, &existing);

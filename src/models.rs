@@ -47,6 +47,10 @@ pub struct RawEvent {
     pub state: String,
     pub deferred_reason: Option<String>,
     pub created_at: String,
+    pub batch_id: Option<String>,
+    pub attempts: i64,
+    pub next_attempt_at: Option<String>,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +187,10 @@ pub struct SessionSummary {
     pub deferred_events: i64,
     #[serde(default)]
     pub deferred_reason: Option<String>,
+    #[serde(default)]
+    pub failed_events: i64,
+    #[serde(default)]
+    pub failed_reason: Option<String>,
     pub memory_count: i64,
     #[serde(default)]
     pub call1_input_tokens: i64,
@@ -226,6 +234,12 @@ pub struct RawEventView {
     pub preview: String,
     pub state: String,
     pub deferred_reason: Option<String>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub next_attempt_at: Option<String>,
     pub created_at: String,
 }
 
@@ -414,6 +428,10 @@ pub struct UsageSummary {
     pub deferred_raw_events: i64,
     #[serde(default)]
     pub deferred_reason: Option<String>,
+    #[serde(default)]
+    pub failed_raw_events: i64,
+    #[serde(default)]
+    pub failed_reason: Option<String>,
     #[serde(default)]
     pub total_recalls: i64,
     #[serde(default)]

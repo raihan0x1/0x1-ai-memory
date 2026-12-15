@@ -9,11 +9,11 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub use memories::HandoffSession;
-pub(crate) use memories::memory_to_hit;
+pub use memories::{DistilledMemoryWrite, HandoffSession};
 pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
-    display_client_name, display_host_name, raw_event_stream_event, summarize_raw_payload,
+    BatchFailureOutcome, display_client_name, display_host_name, raw_event_stream_event,
+    summarize_raw_payload,
 };
 pub use usage::UsageRecord;
 
@@ -367,6 +367,21 @@ impl MemoryDb {
             "deferred_reason TEXT",
         )?;
         ensure_column_locked(&conn, "raw_events", "deferred_at", "deferred_at TEXT")?;
+        ensure_column_locked(&conn, "raw_events", "batch_id", "batch_id TEXT")?;
+        ensure_column_locked(
+            &conn,
+            "raw_events",
+            "attempts",
+            "attempts INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column_locked(
+            &conn,
+            "raw_events",
+            "next_attempt_at",
+            "next_attempt_at TEXT",
+        )?;
+        ensure_column_locked(&conn, "raw_events", "failure_reason", "failure_reason TEXT")?;
+        ensure_column_locked(&conn, "raw_events", "failed_at", "failed_at TEXT")?;
         let lifecycle_migrated: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = '_meta:raw_event_lifecycle_v1'",
@@ -396,6 +411,11 @@ impl MemoryDb {
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_events_state
              ON raw_events(state, session_id, created_at)",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_events_batch
+             ON raw_events(batch_id, created_at, id)",
             [],
         )?;
         // Backfill model metadata for pre-existing vectors idempotently.

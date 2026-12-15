@@ -259,6 +259,20 @@ impl MemoryDb {
                 |r| r.get(0),
             )
             .optional()?;
+        let failed_raw_events: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM raw_events WHERE state = 'failed'",
+            [],
+            |r| r.get(0),
+        )?;
+        let failed_reason: Option<String> = conn
+            .query_row(
+                "SELECT failure_reason FROM raw_events
+                 WHERE state = 'failed' AND failure_reason IS NOT NULL
+                 ORDER BY COALESCE(failed_at, created_at) DESC, id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         let total_recalls: i64 = conn.query_row(
             "SELECT COALESCE(SUM(recall_count), 0) FROM memory_recall_stats",
             [],
@@ -395,6 +409,8 @@ impl MemoryDb {
             pending_raw_events,
             deferred_raw_events,
             deferred_reason,
+            failed_raw_events,
+            failed_reason,
             total_recalls,
             active_sessions,
             local_only_projects,

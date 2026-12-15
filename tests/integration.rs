@@ -4,7 +4,10 @@ use http_body_util::BodyExt;
 use ox1_memory::clock::Clock;
 use ox1_memory::connectors::ConnectorManager;
 use ox1_memory::db::{MemoryDb, UsageRecord};
-use ox1_memory::distill::{distill_session_once, run_periodic_maintenance, spawn_distill_worker};
+use ox1_memory::distill::{
+    distill_session_once, distill_session_once_with_clock, run_periodic_maintenance,
+    spawn_distill_worker_with_clock_and_shutdown,
+};
 use ox1_memory::embed::Embedder;
 use ox1_memory::hooks::HookState;
 use ox1_memory::llm::MemoryLlmClient;
@@ -19,21 +22,34 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 fn test_state(tmp: &std::path::Path) -> AppState {
+    test_state_with_clock(tmp, Clock::system()).0
+}
+
+fn test_state_with_clock(
+    tmp: &std::path::Path,
+    clock: Clock,
+) -> (AppState, tokio::task::JoinHandle<()>) {
     let db = MemoryDb::open(&tmp.join("memory.db")).unwrap();
     db.save_settings(&ox1_memory::config::Settings::for_testing())
         .unwrap();
     let embedder = Embedder::new(tmp.join("models"));
     let llm = MemoryLlmClient::new();
     let (events_tx, _) = broadcast::channel::<StreamEvent>(32);
-    let distill =
-        spawn_distill_worker(db.clone(), embedder.clone(), llm.clone(), events_tx.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (distill, worker_handle) = spawn_distill_worker_with_clock_and_shutdown(
+        db.clone(),
+        embedder.clone(),
+        llm.clone(),
+        events_tx.clone(),
+        shutdown_rx,
+        clock,
+    );
     let connectors = ConnectorManager::new(
         tmp.join("home"),
         tmp.join("backups"),
         PathBuf::from("/usr/local/bin/0x1-memory"),
         10101,
     );
-    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let autostart = ox1_memory::daemon::AutoStartManager::for_testing(
         tmp.join("home"),
         PathBuf::from("/usr/local/bin/0x1-memory"),
@@ -50,23 +66,26 @@ fn test_state(tmp: &std::path::Path) -> AppState {
         shutdown_tx.clone(),
         events_tx.clone(),
     ));
-    AppState {
-        db,
-        embedder,
-        llm,
-        distill,
-        connectors,
-        autostart,
-        updater,
-        events_tx,
-        shutdown_tx,
-        hook_state: HookState::default(),
-        balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
-        vault_sync: ox1_memory::sync::VaultSync::new(),
-        port: 10101,
-        data_dir: tmp.to_path_buf(),
-        log_path: tmp.join("daemon.log"),
-    }
+    (
+        AppState {
+            db,
+            embedder,
+            llm,
+            distill,
+            connectors,
+            autostart,
+            updater,
+            events_tx,
+            shutdown_tx,
+            hook_state: HookState::default(),
+            balance_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            vault_sync: ox1_memory::sync::VaultSync::new(),
+            port: 10101,
+            data_dir: tmp.to_path_buf(),
+            log_path: tmp.join("daemon.log"),
+        },
+        worker_handle,
+    )
 }
 
 async fn body_json(resp: axum::response::Response) -> Value {
@@ -2569,6 +2588,10 @@ async fn distill_results_are_stored_events_that_never_revive_a_session() {
     use_llm(format!("http://{mock_addr}/v1"));
     hook("PostToolUse", tool()).await;
     distill().await;
+    assert_eq!(
+        get("/api/sessions?limit=5").await["sessions"][0]["pending_events"],
+        0
+    );
     use_llm("http://127.0.0.1:1/v1".into());
     hook("PostToolUse", tool()).await;
     let last_activity = get("/api/sessions?limit=5").await["sessions"][0]["last_turn_at"].clone();
@@ -2586,9 +2609,10 @@ async fn distill_results_are_stored_events_that_never_revive_a_session() {
     );
     assert_eq!(rows[1]["preview"], "1 memory from 1 event");
 
-    // Daemon rows are not Client activity: no pending work and no revived session.
+    // Retryable failure leaves the captured PostToolUse Pending for retry (not silently consumed),
+    // while Daemon distill_result rows stay processed and never revive last_turn_at.
     let session = get("/api/sessions?limit=5").await["sessions"][0].clone();
-    assert_eq!(session["pending_events"], 0);
+    assert_eq!(session["pending_events"], 1);
     assert_eq!(session["last_turn_at"], last_activity);
 
     hook("Stop", json!({"last_assistant_message": "All tests pass."})).await;
@@ -6152,4 +6176,1078 @@ async fn blocked_session_defers_every_waiting_event_beyond_one_batch() {
     assert_eq!(row.pending_events, 0);
     assert_eq!(row.deferred_events, 45);
     assert_eq!(row.deferred_reason.as_deref(), Some("no_provider"));
+}
+
+fn configure_stub_openai_provider(db: &MemoryDb, mock_addr: std::net::SocketAddr) {
+    let mut settings = db.get_settings().unwrap();
+    settings.provider = "openai_compatible".into();
+    settings.model = "stub-model".into();
+    settings.base_url = format!("http://{mock_addr}/v1");
+    settings.api_key = "stub-key".into();
+    settings.embedding_mode = "fts_only".into();
+    db.save_settings(&settings).unwrap();
+}
+
+async fn wait_until(mut predicate: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(predicate(), "condition did not become true within timeout");
+}
+
+#[tokio::test]
+async fn retryable_failures_follow_one_and_ten_minute_schedule_and_become_failed_after_three_attempts()
+ {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                let hit = llm_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if hit == 2 {
+                    // Malformed model output (missing memories array) must also retry, not pass.
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{ "message": { "content": r#"{"unexpected":"shape"}"# } }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "cost": 0.0 }
+                        })),
+                    );
+                }
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({
+                        "error": { "message": "upstream overloaded with sk-or-v1-secret1234567890abcdef" }
+                    })),
+                )
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    configure_stub_openai_provider(&state.db, mock_addr);
+    let app = build_router(state.clone());
+
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "retry-schedule", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"remember transient failure schedule"}"#,
+        )
+        .unwrap();
+
+    let clock = Clock::manual(chrono::Utc::now());
+
+    // Attempt 1 fails transiently -> stays Pending, next retry scheduled at +1 minute.
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    // 59 seconds later: not due yet -> zero extra LLM calls.
+    clock.advance(chrono::Duration::seconds(59));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    // At +1 minute: Attempt 2 runs (malformed output) -> retryable, scheduled at +10 minutes.
+    clock.advance(chrono::Duration::seconds(1));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
+
+    // 9m59s after Attempt 2: still not due.
+    clock.advance(chrono::Duration::seconds(9 * 60 + 59));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
+
+    // At +10 minutes after Attempt 2: Attempt 3 runs and fails -> becomes Failed.
+    clock.advance(chrono::Duration::seconds(1));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 3);
+
+    // Advancing another hour triggers no automatic 4th attempt.
+    clock.advance(chrono::Duration::hours(1));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 3);
+
+    // Sessions, Summary, Stream, and Usage all expose the Failed state and redacted error.
+    let sessions = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let row = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == session.id)
+        .unwrap();
+    assert_eq!(row["pending_events"], 0, "{row}");
+    assert_eq!(row["failed_events"], 1, "{row}");
+    let reason = row["failed_reason"].as_str().unwrap_or("");
+    assert!(reason.contains("503"), "expected 503 reason, got: {reason}");
+    assert!(
+        !reason.contains("sk-or-v1-secret"),
+        "secret leaked: {reason}"
+    );
+
+    let summary = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/summary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(summary["failed_raw_events"], 1, "{summary}");
+    assert!(summary["failed_reason"].as_str().unwrap().contains("503"));
+
+    let distill_events = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/raw-events?kind=distill&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let rows = distill_events["events"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "every failed attempt should emit a distill_result"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r["preview"].as_str().unwrap().starts_with("Failed:"))
+    );
+
+    let usage = state.db.recent_usage(10).unwrap();
+    assert_eq!(
+        usage.iter().filter(|u| u.status == "error").count(),
+        3,
+        "all 3 failed attempts must be recorded in Daemon Usage"
+    );
+
+    // Exercise redact_secrets on an error whose source message actually carries a token.
+    let mut secret_settings = state.db.get_settings().unwrap();
+    secret_settings.base_url = "http://127.0.0.1:1/v1?token=sk-or-v1-secret1234567890abcdef".into();
+    state.db.save_settings(&secret_settings).unwrap();
+    let secret_session = state
+        .db
+        .upsert_session(&project.id, "codex", "secret-redaction", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &secret_session.id,
+            &project.id,
+            "codex",
+            "prompt",
+            None,
+            r#"{"prompt":"trigger redacted connection error"}"#,
+        )
+        .unwrap();
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &secret_session.id,
+        &clock,
+    )
+    .await;
+    let latest_usage = &state.db.recent_usage(1).unwrap()[0];
+    let err_msg = latest_usage.error_message.as_deref().unwrap_or("");
+    assert!(!err_msg.is_empty());
+    assert!(
+        !err_msg.contains("sk-or-v1-secret1234567890abcdef"),
+        "raw secret leaked into usage_ledger: {err_msg}"
+    );
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn auth_failure_becomes_failed_immediately_without_retries() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "error": { "message": "invalid api key" } })),
+                )
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    configure_stub_openai_provider(&state.db, mock_addr);
+
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "codex", "auth-fail", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "codex",
+            "prompt",
+            None,
+            r#"{"prompt":"bad credentials"}"#,
+        )
+        .unwrap();
+
+    let clock = Clock::manual(chrono::Utc::now());
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    clock.advance(chrono::Duration::minutes(15));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    let sessions = state
+        .db
+        .list_sessions_paged(None, None, false, 10, 0)
+        .unwrap()
+        .0;
+    let row = sessions.iter().find(|s| s.id == session.id).unwrap();
+    assert_eq!(row.failed_events, 1);
+    assert!(row.failed_reason.as_deref().unwrap_or("").contains("401"));
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn retry_rechecks_blocking_conditions_defers_without_attempt_and_succeeds_when_cleared() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let should_fail_server = should_fail.clone();
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let should_fail = should_fail_server.clone();
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                if should_fail.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(json!({ "error": { "message": "temporary 502" } })),
+                    );
+                }
+                let content = json!({
+                    "memories": [{
+                        "scope": "project",
+                        "type": "decision",
+                        "title": "Recovered after transient outage",
+                        "summary": "Retry succeeded cleanly",
+                        "content": "Stored after retry cleared"
+                    }]
+                });
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{ "message": { "content": content.to_string() } }],
+                        "usage": { "prompt_tokens": 18, "completion_tokens": 12, "cost": 0.0 }
+                    })),
+                )
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    configure_stub_openai_provider(&state.db, mock_addr);
+
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "retry-defer-recover", None)
+        .unwrap();
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"transient failure then pause then recover"}"#,
+        )
+        .unwrap();
+
+    let clock = Clock::manual(chrono::Utc::now());
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    // Pause project before the +1m retry fires -> retry must Defer with 0 LLM calls and 0 attempts consumed.
+    state.db.set_project_privacy(&project.id, "paused").unwrap();
+    clock.advance(chrono::Duration::minutes(1));
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    let earliest = state
+        .db
+        .earliest_unresolved_event(&session.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(earliest.state, "deferred");
+    assert_eq!(earliest.deferred_reason.as_deref(), Some("paused"));
+    assert_eq!(
+        earliest.attempts, 1,
+        "Deferring must not consume a retry attempt"
+    );
+
+    // Unpause and let the stub succeed -> resumes automatically and marks Processed.
+    should_fail.store(false, Ordering::SeqCst);
+    state.db.set_project_privacy(&project.id, "full").unwrap();
+    run_periodic_maintenance(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &clock,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        state
+            .db
+            .earliest_unresolved_event(&session.id)
+            .unwrap()
+            .is_none()
+    );
+    let memories = state
+        .db
+        .search_memories(&ox1_memory::models::SearchFilter::default(), None)
+        .unwrap();
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].title, "Recovered after transient outage");
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn processed_handles_zero_memories_partial_invalid_items_and_duplicate_replay() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                let hit = llm_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let content = match hit {
+                    1 => json!({ "memories": [] }),
+                    2 => json!({
+                        "memories": [
+                            {
+                                "scope": "project",
+                                "type": "decision",
+                                "title": "Atomic batch commits",
+                                "summary": "Write memories and Processed state together",
+                                "content": "Commit both in one SQLite transaction"
+                            },
+                            {
+                                "scope": "project",
+                                "type": "decision",
+                                "title": "Broken item missing content",
+                                "summary": "Should be skipped"
+                            },
+                            {
+                                "scope": "project",
+                                "type": "decision",
+                                "title": "   ",
+                                "summary": "Blank title should be skipped",
+                                "content": "Body"
+                            }
+                        ]
+                    }),
+                    _ => json!({
+                        "memories": [{
+                            "scope": "project",
+                            "type": "decision",
+                            "title": "Atomic batch commits",
+                            "summary": "Write memories and Processed state together",
+                            "content": "Commit both in one SQLite transaction"
+                        }]
+                    }),
+                };
+                axum::Json(json!({
+                    "choices": [{ "message": { "content": content.to_string() } }],
+                    "usage": { "prompt_tokens": 15, "completion_tokens": 10, "cost": 0.0 }
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let state = test_state(tmp.path());
+    configure_stub_openai_provider(&state.db, mock_addr);
+    let app = build_router(state.clone());
+
+    let project = ox1_memory::project::resolve_project(&repo);
+    state.db.upsert_project(&project).unwrap();
+    let session = state
+        .db
+        .upsert_session(&project.id, "claude-code", "processed-semantics", None)
+        .unwrap();
+
+    // 1. Valid empty result -> Processed and never offered again.
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"just saying hello"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        state
+            .db
+            .earliest_unresolved_event(&session.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Partial invalid items -> valid memory stored, skipped items visible in Stream, Processed.
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"store atomic batch rule"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        state
+            .db
+            .earliest_unresolved_event(&session.id)
+            .unwrap()
+            .is_none()
+    );
+
+    let memories = state
+        .db
+        .search_memories(&ox1_memory::models::SearchFilter::default(), None)
+        .unwrap();
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0].title, "Atomic batch commits");
+
+    let distill_events = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/raw-events?kind=distill&limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let latest_preview = distill_events["events"][0]["preview"].as_str().unwrap();
+    assert!(
+        latest_preview.contains("2 skipped"),
+        "expected skipped invalid items in Stream preview, got: {latest_preview}"
+    );
+
+    // 3. Replaying the same model response creates no duplicate memories.
+    state
+        .db
+        .insert_raw_event(
+            &session.id,
+            &project.id,
+            "claude-code",
+            "prompt",
+            None,
+            r#"{"prompt":"replayed same turn"}"#,
+        )
+        .unwrap();
+    distill_session_once(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session.id,
+    )
+    .await;
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 3);
+    let memories_after = state
+        .db
+        .search_memories(&ox1_memory::models::SearchFilter::default(), None)
+        .unwrap();
+    assert_eq!(
+        memories_after.len(),
+        1,
+        "replay must not create duplicate memories"
+    );
+    let replay_events = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/raw-events?kind=distill&limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let replay_preview = replay_events["events"][0]["preview"].as_str().unwrap();
+    assert!(
+        !replay_preview.contains("skipped"),
+        "normal duplicate drop must not appear as an invalid skipped item: {replay_preview}"
+    );
+
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn failed_batch_blocks_later_events_and_recovers_via_retry_and_discard() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let fail_requests = Arc::new(AtomicBool::new(true));
+    let llm_hits = Arc::new(AtomicUsize::new(0));
+    let fail_server = fail_requests.clone();
+    let llm_hits_server = llm_hits.clone();
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let fail_server = fail_server.clone();
+            let llm_hits = llm_hits_server.clone();
+            async move {
+                llm_hits.fetch_add(1, Ordering::SeqCst);
+                let user_msg = body["messages"][1]["content"].as_str().unwrap_or("");
+                if fail_server.load(Ordering::SeqCst) && !user_msg.contains("session-b-healthy") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "error": { "message": "401 auth failure" } })),
+                    );
+                }
+                let title = if user_msg.contains("session-b-healthy") {
+                    "Session B proceeded independently"
+                } else if user_msg.contains("session-a-batch-1") {
+                    "Session A batch 1 recovered"
+                } else if user_msg.contains("session-a-batch-2") {
+                    "Session A batch 2 unblocked"
+                } else {
+                    "Session C batch 2 unblocked after discard"
+                };
+                let content = json!({
+                    "memories": [{
+                        "scope": "project",
+                        "type": "decision",
+                        "title": title,
+                        "summary": title,
+                        "content": title
+                    }]
+                });
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{ "message": { "content": content.to_string() } }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 8, "cost": 0.0 }
+                    })),
+                )
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    let clock = Clock::manual(chrono::Utc::now());
+    let (state, worker_handle) = test_state_with_clock(tmp.path(), clock.clone());
+    configure_stub_openai_provider(&state.db, mock_addr);
+    let db = state.db.clone();
+    let app = build_router(state.clone());
+
+    let project = ox1_memory::project::resolve_project(&repo);
+    db.upsert_project(&project).unwrap();
+    let session_a = db
+        .upsert_session(&project.id, "claude-code", "sess-a", None)
+        .unwrap();
+    let session_b = db
+        .upsert_session(&project.id, "codex", "sess-b", None)
+        .unwrap();
+    let session_c = db
+        .upsert_session(&project.id, "claude-code", "sess-c", None)
+        .unwrap();
+
+    // Session A batch 1 fails immediately (401 -> Failed).
+    db.insert_raw_event(
+        &session_a.id,
+        &project.id,
+        "claude-code",
+        "prompt",
+        None,
+        r#"{"prompt":"session-a-batch-1"}"#,
+    )
+    .unwrap();
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session_a.id,
+        &clock,
+    )
+    .await;
+
+    // Session A gets a later Pending batch 2, while Session B gets a healthy Pending batch.
+    db.insert_raw_event(
+        &session_a.id,
+        &project.id,
+        "claude-code",
+        "prompt",
+        None,
+        r#"{"prompt":"session-a-batch-2"}"#,
+    )
+    .unwrap();
+    db.insert_raw_event(
+        &session_b.id,
+        &project.id,
+        "codex",
+        "prompt",
+        None,
+        r#"{"prompt":"session-b-healthy"}"#,
+    )
+    .unwrap();
+
+    // Flush & Distill-now must let Session B proceed while NOT bypassing Session A's Failed batch.
+    let flush = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/distill/flush")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        flush["queued_sessions"], 1,
+        "blocked Session A must not be flushed: {flush}"
+    );
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/sessions/{}/distill", session_a.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    wait_until(|| {
+        db.search_memories(&ox1_memory::models::SearchFilter::default(), None)
+            .unwrap()
+            .iter()
+            .any(|m| m.title == "Session B proceeded independently")
+    })
+    .await;
+    // Session A's batch 2 is still Pending behind its Failed batch 1.
+    assert_eq!(
+        db.pending_events_for_session(&session_a.id, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Retry/Discard on a healthy session returns a clear no-failed-batch result.
+    let no_retry = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/retry", session_b.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(no_retry["retried"], false);
+    assert_eq!(no_retry["reason"], "no_failed_batch");
+
+    // Fix provider and Retry Session A -> processes batch 1 immediately and unblocks batch 2.
+    fail_requests.store(false, Ordering::SeqCst);
+    let retried = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/retry", session_a.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(retried["retried"], true, "{retried}");
+    assert_eq!(retried["events"], 1, "{retried}");
+
+    wait_until(|| {
+        let mems = db
+            .search_memories(&ox1_memory::models::SearchFilter::default(), None)
+            .unwrap();
+        mems.iter()
+            .any(|m| m.title == "Session A batch 1 recovered")
+            && mems
+                .iter()
+                .any(|m| m.title == "Session A batch 2 unblocked")
+    })
+    .await;
+    assert!(
+        db.earliest_unresolved_event(&session_a.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Second Retry is idempotent.
+    let retry_again = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/retry", session_a.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(retry_again["retried"], false);
+    assert_eq!(retry_again["reason"], "no_failed_batch");
+
+    // Session C: batch 1 fails, batch 2 waits -> Discard removes batch 1 (no memory) and unblocks batch 2.
+    fail_requests.store(true, Ordering::SeqCst);
+    db.insert_raw_event(
+        &session_c.id,
+        &project.id,
+        "claude-code",
+        "prompt",
+        None,
+        r#"{"prompt":"session-c-batch-1-broken"}"#,
+    )
+    .unwrap();
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session_c.id,
+        &clock,
+    )
+    .await;
+    db.insert_raw_event(
+        &session_c.id,
+        &project.id,
+        "claude-code",
+        "prompt",
+        None,
+        r#"{"prompt":"session-c-batch-2-healthy"}"#,
+    )
+    .unwrap();
+
+    // First verify Retry under a blocking privacy condition Defers with 0 LLM calls.
+    db.set_project_privacy(&project.id, "paused").unwrap();
+    let hits_before_blocked_retry = llm_hits.load(Ordering::SeqCst);
+    let blocked_retry = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/retry", session_c.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(blocked_retry["retried"], true);
+    wait_until(|| {
+        db.earliest_unresolved_event(&session_c.id)
+            .unwrap()
+            .is_some_and(|ev| {
+                ev.state == "deferred" && ev.deferred_reason.as_deref() == Some("paused")
+            })
+    })
+    .await;
+    assert_eq!(
+        llm_hits.load(Ordering::SeqCst),
+        hits_before_blocked_retry,
+        "Retry while paused must Defer without calling the LLM"
+    );
+
+    // Unpause so batch 1 fails again, then test Discard unblocking batch 2.
+    db.set_project_privacy(&project.id, "full").unwrap();
+    distill_session_once_with_clock(
+        &state.db,
+        &state.embedder,
+        &state.llm,
+        &state.events_tx,
+        &session_c.id,
+        &clock,
+    )
+    .await;
+    assert_eq!(
+        db.earliest_unresolved_event(&session_c.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+
+    fail_requests.store(false, Ordering::SeqCst);
+    let discarded = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/discard", session_c.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(discarded["discarded"], true, "{discarded}");
+    assert_eq!(discarded["events"], 1, "{discarded}");
+
+    wait_until(|| {
+        db.search_memories(&ox1_memory::models::SearchFilter::default(), None)
+            .unwrap()
+            .iter()
+            .any(|m| m.title == "Session C batch 2 unblocked after discard")
+    })
+    .await;
+    assert!(
+        db.earliest_unresolved_event(&session_c.id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Second Discard is idempotent.
+    let discard_again = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{}/discard", session_c.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(discard_again["discarded"], false);
+    assert_eq!(discard_again["reason"], "no_failed_batch");
+
+    let _ = state.shutdown_tx.send(true);
+    let _ = worker_handle.await;
+    mock_task.abort();
 }

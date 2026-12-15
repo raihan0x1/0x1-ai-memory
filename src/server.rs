@@ -102,6 +102,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/summary", get(api_summary))
         .route("/api/sessions", get(api_list_sessions))
         .route("/api/sessions/{id}/distill", post(api_distill_session))
+        .route("/api/sessions/{id}/retry", post(api_retry_failed_batch))
+        .route("/api/sessions/{id}/discard", post(api_discard_failed_batch))
         .route("/api/raw-events", get(api_list_raw_events))
         .route("/api/distill/flush", post(api_distill_flush))
         .route("/api/projects", get(api_list_projects))
@@ -603,6 +605,54 @@ async fn api_distill_session(
 ) -> Json<Value> {
     st.distill.queue_session(id.clone());
     Json(json!({ "queued": true, "session_id": id }))
+}
+
+async fn api_retry_failed_batch(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let reset = st
+        .db
+        .retry_blocking_failed_batch(&id)
+        .map_err(internal_err)?;
+    if reset == 0 {
+        return Ok(Json(json!({
+            "retried": false,
+            "session_id": id,
+            "events": 0,
+            "reason": "no_failed_batch",
+        })));
+    }
+    st.distill.queue_session(id.clone());
+    Ok(Json(json!({
+        "retried": true,
+        "session_id": id,
+        "events": reset,
+    })))
+}
+
+async fn api_discard_failed_batch(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let discarded = st
+        .db
+        .discard_blocking_failed_batch(&id)
+        .map_err(internal_err)?;
+    if discarded == 0 {
+        return Ok(Json(json!({
+            "discarded": false,
+            "session_id": id,
+            "events": 0,
+            "reason": "no_failed_batch",
+        })));
+    }
+    st.distill.queue_session(id.clone());
+    Ok(Json(json!({
+        "discarded": true,
+        "session_id": id,
+        "events": discarded,
+    })))
 }
 
 async fn api_distill_flush(

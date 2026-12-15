@@ -956,12 +956,13 @@ async fn run_status(paths: AppPaths, port: u16, json_out: bool) -> Result<()> {
         summary.embedding_status
     );
     println!(
-        "Memories   : {} active across {} project(s) ({} local_only) | {} pending / {} deferred raw events",
+        "Memories   : {} active across {} project(s) ({} local_only) | {} pending / {} deferred / {} failed raw events",
         summary.total_memories,
         summary.total_projects,
         summary.local_only_projects,
         summary.pending_raw_events,
-        summary.deferred_raw_events
+        summary.deferred_raw_events,
+        summary.failed_raw_events
     );
     let token_cap = if summary.daily_token_cap > 0 {
         format!("{} tok", summary.daily_token_cap)

@@ -13,6 +13,165 @@ use uuid::Uuid;
 
 use super::sessions::{display_client_name, display_host_name};
 
+#[derive(Debug, Clone)]
+pub struct DistilledMemoryWrite {
+    pub input: NewMemoryInput,
+    pub embedding: Option<EmbeddingVector>,
+}
+
+struct NormalizedNewMemory {
+    id: String,
+    scope: String,
+    project_id: Option<String>,
+    session_id: Option<String>,
+    source_client: String,
+    memory_type: String,
+    title: String,
+    summary: String,
+    content: String,
+    files: Vec<String>,
+    tags: Vec<String>,
+    status: String,
+    supersedes_id: Option<String>,
+    files_json: String,
+    tags_json: String,
+    created_at: String,
+}
+
+fn normalize_new_memory(
+    input: NewMemoryInput,
+    id: String,
+    now: String,
+) -> Result<NormalizedNewMemory> {
+    let project_id = input.project_id.clone().filter(|p| !p.trim().is_empty());
+    let mut scope = normalize_scope(input.scope.as_deref(), project_id.as_deref()).to_string();
+    let project_id = if scope == "global" || project_id.is_none() {
+        scope = "global".into();
+        None
+    } else {
+        project_id
+    };
+    let source_client = normalize_client(input.source_client.as_deref());
+    let memory_type = normalize_memory_type(&input.memory_type).to_string();
+    let status = normalize_status(input.status.as_deref()).to_string();
+    let title = scrub_and_truncate(&input.title, 200);
+    let summary = scrub_and_truncate(&input.summary, 500);
+    let content = scrub_and_truncate(&input.content, 16_000);
+    let files: Vec<String> = input
+        .files
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| redact_secrets(&f))
+        .take(50)
+        .collect();
+    let tags: Vec<String> = input
+        .tags
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| redact_secrets(&t).to_ascii_lowercase())
+        .take(30)
+        .collect();
+    let files_json = serde_json::to_string(&files)?;
+    let tags_json = serde_json::to_string(&tags)?;
+    Ok(NormalizedNewMemory {
+        id,
+        scope,
+        project_id,
+        session_id: input.session_id,
+        source_client,
+        memory_type,
+        title,
+        summary,
+        content,
+        files,
+        tags,
+        status,
+        supersedes_id: input.supersedes_id,
+        files_json,
+        tags_json,
+        created_at: now,
+    })
+}
+
+fn write_normalized_memory(
+    tx: &Connection,
+    mem: &NormalizedNewMemory,
+    embedding: Option<(&[f32], Option<&str>)>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO memories(id, scope, project_id, session_id, source_client, memory_type, title, summary, content, files_json, tags_json, status, superseded_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?13)",
+        params![
+            mem.id,
+            mem.scope,
+            mem.project_id,
+            mem.session_id,
+            mem.source_client,
+            mem.memory_type,
+            mem.title,
+            mem.summary,
+            mem.content,
+            mem.files_json,
+            mem.tags_json,
+            mem.status,
+            mem.created_at
+        ],
+    )?;
+    let rowid = tx.last_insert_rowid();
+    if let Some((vec, sig_opt)) = embedding
+        && vec.len() == EMBEDDING_DIM
+    {
+        let sig = sig_opt
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_embedding_signature_locked(tx));
+        let bytes = vec_to_le_bytes(vec);
+        tx.execute(
+            "INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?1, ?2)",
+            params![rowid, bytes],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_embeddings_meta(memory_rowid, model_sig, embedded_at)
+             VALUES (?1, ?2, ?3)",
+            params![rowid, sig, mem.created_at],
+        )?;
+    }
+    if let Some(old_id) = mem.supersedes_id.as_deref()
+        && !old_id.trim().is_empty()
+    {
+        // Only an active memory in the same scope and project can be replaced.
+        tx.execute(
+            "UPDATE memories SET status = 'superseded', superseded_by = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'active' AND scope = ?4 AND project_id IS ?5",
+            params![old_id, mem.id, mem.created_at, mem.scope, mem.project_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn normalized_to_memory(mem: NormalizedNewMemory, project_name: Option<String>) -> Memory {
+    Memory {
+        id: mem.id,
+        scope: mem.scope,
+        project_id: mem.project_id,
+        project_name,
+        session_id: mem.session_id,
+        source_client: mem.source_client,
+        memory_type: mem.memory_type,
+        title: mem.title,
+        summary: mem.summary,
+        content: mem.content,
+        files: mem.files,
+        tags: mem.tags,
+        status: mem.status,
+        superseded_by: None,
+        recall_count: 0,
+        last_recalled_at: None,
+        last_recalled_clients: Vec::new(),
+        created_at: mem.created_at.clone(),
+        updated_at: mem.created_at,
+    }
+}
+
 impl MemoryDb {
     // --- Memories CRUD + Embeddings ---
 
@@ -43,91 +202,13 @@ impl MemoryDb {
         let conn = self.conn.lock().unwrap();
         let id = format!("mem_{}", Uuid::now_v7().simple());
         let now = Utc::now().to_rfc3339();
-        let project_id = input.project_id.clone().filter(|p| !p.trim().is_empty());
-        let mut scope = normalize_scope(input.scope.as_deref(), project_id.as_deref()).to_string();
-        let project_id = if scope == "global" || project_id.is_none() {
-            scope = "global".into();
-            None
-        } else {
-            project_id
-        };
-        let source_client = normalize_client(input.source_client.as_deref());
-        let memory_type = normalize_memory_type(&input.memory_type).to_string();
-        let status = normalize_status(input.status.as_deref()).to_string();
-        let title = scrub_and_truncate(&input.title, 200);
-        let summary = scrub_and_truncate(&input.summary, 500);
-        let content = scrub_and_truncate(&input.content, 16_000);
-        let files: Vec<String> = input
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| redact_secrets(&f))
-            .take(50)
-            .collect();
-        let tags: Vec<String> = input
-            .tags
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| redact_secrets(&t).to_ascii_lowercase())
-            .take(30)
-            .collect();
-        let files_json = serde_json::to_string(&files)?;
-        let tags_json = serde_json::to_string(&tags)?;
+        let normalized = normalize_new_memory(input, id, now)?;
 
         let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO memories(id, scope, project_id, session_id, source_client, memory_type, title, summary, content, files_json, tags_json, status, superseded_by, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?13)",
-            params![
-                id,
-                scope,
-                project_id,
-                input.session_id,
-                source_client,
-                memory_type,
-                title,
-                summary,
-                content,
-                files_json,
-                tags_json,
-                status,
-                now
-            ],
-        )?;
-        let rowid = tx.last_insert_rowid();
-
-        if let Some((vec, sig_opt)) = embedding
-            && vec.len() == EMBEDDING_DIM
-        {
-            let sig = sig_opt
-                .map(str::to_string)
-                .unwrap_or_else(|| fallback_embedding_signature_locked(&tx));
-            let bytes = vec_to_le_bytes(vec);
-            tx.execute(
-                "INSERT OR REPLACE INTO memories_vec(memory_rowid, embedding) VALUES (?1, ?2)",
-                params![rowid, bytes],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO memory_embeddings_meta(memory_rowid, model_sig, embedded_at)
-                 VALUES (?1, ?2, ?3)",
-                params![rowid, sig, now],
-            )?;
-        }
-
-        if let Some(old_id) = input.supersedes_id.as_deref()
-            && !old_id.trim().is_empty()
-        {
-            // Only an active memory in the same scope and project can be replaced.
-            tx.execute(
-                "UPDATE memories SET status = 'superseded', superseded_by = ?2, updated_at = ?3
-                 WHERE id = ?1 AND status = 'active' AND scope = ?4 AND project_id IS ?5",
-                params![old_id, id, now, scope, project_id],
-            )?;
-        }
-
+        write_normalized_memory(&tx, &normalized, embedding)?;
         tx.commit()?;
 
-        let project_name = project_id.as_deref().and_then(|pid| {
+        let project_name = normalized.project_id.as_deref().and_then(|pid| {
             conn.query_row(
                 "SELECT name FROM projects WHERE id = ?1",
                 params![pid],
@@ -135,28 +216,68 @@ impl MemoryDb {
             )
             .ok()
         });
+        Ok(normalized_to_memory(normalized, project_name))
+    }
 
-        Ok(Memory {
-            id,
-            scope,
-            project_id,
-            project_name,
-            session_id: input.session_id,
-            source_client,
-            memory_type,
-            title,
-            summary,
-            content,
-            files,
-            tags,
-            status,
-            superseded_by: None,
-            recall_count: 0,
-            last_recalled_at: None,
-            last_recalled_clients: Vec::new(),
-            created_at: now.clone(),
-            updated_at: now,
-        })
+    /// Stores every memory produced by one Distillation result and marks its Raw Events
+    /// Processed in the same SQLite transaction. Any write failure rolls the whole batch back.
+    pub fn commit_distilled_batch(
+        &self,
+        event_ids: &[String],
+        writes: Vec<DistilledMemoryWrite>,
+    ) -> Result<Vec<Memory>> {
+        if event_ids.is_empty() {
+            anyhow::bail!("A Distillation Batch needs at least one Raw Event");
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let normalized: Vec<(NormalizedNewMemory, Option<EmbeddingVector>)> = writes
+            .into_iter()
+            .map(|write| {
+                let id = format!("mem_{}", Uuid::now_v7().simple());
+                Ok((
+                    normalize_new_memory(write.input, id, now.clone())?,
+                    write.embedding,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tx = conn.unchecked_transaction()?;
+        for (mem, embedding) in &normalized {
+            write_normalized_memory(
+                &tx,
+                mem,
+                embedding
+                    .as_ref()
+                    .map(|vector| (vector.values.as_slice(), Some(vector.model_sig.as_str()))),
+            )?;
+        }
+        for event_id in event_ids {
+            let changed = tx.execute(
+                "UPDATE raw_events
+                 SET state = 'processed', deferred_reason = NULL, deferred_at = NULL,
+                     next_attempt_at = NULL, failure_reason = NULL, failed_at = NULL
+                 WHERE id = ?1 AND state = 'pending'",
+                params![event_id],
+            )?;
+            if changed != 1 {
+                anyhow::bail!("Raw Event {event_id} is no longer eligible to become Processed");
+            }
+        }
+        tx.commit()?;
+
+        let mut memories = Vec::with_capacity(normalized.len());
+        for (mem, _) in normalized {
+            let project_name = mem.project_id.as_deref().and_then(|pid| {
+                conn.query_row(
+                    "SELECT name FROM projects WHERE id = ?1",
+                    params![pid],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+            });
+            memories.push(normalized_to_memory(mem, project_name));
+        }
+        Ok(memories)
     }
 
     pub fn set_memory_embedding(&self, memory_id: &str, embedding: &[f32]) -> Result<()> {

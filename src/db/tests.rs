@@ -1559,3 +1559,90 @@ fn usage_ledger_tracks_cache_tokens_and_unpriced_calls() {
             .any(|e| !e.cost_known && e.model == "custom/internal-model")
     );
 }
+
+#[test]
+fn commit_distilled_batch_rolls_back_memories_when_transition_fails() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let ev = db
+        .insert_raw_event(
+            "s_atomic",
+            "p_atomic",
+            "codex",
+            "prompt",
+            None,
+            r#"{"prompt":"hi"}"#,
+        )
+        .unwrap();
+    let writes = vec![DistilledMemoryWrite {
+        input: NewMemoryInput {
+            scope: Some("global".into()),
+            project_id: None,
+            session_id: Some("s_atomic".into()),
+            source_client: Some("codex".into()),
+            memory_type: "decision".into(),
+            title: "Should roll back".into(),
+            summary: "Must not persist if transition fails".into(),
+            content: "Details".into(),
+            files: None,
+            tags: None,
+            status: Some("active".into()),
+            supersedes_id: None,
+        },
+        embedding: None,
+    }];
+    let err = db.commit_distilled_batch(&[ev.id.clone(), "ev_missing".into()], writes);
+    assert!(
+        err.is_err(),
+        "partial batch transition must fail atomically"
+    );
+    assert!(
+        db.search_memories(&SearchFilter::default(), None)
+            .unwrap()
+            .is_empty(),
+        "rolled-back transaction must leave zero partial memories"
+    );
+    let pending = db.pending_events_for_session("s_atomic", 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, ev.id);
+    assert_eq!(pending[0].state, "pending");
+}
+
+#[test]
+fn retry_and_discard_blocking_failed_batch_are_safe_when_no_failed_batch() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    let ev = db
+        .insert_raw_event(
+            "s_ok",
+            "p_ok",
+            "codex",
+            "prompt",
+            None,
+            r#"{"prompt":"pending"}"#,
+        )
+        .unwrap();
+    assert_eq!(db.retry_blocking_failed_batch("s_ok").unwrap(), 0);
+    assert_eq!(db.discard_blocking_failed_batch("s_ok").unwrap(), 0);
+    let pending = db.pending_events_for_session("s_ok", 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, ev.id);
+
+    let batch_id = db
+        .claim_distillation_batch("s_ok", std::slice::from_ref(&ev.id))
+        .unwrap()
+        .unwrap();
+    db.record_batch_failure(
+        &batch_id,
+        "provider rejected key sk-or-v1-secret1234567890abcdef",
+        false,
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let failed = db.earliest_unresolved_event("s_ok").unwrap().unwrap();
+    assert_eq!(failed.state, "failed");
+    let reason = failed.failure_reason.as_deref().unwrap_or("");
+    assert!(reason.contains("[REDACTED_API_KEY]"), "got: {reason}");
+    assert!(
+        !reason.contains("sk-or-v1-secret1234567890abcdef"),
+        "got: {reason}"
+    );
+}

@@ -110,6 +110,7 @@ export function StreamPage({
   const [privacyBusy, setPrivacyBusy] = useState(false);
   const cancelPauseRef = useRef<HTMLButtonElement | null>(null);
   const [distillingId, setDistillingId] = useState<string | null>(null);
+  const [failedActionId, setFailedActionId] = useState<string | null>(null);
   const [flushing, setFlushing] = useState(false);
   const [tailFilter, setTailFilter] = useState<TailFilter>('signal');
   const [hideEmptySessions, setHideEmptySessions] = useState(false);
@@ -320,6 +321,51 @@ export function StreamPage({
     }
   }
 
+  async function handleRetryFailedBatch(sid: string) {
+    setFailedActionId(sid);
+    setActionNotice(null);
+    try {
+      const res = await api.retrySessionFailed(sid);
+      await Promise.all([onRefresh(), loadSessions(), loadTail()]);
+      setActionNotice(
+        res.retried
+          ? {
+              kind: 'ok',
+              text: `Marked ${res.events} Failed Raw Event(s) Pending for immediate Retry.`,
+            }
+          : { kind: 'ok', text: 'No blocking Failed batch remained for that session.' },
+      );
+    } catch (err) {
+      setActionNotice({
+        kind: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to retry batch',
+      });
+    } finally {
+      setFailedActionId(null);
+    }
+  }
+
+  async function handleDiscardFailedBatch(sid: string) {
+    setFailedActionId(sid);
+    setActionNotice(null);
+    try {
+      const res = await api.discardSessionFailed(sid);
+      await Promise.all([onRefresh(), loadSessions(), loadTail()]);
+      setActionNotice(
+        res.discarded
+          ? { kind: 'ok', text: `Discarded ${res.events} Failed Raw Event(s). Later batches can proceed.` }
+          : { kind: 'ok', text: 'No blocking Failed batch remained for that session.' },
+      );
+    } catch (err) {
+      setActionNotice({
+        kind: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to discard batch',
+      });
+    } finally {
+      setFailedActionId(null);
+    }
+  }
+
   async function handleFlushPending() {
     setFlushing(true);
     setActionNotice(null);
@@ -446,7 +492,8 @@ export function StreamPage({
                 <span className="nowrap">{summary?.total_projects ?? 0} projects</span> ·{' '}
                 <span className="nowrap">{totalRecalls} agent recalls</span> ·{' '}
                 <span className="nowrap">{summary?.pending_raw_events ?? 0} pending</span> ·{' '}
-                <span className="nowrap">{summary?.deferred_raw_events ?? 0} deferred</span>
+                <span className="nowrap">{summary?.deferred_raw_events ?? 0} deferred</span> ·{' '}
+                <span className="nowrap">{summary?.failed_raw_events ?? 0} failed</span>
               </>
             )}
           </span>
@@ -483,6 +530,18 @@ export function StreamPage({
             {summary?.deferred_reason === 'no_provider'
               ? ' Configure a provider in Engine to distill them.'
               : ''}
+          </span>
+        </div>
+      ) : null}
+
+      {(summary?.failed_raw_events ?? 0) > 0 ? (
+        <div className="callout danger" role="alert" style={{ marginBottom: 'var(--space-md)' }}>
+          <span>
+            <strong>{summary?.failed_raw_events ?? 0}</strong>{' '}
+            {(summary?.failed_raw_events ?? 0) === 1 ? 'Raw Event is' : 'Raw Events are'} Failed
+            and blocking later batches in their session
+            {summary?.failed_reason ? `: ${summary.failed_reason}` : '.'} Retry or Discard the
+            blocking batch in Sessions below.
           </span>
         </div>
       ) : null}
@@ -885,6 +944,14 @@ export function StreamPage({
                               ·{' '}
                             </>
                           ) : null}
+                          {s.failed_events && s.failed_events > 0 ? (
+                            <>
+                              <span className="nowrap" style={{ color: 'var(--color-danger)' }}>
+                                {s.failed_events} failed (blocking)
+                              </span>{' '}
+                              ·{' '}
+                            </>
+                          ) : null}
                           <span className="nowrap">{s.memory_count} mem</span> ·{' '}
                           <span className="nowrap">
                             started{' '}
@@ -900,7 +967,27 @@ export function StreamPage({
                             </time>
                           </span>
                         </span>
-                        {s.pending_events > 0 && !isZeroLlm ? (
+                        {s.failed_events && s.failed_events > 0 ? (
+                          <div className="tag-row">
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              disabled={failedActionId === s.id}
+                              onClick={() => void handleRetryFailedBatch(s.id)}
+                            >
+                              {failedActionId === s.id ? 'Working...' : 'Retry'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              style={{ color: 'var(--color-danger)' }}
+                              disabled={failedActionId === s.id}
+                              onClick={() => void handleDiscardFailedBatch(s.id)}
+                            >
+                              Discard
+                            </button>
+                          </div>
+                        ) : s.pending_events > 0 && !isZeroLlm ? (
                           <button
                             type="button"
                             className="btn-subtle"
@@ -912,6 +999,16 @@ export function StreamPage({
                           </button>
                         ) : null}
                       </div>
+
+                      {s.failed_events && s.failed_events > 0 && s.failed_reason ? (
+                        <div
+                          className="field-hint"
+                          style={{ color: 'var(--color-danger)', marginTop: 'var(--space-2xs)' }}
+                          title={s.failed_reason}
+                        >
+                          Failed: {s.failed_reason}
+                        </div>
+                      ) : null}
 
                       <SessionUsageRowMeta session={s} />
                     </li>
@@ -1037,6 +1134,23 @@ export function StreamPage({
                                 item.event_type}
                               {repeatCount > 1 ? ` x${repeatCount}` : ''}
                             </span>
+                            {item.state === 'failed' ? (
+                              <span
+                                className="tag danger"
+                                title={item.failure_reason ?? 'Failed Distillation Batch'}
+                              >
+                                Failed
+                              </span>
+                            ) : item.state === 'deferred' ? (
+                              <span
+                                className="tag warn"
+                                title={deferredReasonLabel(item.deferred_reason)}
+                              >
+                                Deferred
+                              </span>
+                            ) : item.state === 'discarded' ? (
+                              <span className="tag">Discarded</span>
+                            ) : null}
                           </div>
                           <time
                             className="field-hint measure"
@@ -1049,6 +1163,37 @@ export function StreamPage({
                         <span className="event-preview" title={item.preview}>
                           {item.preview}
                         </span>
+                        {item.state === 'failed' ? (
+                          <div className="session-row-meta" style={{ marginTop: 'var(--space-2xs)' }}>
+                            <span
+                              className="field-hint"
+                              style={{ color: 'var(--color-danger)' }}
+                              title={item.failure_reason ?? 'Failed Distillation Batch'}
+                            >
+                              Blocking failure:{' '}
+                              {item.failure_reason ?? 'Automatic retries exhausted'}
+                            </span>
+                            <div className="tag-row">
+                              <button
+                                type="button"
+                                className="btn-subtle"
+                                disabled={failedActionId === item.session_id}
+                                onClick={() => void handleRetryFailedBatch(item.session_id)}
+                              >
+                                {failedActionId === item.session_id ? 'Working...' : 'Retry'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-subtle"
+                                style={{ color: 'var(--color-danger)' }}
+                                disabled={failedActionId === item.session_id}
+                                onClick={() => void handleDiscardFailedBatch(item.session_id)}
+                              >
+                                Discard
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
                       </li>
                     );
                   })}

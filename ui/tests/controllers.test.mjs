@@ -34,6 +34,16 @@ test('deferred reasons use the lifecycle vocabulary', () => {
   assert.equal(deferredReasonLabel(null), 'Waiting for the condition to clear');
 });
 
+test('aggregateTail never collapses failed tool events into pending ones', () => {
+  const rows = aggregateTail([
+    makeRawEvent({ id: 'ev_2', state: 'pending' }),
+    makeRawEvent({ id: 'ev_1', state: 'failed', failure_reason: 'HTTP 503' }),
+  ]);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].item.state, 'failed');
+  assert.equal(rows[1].item.failure_reason, 'HTTP 503');
+});
+
 function makeRawEvent(overrides = {}) {
   return {
     id: 'ev_1',

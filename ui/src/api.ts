@@ -108,6 +108,16 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/distill`,
       { method: 'POST' },
     ),
+  retrySessionFailed: (id: string) =>
+    req<{ retried: boolean; session_id: string; events: number; reason?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/retry`,
+      { method: 'POST' },
+    ),
+  discardSessionFailed: (id: string) =>
+    req<{ discarded: boolean; session_id: string; events: number; reason?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/discard`,
+      { method: 'POST' },
+    ),
   distillFlush: () =>
     req<{ queued_sessions: number; session_ids: string[] }>('/api/distill/flush', {
       method: 'POST',

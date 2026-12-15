@@ -48,6 +48,8 @@ export interface SessionSummary {
   pending_events: number;
   deferred_events?: number;
   deferred_reason?: string | null;
+  failed_events?: number;
+  failed_reason?: string | null;
   memory_count: number;
   call1_input_tokens?: number;
   heavy_call1?: boolean;
@@ -93,6 +95,9 @@ export interface RawEventView {
   preview: string;
   state: string;
   deferred_reason?: string | null;
+  failure_reason?: string | null;
+  attempts?: number;
+  next_attempt_at?: string | null;
   created_at: string;
 }
 
@@ -177,6 +182,8 @@ export interface UsageSummary {
   pending_raw_events: number;
   deferred_raw_events?: number;
   deferred_reason?: string | null;
+  failed_raw_events?: number;
+  failed_reason?: string | null;
   total_recalls?: number;
   active_sessions?: number;
   client_usage_by_client?: ClientUsageStat[];
