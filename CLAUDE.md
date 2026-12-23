@@ -3,8 +3,8 @@
 Single Rust binary (`0x1-memory`) with an embedded React/Vite Web UI (`ui/dist/`).
 
 - **Build order**: Run `cd ui && pnpm build` before `cargo build` / `cargo test` after fresh clone or any `ui/` edit (`src/server.rs` embeds `ui/dist/` via `rust-embed`).
-- **Verification**: Run `./scripts/check.sh` before committing, and activate tracked git hooks once per clone via `git config core.hooksPath .githooks`. After pushing to `main`, run `./scripts/sonar-gate.sh --wait 240` to verify SonarCloud Quality Gate on the exact pushed SHA.
-- **Release**: Run `./scripts/release.sh` to run `check.sh` (or reuse a clean recent tree check), push `main` and wait for SonarCloud Quality Gate before bumping version, tagging `vX.Y.Z`, and pushing to trigger GitHub Release (which also gates publish on `sonar-gate`). Run `./scripts/install-local.sh` afterward to build UI + release binary, atomically install locally, and restart `:10101`.
+- **Verification**: Run `./scripts/check.sh` before committing, and activate tracked git hooks once per clone via `git config core.hooksPath .githooks`. Optional: `./scripts/sonar-gate.sh --wait 240` checks SonarCloud Quality Gate when Automatic Analysis is active.
+- **Release**: Run `./scripts/release.sh` to run `check.sh` (or reuse a clean recent tree check), bump version, tag `vX.Y.Z`, and push to trigger GitHub Release. Run `./scripts/install-local.sh` afterward to build UI + release binary, atomically install locally, and restart `:10101`.
 - **Pointers**:
   - Changing client hooks or MCP configs → read `docs/research/client-integrations.md` (Codex `timeoutSec`/no-`systemMessage`, Antigravity `injectSteps`/`PreInvocation` dedup, why Antigravity inside T3 Code is not captured).
   - Changing daemon lifecycle, Auto-Start, or self-update → read `docs/adr/0004-service-manager-supervision-and-restart-handoff.md`.

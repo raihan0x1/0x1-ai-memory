@@ -75,14 +75,12 @@ fi
 echo "==> Syncing tags from origin"
 git fetch --tags origin --quiet
 
-AHEAD=0
 if git rev-parse --verify "origin/${BRANCH}" >/dev/null 2>&1; then
   BEHIND="$(git rev-list --count "HEAD..origin/${BRANCH}")"
   if [[ "$BEHIND" -gt 0 ]]; then
     echo "ERROR: Local '${BRANCH}' is ${BEHIND} commit(s) behind origin/${BRANCH}. Pull/rebase first." >&2
     exit 1
   fi
-  AHEAD="$(git rev-list --count "origin/${BRANCH}..HEAD")"
 fi
 
 CURRENT_VER="$(python3 -c '
@@ -184,14 +182,8 @@ fi
 
 if [[ "$SKIP_CHECKS" -eq 1 ]]; then
   CHECKS_LABEL="skipped (--skip-checks)"
-  SONAR_LABEL="skipped (--skip-checks)"
 else
   CHECKS_LABEL="./scripts/check.sh"
-  if [[ "$AHEAD" -gt 0 ]]; then
-    SONAR_LABEL="push ${AHEAD} commit(s) to origin/${BRANCH} -> ./scripts/sonar-gate.sh --wait 240"
-  else
-    SONAR_LABEL="./scripts/sonar-gate.sh --wait 240 on HEAD"
-  fi
 fi
 
 echo ""
@@ -206,7 +198,6 @@ else
   echo "  Files   : unchanged (tagging current version)"
 fi
 echo "  Checks  : ${CHECKS_LABEL}"
-echo "  Sonar   : ${SONAR_LABEL}"
 echo "  Push    : git push origin ${BRANCH} ${TAG}"
 echo ""
 
@@ -247,13 +238,6 @@ if [[ "$SKIP_CHECKS" -eq 0 ]]; then
   else
     ./scripts/check.sh
   fi
-  CODE_HEAD_SHA="$(git rev-parse HEAD)"
-  if [[ "$AHEAD" -gt 0 ]]; then
-    echo "==> Pushing ${AHEAD} commit(s) to origin/${BRANCH} for SonarCloud analysis"
-    git push origin "$BRANCH"
-  fi
-  echo "==> Waiting for SonarCloud Quality Gate on ${CODE_HEAD_SHA:0:7}"
-  ./scripts/sonar-gate.sh --sha "$CODE_HEAD_SHA" --branch "$BRANCH" --wait 240
 fi
 
 if [[ "$NEEDS_BUMP" -eq 1 ]]; then
@@ -294,7 +278,7 @@ if [[ "$NEEDS_BUMP" -eq 1 ]]; then
 fi
 
 git tag -a "$TAG" -m "Release ${TAG}"
-OX1_SKIP_SONAR_GATE=1 git push origin "$BRANCH" "$TAG"
+git push origin "$BRANCH" "$TAG"
 
 REPO_URL="$(git remote get-url origin | sed -E 's#\.git$##; s#^git@github\.com:#https://github.com/#')"
 echo ""
