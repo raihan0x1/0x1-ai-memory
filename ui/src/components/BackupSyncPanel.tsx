@@ -36,6 +36,11 @@ export function BackupSyncPanel({
 
   // Backups
   const [creatingBackup, setCreatingBackup] = useState(false);
+  const [backupSort, setBackupSort] = useState<{
+    col: 'filename' | 'kind' | 'size' | 'created';
+    dir: 'ascending' | 'descending';
+  }>({ col: 'created', dir: 'descending' });
+  const [backupSortAnnouncement, setBackupSortAnnouncement] = useState('');
   const [backupNotice, setBackupNotice] = useState<{ kind: 'ok' | 'danger'; text: string } | null>(
     null,
   );
@@ -452,32 +457,92 @@ export function BackupSyncPanel({
                 ) : null}
 
                 {backupsState && backupsState.backups.length > 0 ? (
-                  <div className="table-wrap">
+                  <section className="table-wrap" aria-label="Local database snapshots">
+                    <div className="visually-hidden" role="status">
+                      {backupSortAnnouncement}
+                    </div>
                     <table className="table">
+                      <caption className="visually-hidden">Local SQLite database snapshots</caption>
                       <thead>
                         <tr>
-                          <th>Filename</th>
-                          <th>Kind</th>
-                          <th>Size</th>
-                          <th>Created</th>
+                          {(
+                            [
+                              ['filename', 'Filename'],
+                              ['kind', 'Kind'],
+                              ['size', 'Size'],
+                              ['created', 'Created'],
+                            ] as const
+                          ).map(([col, label]) => (
+                            <th
+                              key={col}
+                              scope="col"
+                              aria-sort={backupSort.col === col ? backupSort.dir : undefined}
+                            >
+                              <button
+                                type="button"
+                                className="sort-btn"
+                                aria-description="Sortable"
+                                onClick={() => {
+                                  setBackupSort((prev) => {
+                                    const nextDir =
+                                      prev.col === col && prev.dir === 'ascending'
+                                        ? 'descending'
+                                        : 'ascending';
+                                    setBackupSortAnnouncement(
+                                      `Sorted snapshots by ${label}, ${nextDir}`,
+                                    );
+                                    return { col, dir: nextDir };
+                                  });
+                                }}
+                              >
+                                {label}
+                                <span className="sort-indicator" aria-hidden="true">
+                                  {backupSort.col === col
+                                    ? backupSort.dir === 'ascending'
+                                      ? '↑'
+                                      : '↓'
+                                    : '↕'}
+                                </span>
+                              </button>
+                            </th>
+                          ))}
                         </tr>
                       </thead>
                       <tbody>
-                        {backupsState.backups.slice(0, 8).map((b) => (
-                          <tr key={b.path}>
-                            <td className="measure">{b.filename}</td>
-                            <td>
-                              <span className="tag">{b.kind}</span>
-                            </td>
-                            <td className="measure">{formatBytes(b.size_bytes)}</td>
-                            <td className="measure" title={formatUtcTime(b.created_at)}>
-                              {formatLocalTime(b.created_at)}
-                            </td>
-                          </tr>
-                        ))}
+                        {[...backupsState.backups]
+                          .sort((a, b) => {
+                            const collator = new Intl.Collator(undefined, {
+                              numeric: true,
+                              sensitivity: 'base',
+                            });
+                            const factor = backupSort.dir === 'ascending' ? 1 : -1;
+                            if (backupSort.col === 'filename') {
+                              return factor * collator.compare(a.filename, b.filename);
+                            }
+                            if (backupSort.col === 'kind') {
+                              return factor * collator.compare(a.kind, b.kind);
+                            }
+                            if (backupSort.col === 'size') {
+                              return factor * (a.size_bytes - b.size_bytes);
+                            }
+                            return factor * (Date.parse(a.created_at) - Date.parse(b.created_at));
+                          })
+                          .slice(0, 8)
+                          .map((b) => (
+                            <tr key={b.path}>
+                              <td className="measure">{b.filename}</td>
+                              <td>
+                                <span className="tag">{b.kind}</span>
+                              </td>
+                              <td className="measure">{formatBytes(b.size_bytes)}</td>
+                              <td className="measure" title={formatUtcTime(b.created_at)}>
+                                {formatLocalTime(b.created_at)}
+                              </td>
+                            </tr>
+                          ))}
                       </tbody>
                     </table>
-                  </div>
+                  </section>
                 ) : (
                   <div className="empty-state">
                     <p>No database snapshots found yet. Create one before major migrations.</p>

@@ -417,34 +417,44 @@ export function StreamPage({
             </div>
           </div>
           <div>
-            <span className="metric-sub measure">
-              {summary ? (
-                <>
-                  {summary.today_total_tokens.toLocaleString()} /{' '}
-                  {summary.daily_token_cap > 0
-                    ? summary.daily_token_cap.toLocaleString()
-                    : 'Unlimited'}{' '}
-                  tok
-                  {(() => {
-                    const hit = cacheHitPercent(
-                      summary.today_input_tokens,
-                      summary.today_cache_read_tokens,
-                      summary.today_cache_creation_tokens,
-                    );
-                    return hit !== null ? ` · ${hit}% cache hit` : '';
-                  })()}{' '}
-                  ·{' '}
-                  <span className="nowrap">
-                    All-time {formatUsd(summary.all_time_cost_usd)} (
+            {summary ? (
+              <div className="kv-grid">
+                <span className="kv-pair">
+                  <span className="kv-k">Today</span>
+                  <span className="kv-v">
+                    {summary.today_total_tokens.toLocaleString()} /{' '}
+                    {summary.daily_token_cap > 0
+                      ? summary.daily_token_cap.toLocaleString()
+                      : 'Unlimited'}{' '}
+                    tok
+                  </span>
+                </span>
+                {(() => {
+                  const hit = cacheHitPercent(
+                    summary.today_input_tokens,
+                    summary.today_cache_read_tokens,
+                    summary.today_cache_creation_tokens,
+                  );
+                  return hit !== null ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Cache</span>
+                      <span className="kv-v kv-v--ok">{hit}% hit</span>
+                    </span>
+                  ) : null;
+                })()}
+                <span className="kv-pair">
+                  <span className="kv-k">All-time</span>
+                  <span className="kv-v">
+                    {formatUsd(summary.all_time_cost_usd)} (
                     {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok)
                   </span>
-                </>
-              ) : loading ? (
-                'Loading telemetry…'
-              ) : (
-                'Daily limits unavailable'
-              )}
-            </span>
+                </span>
+              </div>
+            ) : (
+              <span className="metric-sub measure">
+                {loading ? 'Loading telemetry…' : 'Daily limits unavailable'}
+              </span>
+            )}
             {hasDailyLimit ? <div className="meter-row">
               <div
                 className="meter-track"
@@ -481,22 +491,45 @@ export function StreamPage({
           <div className="metric-head">
             <span className="metric-label">Active memories</span>
             <div className="metric-value">
-              {loading && !summary ? '—' : (summary?.total_memories ?? 0)}
+              {loading && !summary ? '—' : (summary?.total_memories ?? 0).toLocaleString()}
             </div>
           </div>
-          <span className="metric-sub measure">
-            {loading && !summary ? (
-              'Loading counts…'
-            ) : (
-              <>
-                <span className="nowrap">{summary?.total_projects ?? 0} projects</span> ·{' '}
-                <span className="nowrap">{totalRecalls} agent recalls</span> ·{' '}
-                <span className="nowrap">{summary?.pending_raw_events ?? 0} pending</span> ·{' '}
-                <span className="nowrap">{summary?.deferred_raw_events ?? 0} deferred</span> ·{' '}
-                <span className="nowrap">{summary?.failed_raw_events ?? 0} failed</span>
-              </>
-            )}
-          </span>
+          {loading && !summary ? (
+            <span className="metric-sub measure">Loading counts…</span>
+          ) : (
+            <div className="kv-grid">
+              <span className="kv-pair">
+                <span className="kv-k">Projects</span>
+                <span className="kv-v">{summary?.total_projects ?? 0}</span>
+              </span>
+              <span className="kv-pair">
+                <span className="kv-k">Recalls</span>
+                <span className="kv-v kv-v--ok">{totalRecalls.toLocaleString()}</span>
+              </span>
+              <span className="kv-pair">
+                <span className="kv-k">Pending</span>
+                <span
+                  className={`kv-v ${(summary?.pending_raw_events ?? 0) > 0 ? 'kv-v--warn' : ''}`}
+                >
+                  {summary?.pending_raw_events ?? 0}
+                </span>
+              </span>
+              {(summary?.deferred_raw_events ?? 0) > 0 ? (
+                <span className="kv-pair">
+                  <span className="kv-k">Deferred</span>
+                  <span className="kv-v kv-v--warn">{summary?.deferred_raw_events}</span>
+                </span>
+              ) : null}
+              <span className="kv-pair">
+                <span className="kv-k">Failed</span>
+                <span
+                  className={`kv-v ${(summary?.failed_raw_events ?? 0) > 0 ? 'kv-v--danger' : ''}`}
+                >
+                  {summary?.failed_raw_events ?? 0}
+                </span>
+              </span>
+            </div>
+          )}
         </button>
       </section>
 
@@ -932,41 +965,51 @@ export function StreamPage({
                         </span>
                       </div>
 
-                      <div className="session-row-meta">
-                        <span className="field-hint measure">
-                          <span className="nowrap">{s.pending_events} pending</span> ·{' '}
+                      <div className="session-row-meta" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                        <div className="session-kv">
+                          <span className="kv-pair">
+                            <span className="kv-k">Pending</span>
+                            <span className={`kv-v ${s.pending_events > 0 ? 'kv-v--warn' : ''}`}>
+                              {s.pending_events}
+                            </span>
+                          </span>
+                          <span className="kv-pair">
+                            <span className="kv-k">Memories</span>
+                            <span className="kv-v">{s.memory_count}</span>
+                          </span>
+                          <span className="kv-pair">
+                            <span className="kv-k">Started</span>
+                            <span className="kv-v">
+                              <time dateTime={s.started_at} title={formatUtcTime(s.started_at)}>
+                                {formatLocalClock(s.started_at)}
+                              </time>
+                            </span>
+                          </span>
+                          <span className="kv-pair">
+                            <span className="kv-k">Last</span>
+                            <span className="kv-v">
+                              <time dateTime={s.last_turn_at} title={formatUtcTime(s.last_turn_at)}>
+                                {formatLocalClock(s.last_turn_at)}
+                              </time>
+                            </span>
+                          </span>
                           {s.deferred_events && s.deferred_events > 0 ? (
-                            <>
-                              <span className="nowrap">
-                                {s.deferred_events} deferred ·{' '}
-                                {deferredReasonLabel(s.deferred_reason)}
-                              </span>{' '}
-                              ·{' '}
-                            </>
+                            <span className="kv-pair" style={{ gridColumn: '1 / -1' }}>
+                              <span className="kv-k">Deferred</span>
+                              <span className="kv-v kv-v--warn">
+                                {s.deferred_events} ({deferredReasonLabel(s.deferred_reason)})
+                              </span>
+                            </span>
                           ) : null}
                           {s.failed_events && s.failed_events > 0 ? (
-                            <>
-                              <span className="nowrap" style={{ color: 'var(--color-danger)' }}>
-                                {s.failed_events} failed (blocking)
-                              </span>{' '}
-                              ·{' '}
-                            </>
+                            <span className="kv-pair" style={{ gridColumn: '1 / -1' }}>
+                              <span className="kv-k">Failed</span>
+                              <span className="kv-v kv-v--danger">
+                                {s.failed_events} blocking
+                              </span>
+                            </span>
                           ) : null}
-                          <span className="nowrap">{s.memory_count} mem</span> ·{' '}
-                          <span className="nowrap">
-                            started{' '}
-                            <time dateTime={s.started_at} title={formatUtcTime(s.started_at)}>
-                              {formatLocalClock(s.started_at)}
-                            </time>
-                          </span>{' '}
-                          ·{' '}
-                          <span className="nowrap">
-                            last{' '}
-                            <time dateTime={s.last_turn_at} title={formatUtcTime(s.last_turn_at)}>
-                              {formatLocalClock(s.last_turn_at)}
-                            </time>
-                          </span>
-                        </span>
+                        </div>
                         {s.failed_events && s.failed_events > 0 ? (
                           <div className="tag-row">
                             <button
@@ -980,7 +1023,7 @@ export function StreamPage({
                             <button
                               type="button"
                               className="btn-subtle"
-                              style={{ color: 'var(--color-danger)' }}
+                              style={{ color: 'var(--color-error)' }}
                               disabled={failedActionId === s.id}
                               onClick={() => void handleDiscardFailedBatch(s.id)}
                             >
@@ -988,22 +1031,24 @@ export function StreamPage({
                             </button>
                           </div>
                         ) : s.pending_events > 0 && !isZeroLlm ? (
-                          <button
-                            type="button"
-                            className="btn-subtle"
-                            disabled={distillingId === s.id}
-                            onClick={() => void handleDistillSession(s.id)}
-                          >
-                            <IconBolt size={11} />
-                            {distillingId === s.id ? 'Starting...' : 'Distill now'}
-                          </button>
+                          <div className="head-actions">
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              disabled={distillingId === s.id}
+                              onClick={() => void handleDistillSession(s.id)}
+                            >
+                              <IconBolt size={11} />
+                              {distillingId === s.id ? 'Starting...' : 'Distill now'}
+                            </button>
+                          </div>
                         ) : null}
                       </div>
 
                       {s.failed_events && s.failed_events > 0 && s.failed_reason ? (
                         <div
                           className="field-hint"
-                          style={{ color: 'var(--color-danger)', marginTop: 'var(--space-2xs)' }}
+                          style={{ color: 'var(--color-error)', marginTop: 'var(--space-2xs)' }}
                           title={s.failed_reason}
                         >
                           Failed: {s.failed_reason}
@@ -1167,7 +1212,7 @@ export function StreamPage({
                           <div className="session-row-meta" style={{ marginTop: 'var(--space-2xs)' }}>
                             <span
                               className="field-hint"
-                              style={{ color: 'var(--color-danger)' }}
+                              style={{ color: 'var(--color-error)' }}
                               title={item.failure_reason ?? 'Failed Distillation Batch'}
                             >
                               Blocking failure:{' '}
@@ -1185,7 +1230,7 @@ export function StreamPage({
                               <button
                                 type="button"
                                 className="btn-subtle"
-                                style={{ color: 'var(--color-danger)' }}
+                                style={{ color: 'var(--color-error)' }}
                                 disabled={failedActionId === item.session_id}
                                 onClick={() => void handleDiscardFailedBatch(item.session_id)}
                               >

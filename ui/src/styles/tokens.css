@@ -3,8 +3,8 @@
   --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
   --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
   --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1); --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1); --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-micro: 120ms; --dur-press: 150ms; --dur-short: 220ms; --dur-exit: 150ms; --dur-long: 420ms;
   --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
   --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
 
@@ -29,6 +29,20 @@
   --color-purple-light: oklch(48% 0.16 305);
   --color-backdrop-light: oklch(18% 0.008 75 / 45%);
   --color-grid-dot-light: oklch(45% 0.010 78 / 22%);
+  --graph-stage-light: oklch(99.2% 0.003 85);
+  --graph-anchor-bar-light: oklch(40% 0.065 152);
+  --graph-anchor-ribbon-light: oklch(52% 0.068 152);
+  --graph-secondary-bg-light: oklch(95.5% 0.005 85);
+  --graph-secondary-ribbon-light: oklch(68% 0.032 82);
+  --graph-edge-light: oklch(32% 0.012 240);
+  --graph-node-pattern-light: oklch(54% 0.135 262);
+  --graph-node-decision-light: oklch(54% 0.145 302);
+  --graph-node-architecture-light: oklch(72% 0.105 84);
+  --graph-node-bugfix-light: oklch(61% 0.125 28);
+  --graph-node-preference-light: oklch(54% 0.075 205);
+  --graph-node-summary-light: oklch(56% 0.115 155);
+  --graph-stroke-light: oklch(99.2% 0.003 85);
+  --graph-halo-light: oklch(99.2% 0.003 85 / 92%);
 
   /* Rim Night (lifted charcoal obsidian — visible surface separation + 3:1 control borders) */
   --color-paper-dark: oklch(14% 0.008 75);
@@ -51,6 +65,20 @@
   --color-purple-dark: oklch(76% 0.14 305);
   --color-backdrop-dark: oklch(6% 0.008 75 / 72%);
   --color-grid-dot-dark: oklch(68% 0.010 78 / 16%);
+  --graph-stage-dark: oklch(12.2% 0.007 75);
+  --graph-anchor-bar-dark: oklch(64% 0.085 154);
+  --graph-anchor-ribbon-dark: oklch(62% 0.075 154);
+  --graph-secondary-bg-dark: oklch(17.5% 0.008 75);
+  --graph-secondary-ribbon-dark: oklch(64% 0.042 78);
+  --graph-edge-dark: oklch(74% 0.014 240);
+  --graph-node-pattern-dark: oklch(64% 0.135 262);
+  --graph-node-decision-dark: oklch(66% 0.14 302);
+  --graph-node-architecture-dark: oklch(76% 0.105 84);
+  --graph-node-bugfix-dark: oklch(68% 0.13 28);
+  --graph-node-preference-dark: oklch(68% 0.085 202);
+  --graph-node-summary-dark: oklch(70% 0.115 154);
+  --graph-stroke-dark: oklch(12.2% 0.007 75);
+  --graph-halo-dark: oklch(12.2% 0.007 75 / 92%);
 
   /* Fallback for browsers without light-dark() support */
   --color-paper: var(--color-paper-light);
@@ -73,6 +101,20 @@
   --color-purple: var(--color-purple-light);
   --color-backdrop: var(--color-backdrop-light);
   --color-grid-dot: var(--color-grid-dot-light);
+  --graph-stage: var(--graph-stage-light);
+  --graph-anchor-bar: var(--graph-anchor-bar-light);
+  --graph-anchor-ribbon: var(--graph-anchor-ribbon-light);
+  --graph-secondary-bg: var(--graph-secondary-bg-light);
+  --graph-secondary-ribbon: var(--graph-secondary-ribbon-light);
+  --graph-edge: var(--graph-edge-light);
+  --graph-node-pattern: var(--graph-node-pattern-light);
+  --graph-node-decision: var(--graph-node-decision-light);
+  --graph-node-architecture: var(--graph-node-architecture-light);
+  --graph-node-bugfix: var(--graph-node-bugfix-light);
+  --graph-node-preference: var(--graph-node-preference-light);
+  --graph-node-summary: var(--graph-node-summary-light);
+  --graph-stroke: var(--graph-stroke-light);
+  --graph-halo: var(--graph-halo-light);
 
   --font-display: "Switzer", ui-sans-serif, system-ui, sans-serif; --font-body: var(--font-display);
   --font-outlier: "Geist Mono", ui-monospace, monospace;
@@ -110,6 +152,20 @@
     --color-purple: var(--color-purple-dark);
     --color-backdrop: var(--color-backdrop-dark);
     --color-grid-dot: var(--color-grid-dot-dark);
+    --graph-stage: var(--graph-stage-dark);
+    --graph-anchor-bar: var(--graph-anchor-bar-dark);
+    --graph-anchor-ribbon: var(--graph-anchor-ribbon-dark);
+    --graph-secondary-bg: var(--graph-secondary-bg-dark);
+    --graph-secondary-ribbon: var(--graph-secondary-ribbon-dark);
+    --graph-edge: var(--graph-edge-dark);
+    --graph-node-pattern: var(--graph-node-pattern-dark);
+    --graph-node-decision: var(--graph-node-decision-dark);
+    --graph-node-architecture: var(--graph-node-architecture-dark);
+    --graph-node-bugfix: var(--graph-node-bugfix-dark);
+    --graph-node-preference: var(--graph-node-preference-dark);
+    --graph-node-summary: var(--graph-node-summary-dark);
+    --graph-stroke: var(--graph-stroke-dark);
+    --graph-halo: var(--graph-halo-dark);
   }
 }
 
@@ -135,5 +191,19 @@
     --color-purple: light-dark(var(--color-purple-light), var(--color-purple-dark));
     --color-backdrop: light-dark(var(--color-backdrop-light), var(--color-backdrop-dark));
     --color-grid-dot: light-dark(var(--color-grid-dot-light), var(--color-grid-dot-dark));
+    --graph-stage: light-dark(var(--graph-stage-light), var(--graph-stage-dark));
+    --graph-anchor-bar: light-dark(var(--graph-anchor-bar-light), var(--graph-anchor-bar-dark));
+    --graph-anchor-ribbon: light-dark(var(--graph-anchor-ribbon-light), var(--graph-anchor-ribbon-dark));
+    --graph-secondary-bg: light-dark(var(--graph-secondary-bg-light), var(--graph-secondary-bg-dark));
+    --graph-secondary-ribbon: light-dark(var(--graph-secondary-ribbon-light), var(--graph-secondary-ribbon-dark));
+    --graph-edge: light-dark(var(--graph-edge-light), var(--graph-edge-dark));
+    --graph-node-pattern: light-dark(var(--graph-node-pattern-light), var(--graph-node-pattern-dark));
+    --graph-node-decision: light-dark(var(--graph-node-decision-light), var(--graph-node-decision-dark));
+    --graph-node-architecture: light-dark(var(--graph-node-architecture-light), var(--graph-node-architecture-dark));
+    --graph-node-bugfix: light-dark(var(--graph-node-bugfix-light), var(--graph-node-bugfix-dark));
+    --graph-node-preference: light-dark(var(--graph-node-preference-light), var(--graph-node-preference-dark));
+    --graph-node-summary: light-dark(var(--graph-node-summary-light), var(--graph-node-summary-dark));
+    --graph-stroke: light-dark(var(--graph-stroke-light), var(--graph-stroke-dark));
+    --graph-halo: light-dark(var(--graph-halo-light), var(--graph-halo-dark));
   }
 }

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { api, formatLocalTime, formatUtcTime } from '../api';
 import {
+  IconCheck,
   IconClose,
+  IconCopy,
   IconFile,
   IconGraph,
   IconLink,
@@ -54,23 +56,6 @@ function parseCsvList(raw: string): string[] {
   return out;
 }
 
-function clipToBox(
-  fromX: number,
-  fromY: number,
-  toX: number,
-  toY: number,
-  halfW: number,
-  halfH: number,
-): [number, number] {
-  const dx = fromX - toX;
-  const dy = fromY - toY;
-  if (dx === 0 && dy === 0) return [toX, toY];
-  const tx = dx !== 0 ? halfW / Math.abs(dx) : Infinity;
-  const ty = dy !== 0 ? halfH / Math.abs(dy) : Infinity;
-  const t = Math.min(1, tx, ty);
-  return [toX + dx * t, toY + dy * t];
-}
-
 function LocalNeighborSvg({
   centerTitle,
   neighbors,
@@ -82,18 +67,18 @@ function LocalNeighborSvg({
 }) {
   const shown = neighbors.slice(0, 8);
   const w = 520;
-  const h = 280;
+  const h = 276;
   const cx = w / 2;
   const cy = h / 2;
-  const rx = 175;
-  const ry = 102;
+  const rx = 172;
+  const ry = 94;
 
   return (
-    <div className="neighbor-svg-box">
+    <div className="neighbor-svg-box" style={{ background: 'var(--graph-stage)' }}>
       <svg
         viewBox={`0 0 ${w} ${h}`}
         width="100%"
-        height="245"
+        height="248"
         role="img"
         aria-label="1-hop local memory neighborhood graph"
       >
@@ -115,34 +100,34 @@ function LocalNeighborSvg({
           const angle = (idx / Math.max(1, shown.length)) * Math.PI * 2 - Math.PI / 2;
           const nx = cx + Math.cos(angle) * rx;
           const ny = cy + Math.sin(angle) * ry;
-          const stroke = EDGE_COLORS[link.edge_kind] ?? 'var(--color-muted)';
+          const stroke = EDGE_COLORS[link.edge_kind] ?? 'var(--graph-edge)';
           const isSup = link.edge_kind === 'supersedes';
-          const rawX1 = link.direction === 'incoming' ? nx : cx;
-          const rawY1 = link.direction === 'incoming' ? ny : cy;
-          const rawX2 = link.direction === 'incoming' ? cx : nx;
-          const rawY2 = link.direction === 'incoming' ? cy : ny;
-          const [x1, y1] =
-            link.direction === 'incoming'
-              ? clipToBox(cx, cy, nx, ny, 58, 12)
-              : clipToBox(nx, ny, cx, cy, 68, 16);
-          const [x2, y2] =
-            link.direction === 'incoming'
-              ? clipToBox(nx, ny, cx, cy, 70, 18)
-              : clipToBox(cx, cy, nx, ny, 60, 14);
+          const sx = link.direction === 'incoming' ? nx : cx;
+          const sy = link.direction === 'incoming' ? ny : cy;
+          const tx = link.direction === 'incoming' ? cx : nx;
+          const ty = link.direction === 'incoming' ? cy : ny;
+          const dx = tx - sx;
+          const dy = ty - sy;
+          const dist = Math.hypot(dx, dy) || 1;
+          const startPad = link.direction === 'incoming' ? 18 : 30;
+          const endPad = link.direction === 'incoming' ? 32 : 20;
+          const x1 = sx + (dx / dist) * startPad;
+          const y1 = sy + (dy / dist) * startPad;
+          const x2 = tx - (dx / dist) * endPad;
+          const y2 = ty - (dy / dist) * endPad;
+          const mx = (x1 + x2) / 2 - dy * 0.12;
+          const my = (y1 + y2) / 2 + dx * 0.12;
           return (
-            <g key={`${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}>
-              <line
-                x1={rawX1 === rawX2 && rawY1 === rawY2 ? rawX1 : x1}
-                y1={rawX1 === rawX2 && rawY1 === rawY2 ? rawY1 : y1}
-                x2={rawX1 === rawX2 && rawY1 === rawY2 ? rawX2 : x2}
-                y2={rawX1 === rawX2 && rawY1 === rawY2 ? rawY2 : y2}
-                stroke={stroke}
-                strokeWidth={isSup ? 1.8 : 1.2}
-                strokeDasharray={link.edge_kind === 'semantic_similar' ? '4 3' : undefined}
-                markerEnd={isSup ? 'url(#rim-arrow)' : undefined}
-                opacity={0.85}
-              />
-            </g>
+            <path
+              key={`${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}
+              d={`M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`}
+              fill="none"
+              stroke={stroke}
+              strokeWidth={isSup ? 2.1 : 1.3}
+              strokeDasharray={link.edge_kind === 'semantic_similar' ? '4 3' : undefined}
+              markerEnd={isSup ? 'url(#rim-arrow)' : undefined}
+              opacity={0.72}
+            />
           );
         })}
 
@@ -151,10 +136,11 @@ function LocalNeighborSvg({
           const nx = cx + Math.cos(angle) * rx;
           const ny = cy + Math.sin(angle) * ry;
           const shortTitle =
-            link.memory.title.length > 16
-              ? `${link.memory.title.slice(0, 14)}..`
+            link.memory.title.length > 20
+              ? `${link.memory.title.slice(0, 19)}…`
               : link.memory.title;
-          const stroke = EDGE_COLORS[link.edge_kind] ?? 'var(--color-muted)';
+          const fill = EDGE_COLORS[link.edge_kind] ?? 'var(--graph-node-pattern)';
+          const labelY = ny < cy ? ny - 23 : ny + 28;
           return (
             <a
               key={`node-${link.memory.id}-${link.edge_kind}-${link.direction}-${link.label}`}
@@ -166,22 +152,21 @@ function LocalNeighborSvg({
               }}
             >
               <title>{`${link.memory.title} (${EDGE_KIND_LABELS[link.edge_kind] ?? link.edge_kind}: ${link.label})`}</title>
-              <rect
-                x={nx - 58}
-                y={ny - 12}
-                width={116}
-                height={24}
-                fill="var(--color-paper-2)"
-                stroke={stroke}
-                strokeWidth={1}
+              <circle
+                cx={nx}
+                cy={ny}
+                r={15}
+                fill={fill}
+                stroke="var(--graph-stage)"
+                strokeWidth={2}
               />
               <text
                 x={nx}
-                y={ny + 3.5}
+                y={labelY}
                 textAnchor="middle"
-                fill="var(--color-ink)"
+                fill="var(--color-ink-2)"
                 fontSize="10"
-                fontFamily="var(--font-outlier)"
+                fontFamily="var(--font-body)"
               >
                 {shortTitle}
               </text>
@@ -190,25 +175,24 @@ function LocalNeighborSvg({
         })}
 
         <g>
-          <rect
-            x={cx - 68}
-            y={cy - 16}
-            width={136}
-            height={32}
+          <circle
+            cx={cx}
+            cy={cy}
+            r={28}
             fill="var(--color-accent)"
-            stroke="var(--color-accent)"
-            strokeWidth={1}
+            stroke="var(--graph-stage)"
+            strokeWidth={2.5}
           />
           <text
             x={cx}
-            y={cy + 4}
+            y={cy + 3.5}
             textAnchor="middle"
             fill="var(--color-accent-ink)"
-            fontSize="11"
+            fontSize="10"
             fontWeight="600"
             fontFamily="var(--font-body)"
           >
-            {centerTitle.length > 17 ? `${centerTitle.slice(0, 15)}..` : centerTitle}
+            {centerTitle.length > 14 ? `${centerTitle.slice(0, 13)}…` : centerTitle}
           </text>
         </g>
       </svg>
@@ -238,6 +222,9 @@ export function MemoryInspectorDrawer({
   onCloseRef.current = onClose;
 
   const [tab, setTab] = useState<InspectorTab>('details');
+  const [isEditing, setIsEditing] = useState(false);
+  const [copiedContent, setCopiedContent] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
   const [ctx, setCtx] = useState<MemoryContextResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -274,7 +261,11 @@ export function MemoryInspectorDrawer({
   const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
 
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), []);
+
   useEffect(() => {
+    setIsEditing(false);
+    setCopiedContent(false);
     if (!memoryId) {
       setCtx(null);
       setEditTitle('');
@@ -450,6 +441,7 @@ export function MemoryInspectorDrawer({
         files: parseCsvList(editFiles),
       });
       await Promise.all([reloadContext(), onMutated()]);
+      setIsEditing(false);
       setSaveNotice('Saved and re-indexed.');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to save changes');
@@ -548,42 +540,62 @@ export function MemoryInspectorDrawer({
             <div className="head-actions">
               {isDirty ? <span className="tag warn">Unsaved</span> : null}
               {mem ? (
-                <button
-                  type="button"
-                  className="btn-subtle"
-                  disabled={saving}
-                  onClick={() => void handleStatus(mem.status === 'pinned' ? 'active' : 'pinned')}
-                >
-                  <IconPin size={12} />
-                  {mem.status === 'pinned' ? 'Unpin' : 'Pin'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    disabled={saving}
+                    onClick={() => void handleStatus(mem.status === 'pinned' ? 'active' : 'pinned')}
+                  >
+                    <IconPin size={12} />
+                    {mem.status === 'pinned' ? 'Unpin' : 'Pin'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-subtle"
+                    aria-pressed={isEditing}
+                    onClick={() => {
+                      setTab('details');
+                      setIsEditing((prev) => !prev);
+                    }}
+                  >
+                    {isEditing ? 'Reader' : 'Edit'}
+                  </button>
+                </>
               ) : null}
               <button
                 type="button"
-                className="btn-subtle"
+                className="icon-btn"
                 onClick={() => requestAction({ type: 'close' })}
                 aria-label="Close inspector"
+                data-tooltip="Close (Esc)"
               >
-                <IconClose size={12} />
-                Close
+                <IconClose size={13} />
               </button>
             </div>
           </div>
 
           {mem ? (
-            <div className="tag-row">
-              <span className="field-hint measure">{mem.id}</span>
-              <span className="field-hint measure" title={formatUtcTime(mem.updated_at)}>
-                Updated {formatLocalTime(mem.updated_at)}
+            <div className="kv-grid">
+              <span className="kv-pair">
+                <span className="kv-k">ID</span>
+                <span className="kv-v">{mem.id}</span>
               </span>
-              <span className="field-hint measure">
-                {mem.recall_count > 0
-                  ? `Recalled ${mem.recall_count}x${
-                      mem.last_recalled_clients.length > 0
-                        ? ` (${mem.last_recalled_clients.join(', ')})`
-                        : ''
-                    }`
-                  : 'Not recalled yet'}
+              <span className="kv-pair" title={formatUtcTime(mem.updated_at)}>
+                <span className="kv-k">Updated</span>
+                <span className="kv-v">{formatLocalTime(mem.updated_at)}</span>
+              </span>
+              <span className="kv-pair">
+                <span className="kv-k">Recalls</span>
+                <span className={`kv-v ${mem.recall_count > 0 ? 'kv-v--ok' : ''}`}>
+                  {mem.recall_count > 0
+                    ? `${mem.recall_count}×${
+                        mem.last_recalled_clients.length > 0
+                          ? ` (${mem.last_recalled_clients.join(', ')})`
+                          : ''
+                      }`
+                    : '0'}
+                </span>
               </span>
             </div>
           ) : null}
@@ -604,7 +616,7 @@ export function MemoryInspectorDrawer({
             onClick={() => setTab('details')}
             onKeyDown={(e) => handleTabKeyDown(e, 'details')}
           >
-            <IconLink size={13} /> Details &amp; Edit
+            <IconLink size={13} /> {isEditing ? 'Edit memory' : 'Reader'}
           </button>
           <button
             ref={(el) => {
@@ -682,101 +694,148 @@ export function MemoryInspectorDrawer({
                   aria-labelledby="insp-tab-details"
                   className="stack"
                 >
-                  <div className="field">
-                    <label htmlFor="insp-title">Title</label>
-                    <input
-                      id="insp-title"
-                      className="input"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                    />
-                  </div>
+                  {!isEditing ? (
+                    <>
+                      <h2 className="reader-title">{mem.title}</h2>
 
-                  <div className="field">
-                    <label htmlFor="insp-summary">Summary (included in Briefing)</label>
-                    <textarea
-                      id="insp-summary"
-                      className="textarea"
-                      rows={3}
-                      style={{ minHeight: '72px' }}
-                      value={editSummary}
-                      onChange={(e) => setEditSummary(e.target.value)}
-                    />
-                  </div>
+                      <div className="stack-sm" style={{ gap: '6px' }}>
+                        <span className="field-hint">Summary (included in Briefing)</span>
+                        <div className="reader-summary">{mem.summary}</div>
+                      </div>
 
-                  <div className="field">
-                    <label htmlFor="insp-content">Full content (loaded on demand)</label>
-                    <textarea
-                      id="insp-content"
-                      className="textarea"
-                      rows={7}
-                      value={editContent}
-                      onChange={(e) => setEditContent(e.target.value)}
-                    />
-                  </div>
-
-                  {mem.tags.length > 0 ? (
-                    <div className="stack-sm" style={{ gap: '4px' }}>
-                      <span className="field-hint">Tags (click to filter)</span>
-                      <div className="tag-row">
-                        {mem.tags.map((t) => (
+                      <div className="stack-sm" style={{ gap: '6px' }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                          }}
+                        >
+                          <span className="field-hint">Full content (loaded on demand)</span>
                           <button
-                            key={t}
                             type="button"
-                            className="chip"
+                            className="btn-subtle"
                             onClick={() => {
-                              onFilterTag?.(t);
+                              void navigator.clipboard
+                                ?.writeText(mem.content)
+                                .then(() => {
+                                  setCopiedContent(true);
+                                  window.clearTimeout(copyTimerRef.current);
+                                  copyTimerRef.current = window.setTimeout(
+                                    () => setCopiedContent(false),
+                                    1600,
+                                  );
+                                })
+                                .catch(() => {});
                             }}
                           >
-                            <IconTag size={11} />
-                            {t}
+                            {copiedContent ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                            <span>{copiedContent ? 'Copied' : 'Copy'}</span>
                           </button>
-                        ))}
+                        </div>
+                        <div className="reader-content">{mem.content}</div>
                       </div>
-                    </div>
-                  ) : null}
 
-                  {mem.files.length > 0 ? (
-                    <div className="stack-sm" style={{ gap: '4px' }}>
-                      <span className="field-hint">Files (click to filter)</span>
-                      <div className="tag-row">
-                        {mem.files.map((f) => (
-                          <button
-                            key={f}
-                            type="button"
-                            className="chip chip--file"
-                            onClick={() => {
-                              onFilterFile?.(f);
-                            }}
-                          >
-                            <IconFile size={11} />
-                            <span className="chip-label">{f}</span>
-                          </button>
-                        ))}
+                      {mem.tags.length > 0 ? (
+                        <div className="stack-sm" style={{ gap: '4px' }}>
+                          <span className="field-hint">Tags (click to filter)</span>
+                          <div className="tag-row">
+                            {mem.tags.map((t) => (
+                              <button
+                                key={t}
+                                type="button"
+                                className="chip"
+                                onClick={() => {
+                                  onFilterTag?.(t);
+                                }}
+                              >
+                                <IconTag size={11} />
+                                <span className="chip-label">{t}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {mem.files.length > 0 ? (
+                        <div className="stack-sm" style={{ gap: '4px' }}>
+                          <span className="field-hint">Files (click to filter)</span>
+                          <div className="tag-row">
+                            {mem.files.map((f) => (
+                              <button
+                                key={f}
+                                type="button"
+                                className="chip chip--file"
+                                onClick={() => {
+                                  onFilterFile?.(f);
+                                }}
+                              >
+                                <IconFile size={11} />
+                                <span className="chip-label">{f}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      <div className="field">
+                        <label htmlFor="insp-title">Title</label>
+                        <input
+                          id="insp-title"
+                          className="input"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                        />
                       </div>
-                    </div>
-                  ) : null}
 
-                  <div className="grid-2">
-                    <div className="field">
-                      <label htmlFor="insp-tags">Edit tags (comma-separated)</label>
-                      <input
-                        id="insp-tags"
-                        className="input input--mono"
-                        value={editTags}
-                        onChange={(e) => setEditTags(e.target.value)}
-                      />
-                    </div>
-                    <div className="field">
-                      <label htmlFor="insp-files">Edit files (comma-separated)</label>
-                      <input
-                        id="insp-files"
-                        className="input input--mono"
-                        value={editFiles}
-                        onChange={(e) => setEditFiles(e.target.value)}
-                      />
-                    </div>
-                  </div>
+                      <div className="field">
+                        <label htmlFor="insp-summary">Summary (included in Briefing)</label>
+                        <textarea
+                          id="insp-summary"
+                          className="textarea"
+                          rows={3}
+                          style={{ minHeight: '72px' }}
+                          value={editSummary}
+                          onChange={(e) => setEditSummary(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="field">
+                        <label htmlFor="insp-content">Full content (loaded on demand)</label>
+                        <textarea
+                          id="insp-content"
+                          className="textarea"
+                          rows={7}
+                          value={editContent}
+                          onChange={(e) => setEditContent(e.target.value)}
+                        />
+                      </div>
+
+                      <div className="grid-2">
+                        <div className="field">
+                          <label htmlFor="insp-tags">Edit tags (comma-separated)</label>
+                          <input
+                            id="insp-tags"
+                            className="input input--mono"
+                            value={editTags}
+                            onChange={(e) => setEditTags(e.target.value)}
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor="insp-files">Edit files (comma-separated)</label>
+                          <input
+                            id="insp-files"
+                            className="input input--mono"
+                            value={editFiles}
+                            onChange={(e) => setEditFiles(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               ) : null}
 
@@ -989,7 +1048,7 @@ export function MemoryInspectorDrawer({
         {mem ? (
           <div className="inspector-foot">
             <div className="head-actions">
-              {tab === 'details' ? (
+              {tab === 'details' && isEditing ? (
                 <button
                   type="button"
                   className="btn btn-primary"
@@ -998,6 +1057,15 @@ export function MemoryInspectorDrawer({
                   onClick={() => void handleSave()}
                 >
                   {saving ? 'Saving...' : 'Save changes'}
+                </button>
+              ) : tab === 'details' ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={saving}
+                  onClick={() => setIsEditing(true)}
+                >
+                  Edit fields
                 </button>
               ) : null}
               <button

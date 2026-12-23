@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useId, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, formatLocalTime, formatUtcTime } from '../api';
 import { BriefingPreviewModal } from '../components/BriefingPreviewModal';
 import {
@@ -100,6 +100,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   const [includeInactive, setIncludeInactive] = useState(() => readParam('inactive') === '1');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterPanelId = useId();
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [hits, setHits] = useState<MemoryHit[]>([]);
   const [total, setTotal] = useState(0);
@@ -377,9 +378,13 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
       </div>
 
       <div className="toolbar memories-toolbar">
-        <div className="search-field">
+        <div
+          className="search-field search-field--clearable"
+          data-has-value={query.length > 0 ? 'true' : 'false'}
+        >
           <IconSearch className="search-field-icon" />
           <input
+            ref={searchInputRef}
             type="search"
             className="input"
             aria-label="Search memories"
@@ -387,6 +392,18 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          <button
+            type="button"
+            className="search-clear-btn"
+            aria-label="Clear search query"
+            tabIndex={query.length > 0 ? 0 : -1}
+            onClick={() => {
+              setQuery('');
+              searchInputRef.current?.focus();
+            }}
+          >
+            <IconClose size={13} />
+          </button>
         </div>
 
         <RimSelect
@@ -472,29 +489,116 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
 
       {hasFilters || topTags.length > 0 ? (
         <div className="facet-bar memories-facets" data-active-facet={hasFilters}>
-          {tagFilter ? (
-            <button
-              type="button"
-              className="chip chip--active"
-              onClick={() => setTagFilter('')}
-              title="Clear tag filter"
-            >
-              <IconTag size={11} />
-              <span className="chip-label">tag: {tagFilter}</span>
-              <IconClose size={11} />
-            </button>
-          ) : null}
-          {fileFilter ? (
-            <button
-              type="button"
-              className="chip chip--active"
-              onClick={() => setFileFilter('')}
-              title="Clear file filter"
-            >
-              <IconFile size={11} />
-              <span className="chip-label">file: {fileFilter}</span>
-              <IconClose size={11} />
-            </button>
+          {hasFilters ? (
+            <section className="linear-pills" aria-label="Active filters">
+              {projectId ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Project</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">
+                    {projects.find((p) => p.id === projectId)?.name ?? projectId}
+                  </span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear project filter"
+                    onClick={() => setProjectId('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {scope ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Scope</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">{scope}</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear scope filter"
+                    onClick={() => setScope('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {memType ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Type</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">{memType}</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear type filter"
+                    onClick={() => setMemType('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {sourceClient ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Client</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">{sourceClient}</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear client filter"
+                    onClick={() => setSourceClient('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {tagFilter ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Tag</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">#{tagFilter}</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear tag filter"
+                    onClick={() => setTagFilter('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {fileFilter ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">File</span>
+                  <span className="linear-pill-op">is</span>
+                  <span className="linear-pill-val">{fileFilter}</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Clear file filter"
+                    onClick={() => setFileFilter('')}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+              {includeInactive ? (
+                <span className="linear-pill">
+                  <span className="linear-pill-key">Status</span>
+                  <span className="linear-pill-op">includes</span>
+                  <span className="linear-pill-val">superseded &amp; archived</span>
+                  <button
+                    type="button"
+                    className="linear-pill-rm"
+                    aria-label="Exclude inactive memories"
+                    onClick={() => setIncludeInactive(false)}
+                  >
+                    <IconClose size={11} />
+                  </button>
+                </span>
+              ) : null}
+            </section>
           ) : null}
           <div className="memories-quick-tags">
             {topTags.length > 0 ? <span className="field-hint">Quick tags:</span> : null}
@@ -542,7 +646,9 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
             loading={loading}
             error={error}
             selectedId={selectedMemoryId}
+            activeProjectId={projectId}
             onSelectNode={(id) => setSelectedMemoryId(id)}
+            onFilterProject={(pid) => setProjectId(pid)}
             onRetry={reloadResults}
           />
         </Suspense>

@@ -1,12 +1,48 @@
 import {
   cacheHitPercent,
-  formatClientHealthMeta,
   formatCompactTokens,
   formatRecallFootprint,
   sessionAnomalyBadges,
   sessionCacheHitPercent,
 } from '../controllers/clientUsageModel';
 import type { ClientUsageStat, SessionSummary } from '../types';
+
+const BAR_SEGMENTS = 24;
+
+function buildHealthSegments(
+  stat: ClientUsageStat,
+  cacheHit: number | null,
+): Array<{ id: string; kind: 'ok' | 'warn' | 'drop' | 'idle' }> {
+  const kinds: Array<'ok' | 'warn' | 'drop' | 'idle'> =
+    stat.turns === 0 && stat.sessions === 0
+      ? Array.from({ length: BAR_SEGMENTS }, () => 'idle')
+      : (() => {
+          const dropCount =
+            stat.turns > 0
+              ? Math.min(4, Math.round((stat.cache_drop_count / Math.max(1, stat.turns)) * 40))
+              : 0;
+          const warnCount =
+            stat.sessions > 0
+              ? Math.min(
+                  4,
+                  Math.round((stat.heavy_call1_sessions / Math.max(1, stat.sessions)) * 12),
+                )
+              : 0;
+          const activeSegs =
+            cacheHit !== null
+              ? Math.max(2, Math.round((cacheHit / 100) * BAR_SEGMENTS))
+              : Math.min(BAR_SEGMENTS, Math.max(4, stat.sessions * 2));
+          const okCount = Math.max(0, activeSegs - dropCount - warnCount);
+          const idleCount = Math.max(0, BAR_SEGMENTS - okCount - warnCount - dropCount);
+          return [
+            ...Array.from({ length: idleCount }, () => 'idle' as const),
+            ...Array.from({ length: okCount }, () => 'ok' as const),
+            ...Array.from({ length: warnCount }, () => 'warn' as const),
+            ...Array.from({ length: dropCount }, () => 'drop' as const),
+          ];
+        })();
+  return kinds.map((kind, slot) => ({ id: `${stat.client}-slot-${slot + 1}`, kind }));
+}
 
 export function ClientHealthStrip({
   stats,
@@ -31,7 +67,7 @@ export function ClientHealthStrip({
     >
       <div className="panel-header">
         <h2 className="panel-title">Client session usage &amp; recall footprint</h2>
-        <span className="field-hint">Local-only · passive hook telemetry</span>
+        <span className="field-hint">Local-only passive hook telemetry · click card to filter</span>
       </div>
       {error ? (
         <div className="callout danger" style={{ margin: 'var(--space-sm)' }} role="alert">
@@ -47,21 +83,14 @@ export function ClientHealthStrip({
           <div className="skeleton-bar skeleton-bar--wide" />
         </div>
       ) : stats.length === 0 ? (
-        <div style={{ padding: 'var(--space-xs) var(--space-sm)' }}>
+        <div style={{ padding: 'var(--space-sm) var(--space-md)' }}>
           <span className="field-hint">
             No client session usage recorded yet — token &amp; cache health appear automatically on
             Turn End.
           </span>
         </div>
       ) : (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-            gap: 'var(--space-xs)',
-            padding: 'var(--space-sm)',
-          }}
-        >
+        <div className="client-health-grid">
           {stats.map((st) => {
             const hit = cacheHitPercent(
               st.input_tokens,
@@ -69,31 +98,22 @@ export function ClientHealthStrip({
               st.cache_creation_tokens,
             );
             const selected = activeClient === st.client;
-            const meta = formatClientHealthMeta(st);
+            const segments = buildHealthSegments(st, hit);
+            const recallLabel = formatRecallFootprint(
+              st.recall_footprint_bytes,
+              st.recall_footprint_tokens,
+              st.recall_skipped_count,
+            );
+
             return (
               <button
                 key={st.client}
                 type="button"
-                className="btn-subtle"
+                className="client-health-card"
                 aria-pressed={selected}
                 onClick={() => onSelectClient(selected ? '' : st.client)}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'flex-start',
-                  gap: 4,
-                  padding: 'var(--space-xs) var(--space-sm)',
-                  textAlign: 'left',
-                  border: selected
-                    ? '1px solid var(--accent)'
-                    : '1px solid var(--border-subtle)',
-                  borderRadius: 'var(--radius-sm)',
-                }}
               >
-                <div
-                  className="tag-row"
-                  style={{ width: '100%', justifyContent: 'space-between', flexWrap: 'wrap' }}
-                >
+                <div className="client-health-top">
                   <span className={`tag ${st.client}`}>{st.client}</span>
                   <div className="tag-row">
                     {hit !== null ? (
@@ -114,11 +134,54 @@ export function ClientHealthStrip({
                     ) : null}
                   </div>
                 </div>
-                <span className="field-hint measure" style={{ lineHeight: 1.4 }}>
-                  {st.sessions} {st.sessions === 1 ? 'session' : 'sessions'}
-                  {st.turns > 0 ? ` · ${st.turns} turns` : ''}
-                  {meta ? ` · ${meta}` : ''}
-                </span>
+
+                <div className="health-bars" aria-hidden="true">
+                  {segments.map((seg) => (
+                    <span
+                      key={seg.id}
+                      className={
+                        seg.kind === 'idle' ? 'health-seg' : `health-seg health-seg--${seg.kind}`
+                      }
+                    />
+                  ))}
+                </div>
+
+                <div className="kv-grid">
+                  <span className="kv-pair">
+                    <span className="kv-k">Sessions</span>
+                    <span className="kv-v">{st.sessions.toLocaleString()}</span>
+                  </span>
+                  {st.turns > 0 ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Turns</span>
+                      <span className="kv-v">{st.turns.toLocaleString()}</span>
+                    </span>
+                  ) : null}
+                  {st.input_tokens > 0 ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Input</span>
+                      <span className="kv-v">{formatCompactTokens(st.input_tokens)}</span>
+                    </span>
+                  ) : null}
+                  {st.output_tokens > 0 ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Output</span>
+                      <span className="kv-v">{formatCompactTokens(st.output_tokens)}</span>
+                    </span>
+                  ) : null}
+                  {st.reported_cost_usd != null && st.reported_cost_usd > 0 ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Cost</span>
+                      <span className="kv-v">${st.reported_cost_usd.toFixed(2)}</span>
+                    </span>
+                  ) : null}
+                  {recallLabel ? (
+                    <span className="kv-pair">
+                      <span className="kv-k">Recall</span>
+                      <span className="kv-v">{recallLabel}</span>
+                    </span>
+                  ) : null}
+                </div>
               </button>
             );
           })}
@@ -146,56 +209,61 @@ export function SessionUsageRowMeta({ session }: { session: SessionSummary }) {
   return (
     <div
       className="session-row-meta"
-      style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4, marginTop: 4 }}
+      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6, marginTop: 4 }}
     >
-      {badges.length > 0 ? (
+      {badges.length > 0 || session.last_model ? (
         <div className="tag-row" style={{ flexWrap: 'wrap' }}>
           {badges.map((b) => (
-            <span key={b.label} className={`tag ${b.kind}`} title={b.title}>
+            <span key={b.label} className={`tag ${b.kind}`} data-tooltip={b.title}>
               {b.label}
             </span>
           ))}
           {session.last_model ? (
-            <span className="tag measure" title="Last active coding model">
+            <span className="tag measure" data-tooltip="Last active coding model">
               {session.last_model}
             </span>
           ) : null}
         </div>
-      ) : session.last_model ? (
-        <div className="tag-row">
-          <span className="tag measure" title="Last active coding model">
-            {session.last_model}
-          </span>
+      ) : null}
+
+      {hasUsage || footprint ? (
+        <div className="session-kv">
+          {call1 > 0 ? (
+            <span className="kv-pair">
+              <span className="kv-k">Call-1</span>
+              <span className="kv-v">{formatCompactTokens(call1)}</span>
+            </span>
+          ) : null}
+          {hit !== null ? (
+            <span className="kv-pair">
+              <span className="kv-k">Cache</span>
+              <span className={`kv-v ${hit >= 80 ? 'kv-v--ok' : hit < 50 ? 'kv-v--danger' : 'kv-v--warn'}`}>
+                {hit}% hit
+              </span>
+            </span>
+          ) : null}
+          {hasUsage ? (
+            <span className="kv-pair">
+              <span className="kv-k">In/Out</span>
+              <span className="kv-v">
+                {formatCompactTokens(inTok)} / {formatCompactTokens(outTok)}
+              </span>
+            </span>
+          ) : null}
+          {session.session_reported_cost_usd != null ? (
+            <span className="kv-pair">
+              <span className="kv-k">Cost</span>
+              <span className="kv-v">${session.session_reported_cost_usd.toFixed(4)}</span>
+            </span>
+          ) : null}
+          {footprint ? (
+            <span className="kv-pair" style={{ gridColumn: '1 / -1' }}>
+              <span className="kv-k">Recall</span>
+              <span className="kv-v">{footprint}</span>
+            </span>
+          ) : null}
         </div>
       ) : null}
-      <span className="field-hint measure" style={{ lineHeight: 1.4 }}>
-        {hasUsage ? (
-          <>
-            {call1 > 0 ? (
-              <>
-                <span className="nowrap">Call-1 {formatCompactTokens(call1)}</span> ·{' '}
-              </>
-            ) : null}
-            <span className="nowrap">
-              {formatCompactTokens(inTok)} in / {formatCompactTokens(outTok)} out
-            </span>
-            {hit !== null ? (
-              <>
-                {' '}
-                · <span className="nowrap">{hit}% cache hit</span>
-              </>
-            ) : null}
-            {session.session_reported_cost_usd != null ? (
-              <>
-                {' '}
-                · <span className="nowrap">${session.session_reported_cost_usd.toFixed(4)}</span>
-              </>
-            ) : null}
-          </>
-        ) : null}
-        {hasUsage && footprint ? ' · ' : null}
-        {footprint ? <span className="nowrap">Recall {footprint}</span> : null}
-      </span>
     </div>
   );
 }

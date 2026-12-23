@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   api,
   formatLocalTime,
@@ -70,6 +70,11 @@ export function EnginePage({
   const [usageTotal, setUsageTotal] = useState(0);
   const [usagePage, setUsagePage] = useState(1);
   const [usagePageSize, setUsagePageSize] = useState(20);
+  const [usageSort, setUsageSort] = useState<{
+    col: 'time' | 'provider' | 'model' | 'operation' | 'tokens' | 'cost';
+    dir: 'ascending' | 'descending';
+  }>({ col: 'time', dir: 'descending' });
+  const [usageSortAnnouncement, setUsageSortAnnouncement] = useState('');
   const [usageLoading, setUsageLoading] = useState(true);
   const [usageError, setUsageError] = useState<string | null>(null);
   const usageVersion = useRef(0);
@@ -403,18 +408,75 @@ export function EnginePage({
       ? `Blank keeps the current key (${settings.api_key_masked || 'from environment'}).`
       : 'Enter an API key or an env:VAR reference if the endpoint requires authentication.';
 
+  const sortedUsage = useMemo(() => {
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    const factor = usageSort.dir === 'ascending' ? 1 : -1;
+    return [...usage].sort((a, b) => {
+      switch (usageSort.col) {
+        case 'time':
+          return factor * (Date.parse(a.created_at) - Date.parse(b.created_at));
+        case 'provider':
+          return factor * collator.compare(a.provider, b.provider);
+        case 'model':
+          return factor * collator.compare(a.model || 'none', b.model || 'none');
+        case 'operation':
+          return factor * collator.compare(a.operation, b.operation);
+        case 'tokens':
+          return factor * (a.input_tokens + a.output_tokens - (b.input_tokens + b.output_tokens));
+        case 'cost':
+          return (
+            factor *
+            ((a.cost_known === false ? -1 : a.estimated_cost_usd) -
+              (b.cost_known === false ? -1 : b.estimated_cost_usd))
+          );
+        default:
+          return 0;
+      }
+    });
+  }, [usage, usageSort]);
+
+  function toggleUsageSort(
+    col: 'time' | 'provider' | 'model' | 'operation' | 'tokens' | 'cost',
+    label: string,
+  ) {
+    setUsageSort((prev) => {
+      const nextDir =
+        prev.col === col && prev.dir === 'ascending' ? 'descending' : 'ascending';
+      setUsageSortAnnouncement(`Sorted by ${label}, ${nextDir}, ${usage.length} rows`);
+      return { col, dir: nextDir };
+    });
+  }
+
   return (
     <div className="stack">
       <div className="page-head" style={{ marginBottom: 0 }}>
         <h1 className="page-title">Engine &amp; budget</h1>
       </div>
 
-      <section className="panel" aria-labelledby="engine-usage">
+      <nav className="engine-jump" aria-label="Engine sections">
+        <a className="jump-link" href="#sec-engine-usage">
+          Usage summary
+        </a>
+        <a className="jump-link" href="#sec-engine-settings">
+          Engine settings
+        </a>
+        <a className="jump-link" href="#sec-engine-ledger">
+          Usage ledger
+        </a>
+        <a className="jump-link" href="#sec-engine-backups">
+          Backups &amp; sync
+        </a>
+        <a className="jump-link" href="#sec-engine-daemon">
+          Daemon &amp; Auto-Start
+        </a>
+      </nav>
+
+      <section id="sec-engine-usage" className="panel" aria-labelledby="engine-usage">
         <div className="panel-header">
           <div>
             <h2 className="panel-title" id="engine-usage">Usage &amp; billing summary</h2>
             <p className="field-hint">
-              Today resets at 00:00 UTC · Local all-time totals keep full history even after raw events prune
+              Today resets at 00:00 UTC. Local all-time totals keep full history even after raw events prune.
             </p>
           </div>
           {summary?.budget_exhausted ? <span className="tag warn">Daily limit reached</span> : null}
@@ -433,50 +495,92 @@ export function EnginePage({
               </div>
               <div className="metric-cell">
                 <dt className="metric-label">Today (UTC)</dt>
-                <dd>
-                  <span className="measure">
-                    {formatUsd(summary.today_cost_usd)} · {summary.today_total_tokens.toLocaleString()} tok
-                  </span>
-                  <div className="metric-sub measure">
-                    Caps: {summary.daily_token_cap > 0 ? summary.daily_token_cap.toLocaleString() : 'Unlimited'} tok /{' '}
-                    {summary.daily_cost_cap_usd > 0 ? formatUsd(summary.daily_cost_cap_usd) : 'Unlimited'} ·{' '}
-                    {summary.today_calls.toLocaleString()} calls
+                <dd className="stack-sm" style={{ gap: 6 }}>
+                  <span className="measure">{formatUsd(summary.today_cost_usd)}</span>
+                  <div className="kv-grid">
+                    <span className="kv-pair">
+                      <span className="kv-k">Tokens</span>
+                      <span className="kv-v">{summary.today_total_tokens.toLocaleString()}</span>
+                    </span>
+                    <span className="kv-pair">
+                      <span className="kv-k">Caps</span>
+                      <span className="kv-v">
+                        {summary.daily_token_cap > 0
+                          ? summary.daily_token_cap.toLocaleString()
+                          : 'Unlimited'}{' '}
+                        /{' '}
+                        {summary.daily_cost_cap_usd > 0
+                          ? formatUsd(summary.daily_cost_cap_usd)
+                          : 'Unlimited'}
+                      </span>
+                    </span>
+                    <span className="kv-pair">
+                      <span className="kv-k">Calls</span>
+                      <span className="kv-v">{summary.today_calls.toLocaleString()}</span>
+                    </span>
                     {(() => {
                       const cacheLabel = formatCacheTokens(
                         summary.today_input_tokens,
                         summary.today_cache_read_tokens,
                         summary.today_cache_creation_tokens,
                       );
-                      return cacheLabel ? ` · ${cacheLabel}` : '';
+                      return cacheLabel ? (
+                        <span className="kv-pair">
+                          <span className="kv-k">Cache</span>
+                          <span className="kv-v kv-v--ok">{cacheLabel}</span>
+                        </span>
+                      ) : null;
                     })()}
-                    {(summary.today_unpriced_calls ?? 0) > 0
-                      ? ` · ${summary.today_unpriced_calls} unpriced`
-                      : ''}
+                    {(summary.today_unpriced_calls ?? 0) > 0 ? (
+                      <span className="kv-pair">
+                        <span className="kv-k">Unpriced</span>
+                        <span className="kv-v">{summary.today_unpriced_calls}</span>
+                      </span>
+                    ) : null}
                   </div>
                 </dd>
               </div>
               <div className="metric-cell">
                 <dt className="metric-label">All-Time &amp; 30-day ledger</dt>
-                <dd>
-                  <span className="measure">
-                    {formatUsd(summary.all_time_cost_usd)} ·{' '}
-                    {(summary.all_time_total_tokens ?? 0).toLocaleString()} tok
-                  </span>
-                  <div className="metric-sub measure">
-                    <span className="nowrap">
-                      across {(summary.all_time_calls ?? 0).toLocaleString()} calls
-                    </span>{' '}
-                    · 30d {formatUsd(summary.last_30d_cost_usd)} (
-                    {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok)
+                <dd className="stack-sm" style={{ gap: 6 }}>
+                  <span className="measure">{formatUsd(summary.all_time_cost_usd)}</span>
+                  <div className="kv-grid">
+                    <span className="kv-pair">
+                      <span className="kv-k">Tokens</span>
+                      <span className="kv-v">
+                        {(summary.all_time_total_tokens ?? 0).toLocaleString()}
+                      </span>
+                    </span>
+                    <span className="kv-pair">
+                      <span className="kv-k">Calls</span>
+                      <span className="kv-v">{(summary.all_time_calls ?? 0).toLocaleString()}</span>
+                    </span>
+                    <span className="kv-pair">
+                      <span className="kv-k">30d</span>
+                      <span className="kv-v">
+                        {formatUsd(summary.last_30d_cost_usd)} (
+                        {(summary.last_30d_total_tokens ?? 0).toLocaleString()} tok)
+                      </span>
+                    </span>
                     {(() => {
                       const cacheLabel = formatCacheTokens(
                         summary.all_time_input_tokens,
                         summary.all_time_cache_read_tokens,
                         summary.all_time_cache_creation_tokens,
                       );
-                      return cacheLabel ? ` · ${cacheLabel}` : '';
+                      return cacheLabel ? (
+                        <span className="kv-pair">
+                          <span className="kv-k">Cache</span>
+                          <span className="kv-v kv-v--ok">{cacheLabel}</span>
+                        </span>
+                      ) : null;
                     })()}
-                    {summary.first_usage_at ? ` · since ${formatLocalTime(summary.first_usage_at)}` : ''}
+                    {summary.first_usage_at ? (
+                      <span className="kv-pair">
+                        <span className="kv-k">Since</span>
+                        <span className="kv-v">{formatLocalTime(summary.first_usage_at)}</span>
+                      </span>
+                    ) : null}
                   </div>
                 </dd>
               </div>
@@ -610,7 +714,7 @@ export function EnginePage({
         ) : null}
       </section>
 
-      <form className="panel" aria-labelledby="engine-settings" method="post" onSubmit={handleSave}>
+      <form id="sec-engine-settings" className="panel" aria-labelledby="engine-settings" method="post" onSubmit={handleSave}>
         <div className="panel-header">
           <div>
             <h2 className="panel-title" id="engine-settings">Engine settings</h2>
@@ -989,12 +1093,12 @@ export function EnginePage({
         </div>
       </form>
 
-      <section className="panel">
+      <section id="sec-engine-ledger" className="panel">
         <div className="panel-header">
-          <h2 className="panel-title">
+          <h2 className="panel-title" id="usage-ledger-heading">
             Usage ledger ({usageTotal} {usageTotal === 1 ? 'entry' : 'entries'})
           </h2>
-          <span className="field-hint">Distillation, API embeddings, and tests</span>
+          <span className="field-hint">Click any column header to sort · distillation, embeddings, and tests</span>
         </div>
         {usageError ? (
           <div className="callout danger" style={{ margin: 'var(--space-sm)' }}>
@@ -1004,7 +1108,13 @@ export function EnginePage({
             </button>
           </div>
         ) : null}
-        <div className="table-wrap">
+        <section
+          className="table-wrap"
+          aria-labelledby="usage-ledger-heading"
+        >
+          <div className="visually-hidden" role="status">
+            {usageSortAnnouncement}
+          </div>
           {usageLoading && usage.length === 0 ? (
             <div className="skeleton-row">
               <div className="skeleton-bar skeleton-bar--wide" />
@@ -1015,19 +1125,136 @@ export function EnginePage({
             </div>
           ) : (
             <table>
+              <caption className="visually-hidden">
+                Usage ledger of distillation, API embedding, and connection test calls
+              </caption>
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Provider</th>
-                  <th>Model</th>
-                  <th>Operation</th>
-                  <th>Tokens (in / out)</th>
-                  <th>Estimated cost</th>
-                  <th>Status</th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'time' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('time', 'Time')}
+                    >
+                      Time
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'time'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'provider' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('provider', 'Provider')}
+                    >
+                      Provider
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'provider'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'model' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('model', 'Model')}
+                    >
+                      Model
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'model'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'operation' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('operation', 'Operation')}
+                    >
+                      Operation
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'operation'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'tokens' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('tokens', 'Tokens')}
+                    >
+                      Tokens (in / out)
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'tokens'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th
+                    scope="col"
+                    aria-sort={usageSort.col === 'cost' ? usageSort.dir : undefined}
+                  >
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      aria-description="Sortable"
+                      onClick={() => toggleUsageSort('cost', 'Estimated cost')}
+                    >
+                      Estimated cost
+                      <span className="sort-indicator" aria-hidden="true">
+                        {usageSort.col === 'cost'
+                          ? usageSort.dir === 'ascending'
+                            ? '↑'
+                            : '↓'
+                          : '↕'}
+                      </span>
+                    </button>
+                  </th>
+                  <th scope="col">Status</th>
                 </tr>
               </thead>
               <tbody>
-                {usage.map((u) => (
+                {sortedUsage.map((u) => (
                   <tr key={u.id}>
                     <td className="measure" title={formatUtcTime(u.created_at)}>
                       <time dateTime={u.created_at}>{formatLocalTime(u.created_at)}</time>
@@ -1075,7 +1302,7 @@ export function EnginePage({
               </tbody>
             </table>
           )}
-        </div>
+        </section>
         <PaginationBar
           label="Usage ledger pages"
           page={usagePage}
@@ -1090,26 +1317,28 @@ export function EnginePage({
         />
       </section>
 
-      <Suspense
-        fallback={
-          <section className="panel" aria-busy="true" aria-label="Loading backups and sync">
-            <div className="panel-body">
-              <div className="skeleton-row">
-                <div className="skeleton-bar skeleton-bar--short" />
-                <div className="skeleton-bar skeleton-bar--wide" />
+      <div id="sec-engine-backups">
+        <Suspense
+          fallback={
+            <section className="panel" aria-busy="true" aria-label="Loading backups and sync">
+              <div className="panel-body">
+                <div className="skeleton-row">
+                  <div className="skeleton-bar skeleton-bar--short" />
+                  <div className="skeleton-bar skeleton-bar--wide" />
+                </div>
               </div>
-            </div>
-          </section>
-        }
-      >
-        <BackupSyncPanel
-          projects={projects}
-          daemonDataDir={daemon?.data_dir}
-          onDataChanged={onSaved}
-        />
-      </Suspense>
+            </section>
+          }
+        >
+          <BackupSyncPanel
+            projects={projects}
+            daemonDataDir={daemon?.data_dir}
+            onDataChanged={onSaved}
+          />
+        </Suspense>
+      </div>
 
-      <section className="panel">
+      <section id="sec-engine-daemon" className="panel">
         <div className="panel-header">
           <div>
             <h2 className="panel-title">Local Daemon and Auto-Start</h2>

@@ -1,5 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, DEFAULT_DAEMON_PORT } from './api';
+import { CommandPalette, type CommandAction } from './components/CommandPalette';
+import { GlobalTooltip } from './components/GlobalTooltip';
 import {
   IconClose,
   IconEngine,
@@ -105,6 +107,7 @@ function useColorScheme() {
     const systemMode: ColorSchemeMode = systemDark ? 'dark' : 'light';
     const target: ColorSchemeMode = effective === 'dark' ? 'light' : 'dark';
     const nextStored: ColorSchemeMode | null = target === systemMode ? null : target;
+    document.documentElement.classList.add('theme-switching');
     try {
       if (nextStored === null) {
         window.localStorage.removeItem(COLOR_SCHEME_STORAGE_KEY);
@@ -116,6 +119,12 @@ function useColorScheme() {
     }
     setStored(nextStored);
     applyColorSchemeMeta(nextStored);
+    void document.body.offsetHeight;
+    window.requestAnimationFrame(() =>
+      window.requestAnimationFrame(() => {
+        document.documentElement.classList.remove('theme-switching');
+      }),
+    );
   }, [effective, systemDark]);
 
   return { effective, toggle };
@@ -162,6 +171,7 @@ export function App() {
   const [updateModalAuto, setUpdateModalAuto] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [whatsNewAuto, setWhatsNewAuto] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
 
   const whatsNewAutoHandledRef = useRef(false);
   const updateAutoPromptedRef = useRef<string | null>(null);
@@ -438,12 +448,78 @@ export function App() {
       type="button"
       className="theme-toggle"
       aria-label={colorScheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-      title={colorScheme === 'dark' ? 'Switch to Rim Day (light)' : 'Switch to Rim Night (dark)'}
+      data-tooltip={colorScheme === 'dark' ? 'Switch to Rim Day (light)' : 'Switch to Rim Night (dark)'}
       onClick={toggleColorScheme}
     >
       {colorScheme === 'dark' ? <IconSun size={13} /> : <IconMoon size={13} />}
       <span>{colorScheme === 'dark' ? 'Light' : 'Dark'}</span>
     </button>
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const commandActions = useMemo<CommandAction[]>(
+    () => [
+      {
+        id: 'go-stream',
+        label: 'Live cross-agent stream',
+        hint: 'G S',
+        keywords: 'home activity sessions queue',
+        run: () => setTab('stream'),
+      },
+      {
+        id: 'go-graph',
+        label: 'Knowledge graph map',
+        hint: 'G K',
+        keywords: 'memories network canvas bubbles anchors',
+        run: () => setTab('memories', false, { view: 'graph' }),
+      },
+      {
+        id: 'go-memories',
+        label: 'Memories grouped list',
+        hint: 'G M',
+        keywords: 'search filter recall',
+        run: () => setTab('memories'),
+      },
+      {
+        id: 'go-connections',
+        label: 'AI client connections',
+        hint: 'G C',
+        keywords: 'mcp hooks claude codex antigravity opencode',
+        run: () => setTab('connections'),
+      },
+      {
+        id: 'go-engine',
+        label: 'Engine & budget settings',
+        hint: 'G E',
+        keywords: 'usage ledger cost limits backup sync daemon',
+        run: () => setTab('engine'),
+      },
+      {
+        id: 'toggle-theme',
+        label: colorScheme === 'dark' ? 'Switch to Rim Day (light)' : 'Switch to Rim Night (dark)',
+        hint: 'T',
+        keywords: 'theme dark light appearance',
+        run: toggleColorScheme,
+      },
+      {
+        id: 'refresh-daemon',
+        label: 'Refresh live daemon data',
+        hint: 'R',
+        keywords: 'reload sync summary',
+        run: () => void refresh(),
+      },
+    ],
+    [colorScheme, refresh, setTab, toggleColorScheme],
   );
 
   if (daemonStopped) {
@@ -605,6 +681,19 @@ export function App() {
           </nav>
 
           <div className="topbar-meta">
+            <button
+              type="button"
+              className="cmd-trigger"
+              aria-label="Open command palette"
+              data-tooltip="Command palette (⌘K)"
+              onClick={() => setCmdOpen(true)}
+            >
+              <span>Jump…</span>
+              <span className="kbd" aria-hidden="true">
+                ⌘K
+              </span>
+            </button>
+            <span className="topbar-sep" aria-hidden="true" />
             {showUpdatePill && updateStatus?.latest_release ? (
               <>
                 <span className="topbar-update-pill">
@@ -754,6 +843,14 @@ export function App() {
           setUpdateStatus(next);
         }}
       />
+
+      <CommandPalette
+        open={cmdOpen}
+        onClose={() => setCmdOpen(false)}
+        actions={commandActions}
+      />
+
+      <GlobalTooltip />
     </div>
   );
 }
