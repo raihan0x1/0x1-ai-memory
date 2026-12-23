@@ -427,6 +427,91 @@ fn all_connectors_enforce_cache_safe_recall_and_opencode_forwards_usage() {
         if (endPost?.ox1_usage_turns && endPost.ox1_usage_turns.length > 0) {{
           throw new Error("duplicate usage re-sent on SessionEnd: " + JSON.stringify(endPost));
         }}
+
+        // 5. OpenCode 2.x setup(ctx) dual-shape verification: per-session cwd, cache-safe recall,
+        //    tool execute.after result.output, and step.ended usage capture.
+        if (typeof mod.default.setup !== "function") {{
+          throw new Error("missing OpenCode 2.x setup(ctx) export");
+        }}
+        posted.length = 0;
+        const v2SessionHooks = new Map();
+        const v2ToolHooks = new Map();
+        const v2Events = [
+          {{ type: "session.created", data: {{ sessionID: "s2", location: {{ directory: "/tmp/repo-v2" }} }} }},
+          {{ type: "session.step.started", data: {{ sessionID: "s2", assistantMessageID: "a2", model: {{ providerID: "anthropic", id: "claude-sonnet-4-6" }} }} }},
+          {{ type: "session.step.ended", data: {{ sessionID: "s2", assistantMessageID: "a2", cost: 0.009, tokens: {{ input: 150, output: 90, reasoning: 10, cache: {{ read: 5000, write: 250 }} }} }} }},
+          {{ type: "session.text.ended", data: {{ sessionID: "s2", text: "Fixed connection pool." }} }},
+          {{ type: "session.execution.succeeded", data: {{ sessionID: "s2" }} }},
+          {{ type: "session.deleted", data: {{ sessionID: "s2" }} }},
+        ];
+        const v2Disposed = [];
+        let markEventsDone;
+        const eventsDone = new Promise((resolve) => {{ markEventsDone = resolve; }});
+        const disposeV2 = await mod.default.setup({{
+          session: {{
+            hook: async (name, fn) => {{
+              v2SessionHooks.set(name, fn);
+              return {{ dispose: () => v2Disposed.push("session:" + name) }};
+            }},
+            get: async () => ({{ location: {{ directory: "/tmp/repo-v2" }} }}),
+          }},
+          tool: {{
+            hook: async (name, fn) => {{
+              v2ToolHooks.set(name, fn);
+              return {{ dispose: () => v2Disposed.push("tool:" + name) }};
+            }},
+          }},
+          event: {{
+            subscribe: () => ({{
+              async *[Symbol.asyncIterator]() {{
+                for (const ev of v2Events) yield ev;
+                markEventsDone();
+              }},
+            }}),
+          }},
+        }});
+
+        await v2SessionHooks.get("prompt")({{ sessionID: "s2", prompt: {{ text: "check pool timeout" }} }});
+        const v2CtxEvent = {{
+          sessionID: "s2",
+          system: [{{ type: "text", text: "BASE_SYSTEM" }}],
+          messages: [{{ role: "user", content: [{{ type: "text", text: "check pool timeout" }}] }}],
+        }};
+        await v2SessionHooks.get("context")(v2CtxEvent);
+        if (v2CtxEvent.system.length !== 2 || v2CtxEvent.system[1].text !== "BRIEFING_V1") {{
+          throw new Error("unexpected v2 system briefing: " + JSON.stringify(v2CtxEvent.system));
+        }}
+        const userParts = v2CtxEvent.messages[0].content;
+        if (userParts.length !== 2 || userParts[1].text !== "RECALL_TURN_1") {{
+          throw new Error("expected v2 recall on user message, not system: " + JSON.stringify(v2CtxEvent));
+        }}
+
+        await v2ToolHooks.get("execute.after")({{
+          sessionID: "s2",
+          tool: "bash",
+          input: {{ command: "git status" }},
+          status: "completed",
+          result: {{ output: "clean tree" }},
+        }});
+        await eventsDone;
+        await new Promise((r) => setTimeout(r, 10));
+        await disposeV2();
+
+        const v2ToolPost = posted.find((p) => p.hook_event_name === "PostToolUse" && p.sessionID === "s2");
+        if (!v2ToolPost || v2ToolPost.tool_output !== "clean tree" || v2ToolPost.cwd !== "/tmp/repo-v2") {{
+          throw new Error("unexpected v2 PostToolUse: " + JSON.stringify(v2ToolPost));
+        }}
+        const v2Stop = posted.find((p) => p.hook_event_name === "Stop" && p.sessionID === "s2");
+        if (!v2Stop || v2Stop.cwd !== "/tmp/repo-v2" || v2Stop.last_assistant_message !== "Fixed connection pool." || v2Stop.ox1_usage_turns?.[0]?.output_tokens !== 90 || v2Stop.ox1_usage_turns?.[0]?.model !== "claude-sonnet-4-6") {{
+          throw new Error("unexpected v2 Stop: " + JSON.stringify(v2Stop));
+        }}
+        const v2End = posted.find((p) => p.hook_event_name === "SessionEnd" && p.sessionID === "s2");
+        if (!v2End || (v2End.ox1_usage_turns && v2End.ox1_usage_turns.length > 0)) {{
+          throw new Error("unexpected v2 SessionEnd: " + JSON.stringify(v2End));
+        }}
+        if (v2Disposed.length !== 4) {{
+          throw new Error("expected 4 v2 hook disposals, got: " + JSON.stringify(v2Disposed));
+        }}
         "#,
         path = plugin_path.to_string_lossy()
     );

@@ -176,6 +176,7 @@ impl ClientAdapter for OpenCodeAdapter {
 pub(super) fn opencode_plugin_script(port: u16) -> String {
     format!(
         r#"// Managed by 0x1-memory (port: {port}). Re-run `0x1-memory setup --client opencode` to update.
+// Dual-shape OpenCode 2.x (`setup`) + 1.x (`server`) plugin.
 const HOOK_URL = "http://127.0.0.1:{port}/v1/hooks/opencode";
 const SKIP_TOOLS = new Set(["read", "glob", "grep", "list", "todoread", "question"]);
 
@@ -238,22 +239,44 @@ function shouldSkipTool(name) {{
   );
 }}
 
-const ox1MemoryPlugin = async (ctx) => {{
-  const cwd = ctx?.directory || ctx?.worktree || process.cwd();
+function createCore(ctx) {{
+  const defaultCwd = ctx?.directory || ctx?.worktree || process.cwd();
   const worktree = ctx?.worktree || undefined;
   const host = detectHost();
   const sessionState = new Map();
   const messageRoles = new Map();
   const lastAssistant = new Map();
+  const stepModels = new Map();
   let partSeq = 0;
 
   const getState = (sid) => {{
     let st = sessionState.get(sid);
     if (!st) {{
-      st = {{ pendingUsage: new Map(), flushedUsage: new Set() }};
+      st = {{ pendingUsage: new Map(), flushedUsage: new Set(), pendingRecall: "", cwd: undefined }};
       setBounded(sessionState, sid, st, 64);
     }}
     return st;
+  }};
+
+  const resolveCwd = async (sid) => {{
+    if (!sid) return defaultCwd;
+    const st = getState(sid);
+    if (st.cwd) return st.cwd;
+    if (!st.cwdPromise && typeof ctx?.session?.get === "function") {{
+      st.cwdPromise = Promise.resolve()
+        .then(() => ctx.session.get({{ sessionID: sid }}))
+        .then((res) => {{
+          const dir = res?.location?.directory || res?.directory || res?.data?.location?.directory || res?.data?.directory;
+          if (typeof dir === "string" && dir.trim()) {{
+            st.cwd = dir.trim();
+            return st.cwd;
+          }}
+          return defaultCwd;
+        }})
+        .catch(() => defaultCwd);
+    }}
+    if (st.cwdPromise) return st.cwdPromise;
+    return defaultCwd;
   }};
 
   const recordAssistantUsage = (info) => {{
@@ -300,11 +323,11 @@ const ox1MemoryPlugin = async (ctx) => {{
     return out;
   }};
 
-  const basePayload = (eventName, sessionID, extra = {{}}) => {{
+  const basePayload = (eventName, sessionID, extra = {{}}, cwdOverride = undefined) => {{
     const body = {{
       hook_event_name: eventName,
       sessionID,
-      cwd,
+      cwd: cwdOverride || getState(sessionID).cwd || defaultCwd,
       ...extra,
     }};
     if (worktree) body.worktree = worktree;
@@ -317,24 +340,72 @@ const ox1MemoryPlugin = async (ctx) => {{
     const st = getState(sessionID);
     if (st.briefing !== undefined) return st.briefing;
     if (!st.briefingPromise) {{
-      st.briefingPromise = postHook(basePayload("SessionStart", sessionID)).then((data) => {{
-        const ctxText = typeof data?.additionalContext === "string" ? data.additionalContext.trim() : "";
-        st.briefing = ctxText;
-        return ctxText;
-      }});
+      st.briefingPromise = resolveCwd(sessionID)
+        .then((cwd) => postHook(basePayload("SessionStart", sessionID, {{}}, cwd)))
+        .then((data) => {{
+          const ctxText = typeof data?.additionalContext === "string" ? data.additionalContext.trim() : "";
+          st.briefing = ctxText;
+          return ctxText;
+        }});
     }}
     return st.briefingPromise;
   }};
+
+  const handleStop = async (sid) => {{
+    if (!sid) return;
+    const st = getState(sid);
+    if (st.idleSentForTurn) return;
+    st.idleSentForTurn = true;
+    const text = lastAssistant.get(sid);
+    if (text) lastAssistant.delete(sid);
+    const usageTurns = drainUsageTurns(st);
+    const extra = {{}};
+    if (text) extra.last_assistant_message = text;
+    if (usageTurns.length > 0) extra.ox1_usage_turns = usageTurns;
+    const cwd = await resolveCwd(sid);
+    await postHook(basePayload("Stop", sid, extra, cwd));
+  }};
+
+  const handleSessionEnd = async (sid) => {{
+    if (!sid) return;
+    const st = sessionState.get(sid);
+    const usageTurns = drainUsageTurns(st);
+    const extra = usageTurns.length > 0 ? {{ ox1_usage_turns: usageTurns }} : {{}};
+    const cwd = st?.cwd || defaultCwd;
+    await postHook(basePayload("SessionEnd", sid, extra, cwd));
+    sessionState.delete(sid);
+    lastAssistant.delete(sid);
+  }};
+
+  const nextPartId = () => `prt_ox1_${{Date.now().toString(36)}}_${{++partSeq}}`;
+
+  return {{
+    getState,
+    resolveCwd,
+    messageRoles,
+    lastAssistant,
+    stepModels,
+    recordAssistantUsage,
+    basePayload,
+    ensureSessionStart,
+    handleStop,
+    handleSessionEnd,
+    nextPartId,
+  }};
+}}
+
+const ox1MemoryPlugin = async (ctx) => {{
+  const core = createCore(ctx);
 
   return {{
     "chat.message": async (input, output) => {{
       const sid = input?.sessionID;
       if (!sid) return;
-      const st = getState(sid);
+      const st = core.getState(sid);
       st.idleSentForTurn = false;
       const prompt = extractTextParts(output?.parts);
       if (!prompt) return;
-      const data = await postHook(basePayload("UserPromptSubmit", sid, {{ prompt }}));
+      const data = await postHook(core.basePayload("UserPromptSubmit", sid, {{ prompt }}));
       const recall =
         typeof data?.additionalContext === "string" && data.additionalContext.trim()
           ? data.additionalContext.trim()
@@ -345,7 +416,7 @@ const ox1MemoryPlugin = async (ctx) => {{
         const messageID =
           output?.message?.id || input?.messageID || output.parts[0]?.messageID || "";
         output.parts.push({{
-          id: `prt_ox1_${{Date.now().toString(36)}}_${{++partSeq}}`,
+          id: core.nextPartId(),
           sessionID: sid,
           messageID,
           type: "text",
@@ -358,18 +429,18 @@ const ox1MemoryPlugin = async (ctx) => {{
     "experimental.chat.system.transform": async (input, output) => {{
       const sid = input?.sessionID;
       if (!sid || !Array.isArray(output?.system)) return;
-      const briefing = await ensureSessionStart(sid);
+      const briefing = await core.ensureSessionStart(sid);
       if (briefing) output.system.push(briefing);
     }},
 
     "tool.execute.after": async (input, output) => {{
       const sid = input?.sessionID;
       if (!sid || shouldSkipTool(input?.tool)) return;
-      const st = getState(sid);
+      const st = core.getState(sid);
       st.idleSentForTurn = false;
       const err = output?.metadata?.error ?? null;
       await postHook(
-        basePayload("PostToolUse", sid, {{
+        core.basePayload("PostToolUse", sid, {{
           tool_name: input.tool,
           tool_input: input.args ?? null,
           tool_output: typeof output?.output === "string" ? output.output : output?.output ?? null,
@@ -381,7 +452,7 @@ const ox1MemoryPlugin = async (ctx) => {{
     "experimental.session.compacting": async (input, output) => {{
       const sid = input?.sessionID;
       if (!sid) return;
-      const data = await postHook(basePayload("PreCompact", sid));
+      const data = await postHook(core.basePayload("PreCompact", sid));
       if (Array.isArray(output?.context) && typeof data?.additionalContext === "string" && data.additionalContext.trim()) {{
         output.context.push(data.additionalContext.trim());
       }}
@@ -391,8 +462,8 @@ const ox1MemoryPlugin = async (ctx) => {{
       if (!event?.type) return;
       if (event.type === "message.updated") {{
         const info = event.properties?.info;
-        setBounded(messageRoles, info?.id, info?.role, 128);
-        recordAssistantUsage(info);
+        setBounded(core.messageRoles, info?.id, info?.role, 128);
+        core.recordAssistantUsage(info);
         return;
       }}
       if (event.type === "message.part.updated") {{
@@ -404,20 +475,20 @@ const ox1MemoryPlugin = async (ctx) => {{
           !part.synthetic &&
           typeof part.text === "string" &&
           part.text.trim() &&
-          messageRoles.get(part.messageID) === "assistant"
+          core.messageRoles.get(part.messageID) === "assistant"
         ) {{
-          setBounded(lastAssistant, sid, part.text, 64);
+          setBounded(core.lastAssistant, sid, part.text, 64);
         }}
         return;
       }}
       if (event.type === "session.created") {{
         const sid = event.properties?.info?.id ?? event.properties?.sessionID;
-        if (sid) await ensureSessionStart(sid);
+        if (sid) await core.ensureSessionStart(sid);
         return;
       }}
       if (event.type === "session.status" && event.properties?.status?.type === "busy") {{
         const sid = event.properties?.sessionID;
-        if (sid) getState(sid).idleSentForTurn = false;
+        if (sid) core.getState(sid).idleSentForTurn = false;
         return;
       }}
       if (
@@ -426,37 +497,196 @@ const ox1MemoryPlugin = async (ctx) => {{
         event.type === "session.error"
       ) {{
         const sid = event.properties?.sessionID ?? event.properties?.info?.sessionID;
-        if (!sid) return;
-        const st = getState(sid);
-        if (st.idleSentForTurn) return;
-        st.idleSentForTurn = true;
-        const text = lastAssistant.get(sid);
-        if (text) lastAssistant.delete(sid);
-        const usageTurns = drainUsageTurns(st);
-        const extra = {{}};
-        if (text) extra.last_assistant_message = text;
-        if (usageTurns.length > 0) extra.ox1_usage_turns = usageTurns;
-        await postHook(basePayload("Stop", sid, extra));
+        await core.handleStop(sid);
         return;
       }}
       if (event.type === "session.deleted") {{
         const sid = event.properties?.info?.id ?? event.properties?.sessionID;
-        if (!sid) return;
-        const st = sessionState.get(sid);
-        const usageTurns = drainUsageTurns(st);
-        const extra = usageTurns.length > 0 ? {{ ox1_usage_turns: usageTurns }} : {{}};
-        await postHook(basePayload("SessionEnd", sid, extra));
-        sessionState.delete(sid);
-        lastAssistant.delete(sid);
+        await core.handleSessionEnd(sid);
       }}
     }},
   }};
 }};
 
+// OpenCode 2.x server plugin entrypoint (`id` + `setup`).
+async function setupOpenCode2(ctx) {{
+  const core = createCore(ctx);
+  const regs = [];
+  const controller = new AbortController();
+
+  const register = async (promise) => {{
+    try {{
+      const reg = await promise;
+      if (reg) regs.push(reg);
+    }} catch {{
+      // Optional hook domains may be absent in TUI or lightweight probe contexts.
+    }}
+  }};
+
+  if (typeof ctx?.session?.hook === "function") {{
+    await register(
+      ctx.session.hook("context", async (event) => {{
+        const sid = event?.sessionID || event?.session?.id;
+        if (!sid) return;
+        const briefing = await core.ensureSessionStart(sid);
+        if (briefing && Array.isArray(event?.system)) {{
+          event.system.push({{ type: "text", text: briefing }});
+        }}
+        // Keep event.system immutable across turns for prompt-cache stability:
+        // attach per-turn recall to the latest user message in event.messages.
+        const st = core.getState(sid);
+        if (st.pendingRecall) {{
+          const recall = st.pendingRecall;
+          st.pendingRecall = "";
+          if (Array.isArray(event?.messages)) {{
+            for (let i = event.messages.length - 1; i >= 0; i--) {{
+              const msg = event.messages[i];
+              if (msg && msg.role === "user") {{
+                if (Array.isArray(msg.content)) {{
+                  msg.content.push({{ type: "text", text: recall }});
+                }} else if (typeof msg.content === "string") {{
+                  msg.content = `${{msg.content}}\n\n${{recall}}`;
+                }}
+                break;
+              }}
+            }}
+          }}
+        }}
+      }})
+    );
+
+    await register(
+      ctx.session.hook("compaction", async (event) => {{
+        const sid = event?.sessionID || event?.session?.id;
+        if (!sid) return;
+        const cwd = await core.resolveCwd(sid);
+        const data = await postHook(core.basePayload("PreCompact", sid, {{}}, cwd));
+        const extra = typeof data?.additionalContext === "string" ? data.additionalContext.trim() : "";
+        if (extra && Array.isArray(event?.system)) {{
+          event.system.push({{ type: "text", text: extra }});
+        }}
+      }})
+    );
+
+    await register(
+      ctx.session.hook("prompt", async (event) => {{
+        const sid = event?.sessionID || event?.session?.id;
+        if (!sid) return;
+        const st = core.getState(sid);
+        st.idleSentForTurn = false;
+        const prompt =
+          (typeof event?.prompt?.text === "string" && event.prompt.text.trim()) ||
+          (typeof event?.text === "string" && event.text.trim()) ||
+          extractTextParts(event?.parts) ||
+          "";
+        if (!prompt) return;
+        const cwd = await core.resolveCwd(sid);
+        const data = await postHook(core.basePayload("UserPromptSubmit", sid, {{ prompt }}, cwd));
+        const recall = typeof data?.additionalContext === "string" ? data.additionalContext.trim() : "";
+        if (recall) st.pendingRecall = recall;
+      }})
+    );
+  }}
+
+  if (typeof ctx?.tool?.hook === "function") {{
+    await register(
+      ctx.tool.hook("execute.after", async (event) => {{
+        const sid = event?.sessionID;
+        const toolName = event?.tool;
+        if (!sid || shouldSkipTool(toolName)) return;
+        const st = core.getState(sid);
+        st.idleSentForTurn = false;
+        const rawOut = event?.result?.output ?? event?.result?.content ?? event?.output ?? null;
+        const err =
+          event?.status === "error"
+            ? (event?.error?.message ?? event?.error ?? "tool error")
+            : (event?.error ?? event?.result?.metadata?.error ?? event?.metadata?.error ?? null);
+        const cwd = await core.resolveCwd(sid);
+        await postHook(
+          core.basePayload(
+            "PostToolUse",
+            sid,
+            {{
+              tool_name: toolName,
+              tool_input: event?.input ?? event?.args ?? null,
+              tool_output: typeof rawOut === "string" ? rawOut : rawOut ?? null,
+              error: err,
+            }},
+            cwd
+          )
+        );
+      }})
+    );
+  }}
+
+  let consuming = Promise.resolve();
+  if (typeof ctx?.event?.subscribe === "function") {{
+    consuming = (async () => {{
+      for await (const input of ctx.event.subscribe({{ signal: controller.signal }})) {{
+        if (controller.signal.aborted) break;
+        const type = input?.type;
+        const data = input?.data || {{}};
+        const sid = data.sessionID || data.info?.id || data.info?.sessionID;
+        if (type === "session.created") {{
+          if (sid) {{
+            if (typeof data.location?.directory === "string" && data.location.directory.trim()) {{
+              core.getState(sid).cwd = data.location.directory.trim();
+            }}
+            await core.ensureSessionStart(sid);
+          }}
+        }} else if (type === "session.execution.started") {{
+          if (sid) core.getState(sid).idleSentForTurn = false;
+        }} else if (type === "session.step.started") {{
+          const mid = data.assistantMessageID;
+          const modelId = data.model?.id || data.model?.modelID || (typeof data.model === "string" ? data.model : "");
+          if (mid && modelId) setBounded(core.stepModels, mid, modelId, 128);
+        }} else if (type === "session.step.ended" || type === "session.step.failed") {{
+          if (sid && data.assistantMessageID && data.tokens) {{
+            core.recordAssistantUsage({{
+              id: data.assistantMessageID,
+              role: "assistant",
+              sessionID: sid,
+              tokens: data.tokens,
+              cost: data.cost,
+              modelID: core.stepModels.get(data.assistantMessageID),
+            }});
+          }}
+        }} else if (type === "session.text.ended" && sid && typeof data.text === "string" && data.text.trim()) {{
+          setBounded(core.lastAssistant, sid, data.text, 64);
+        }} else if (type === "message.updated" && data.info) {{
+          setBounded(core.messageRoles, data.info.id, data.info.role, 128);
+          core.recordAssistantUsage(data.info);
+        }} else if (
+          type === "session.execution.succeeded" ||
+          type === "session.execution.failed" ||
+          type === "session.execution.interrupted" ||
+          type === "session.idle" ||
+          type === "session.error"
+        ) {{
+          await core.handleStop(sid);
+        }} else if (type === "session.deleted") {{
+          await core.handleSessionEnd(sid);
+        }}
+      }}
+    }})().catch(() => {{}});
+  }}
+
+  return async () => {{
+    controller.abort();
+    for (const reg of regs) {{
+      try {{
+        await reg?.dispose?.();
+      }} catch {{}}
+    }}
+    await consuming;
+  }};
+}}
+
 export default process.env.ORCA_OPENCODE_PLUGIN_API === "v1"
   ? ox1MemoryPlugin
   : {{
       id: "0x1-memory",
+      setup: setupOpenCode2,
       server: ox1MemoryPlugin,
     }};
 "#
