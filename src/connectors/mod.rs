@@ -2,6 +2,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod config_io;
+mod hook_entries;
 mod opencode;
 
 #[cfg(test)]

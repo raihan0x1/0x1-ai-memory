@@ -1,7 +1,8 @@
 use super::config_io::{
-    ensure_object, evaluate_port_status, extract_hook_port, extract_url_port, port_mismatch_note,
-    read_json, read_json_or_empty, write_json,
+    ensure_object, evaluate_port_status, extract_url_port, port_mismatch_note, read_json,
+    read_json_or_empty, write_json,
 };
+use super::hook_entries::{own_hook_status, strip_own_hooks};
 use super::{ClientAdapter, ConnectionPreview, ConnectorManager};
 use crate::config::write_atomic_file;
 use crate::db::ClientHeartbeatMap;
@@ -36,9 +37,8 @@ impl ClientAdapter for CodexAdapter {
             })
             .as_deref()
             .and_then(extract_url_port);
-        let hooks_raw = std::fs::read_to_string(&hooks_json).unwrap_or_default();
-        let hooks_ok = hooks_raw.contains("hook codex");
-        let hook_port = extract_hook_port(&hooks_raw, "hook codex");
+        let hooks = read_json(&hooks_json).unwrap_or_default();
+        let (hooks_ok, hook_port) = own_hook_status(&hooks, "codex", &ctx.bin_str());
 
         let present = mcp_ok && hooks_ok;
         let port_status = evaluate_port_status(ctx.port, mcp_port, hook_port);
@@ -193,9 +193,7 @@ impl ClientAdapter for CodexAdapter {
                 *entry = json!([]);
             }
             let arr = entry.as_array_mut().unwrap();
-            arr.retain(|item| {
-                !item.to_string().contains("0x1-memory") && !item.to_string().contains("hook codex")
-            });
+            strip_own_hooks(arr, "codex", &bin);
             let mut group = json!({
                 "hooks": [{
                     "type": "command",
@@ -232,10 +230,7 @@ impl ClientAdapter for CodexAdapter {
                 if let Some(hooks) = hj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
                     for (_k, v) in hooks.iter_mut() {
                         if let Some(arr) = v.as_array_mut() {
-                            arr.retain(|item| {
-                                !item.to_string().contains("0x1-memory")
-                                    && !item.to_string().contains("hook codex")
-                            });
+                            strip_own_hooks(arr, "codex", &ctx.bin_str());
                         }
                     }
                 }

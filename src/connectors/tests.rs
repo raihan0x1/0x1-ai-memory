@@ -529,3 +529,73 @@ fn all_connectors_enforce_cache_safe_recall_and_opencode_forwards_usage() {
         );
     }
 }
+
+#[test]
+fn connect_and_disconnect_keep_hooks_owned_by_other_tools() {
+    for (cid, client, rel) in [
+        ("claude-code", "claude", ".claude/settings.json"),
+        ("codex", "codex", ".codex/hooks.json"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let path = home.join(rel);
+
+        let own = format!("\"/old/path/0x1-memory\" hook {client} Stop --port 41777");
+        let user_hooks = json!({
+            // Same `hook <client>` subcommand, different tool (this is RTK's real command).
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [
+                { "type": "command", "command": format!("rtk hook {client}") }
+            ]}],
+            // Mentions our name in a path or argument, and carries an unrelated --port.
+            "PostToolUse": [{ "matcher": "Edit", "hooks": [
+                { "type": "command", "command": "/src/0x1-memory/scripts/lint.sh" },
+                { "type": "command", "command": format!("relay hook {client} --port 9999") }
+            ]}],
+            "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }]
+        });
+        let mut initial = user_hooks.clone();
+        // Our stale entry shares a matcher group with the user's hook.
+        initial["Stop"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({ "type": "command", "command": own }));
+        std::fs::write(&path, json!({ "hooks": initial }).to_string()).unwrap();
+
+        let db = MemoryDb::open_in_memory().unwrap();
+        let mgr = ConnectorManager::new(
+            home.clone(),
+            tmp.path().join("backups"),
+            PathBuf::from("/usr/local/bin/0x1-memory"),
+            10101,
+        );
+        let read_hooks = || -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()["hooks"]
+                .take()
+        };
+
+        let connected = mgr.connect(cid, &db).unwrap();
+        assert!(connected.connected, "{cid}: {}", connected.status_note);
+        assert_eq!(connected.configured_port, Some(10101));
+        let after_connect = read_hooks();
+        for (event, groups) in user_hooks.as_object().unwrap() {
+            assert_eq!(
+                after_connect[event][0], groups[0],
+                "{cid} connect changed the user's {event} group"
+            );
+        }
+        assert!(!after_connect.to_string().contains("41777"));
+
+        let disconnected = mgr.disconnect(cid, &db).unwrap();
+        assert!(!disconnected.connected);
+        assert_eq!(disconnected.configured_port, None);
+        let mut after_disconnect = read_hooks();
+        after_disconnect
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, groups| groups != &json!([]));
+        assert_eq!(after_disconnect, user_hooks, "{cid} disconnect");
+    }
+}

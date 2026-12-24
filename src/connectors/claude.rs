@@ -1,7 +1,8 @@
 use super::config_io::{
-    ensure_object, evaluate_port_status, extract_hook_port, extract_url_port, port_mismatch_note,
-    read_json, read_json_or_empty, write_json,
+    ensure_object, evaluate_port_status, extract_url_port, port_mismatch_note, read_json,
+    read_json_or_empty, write_json,
 };
+use super::hook_entries::{own_hook_status, strip_own_hooks};
 use super::{ClientAdapter, ConnectionPreview, ConnectorManager};
 use crate::db::ClientHeartbeatMap;
 use crate::models::ClientConnection;
@@ -28,9 +29,8 @@ impl ClientAdapter for ClaudeAdapter {
             .as_ref()
             .and_then(|v| v.get("url")?.as_str())
             .and_then(extract_url_port);
-        let settings_raw = std::fs::read_to_string(&settings_json).unwrap_or_default();
-        let hooks_ok = settings_raw.contains("hook claude");
-        let hook_port = extract_hook_port(&settings_raw, "hook claude");
+        let settings = read_json(&settings_json).unwrap_or_default();
+        let (hooks_ok, hook_port) = own_hook_status(&settings, "claude", &ctx.bin_str());
 
         let present = mcp_ok && hooks_ok;
         let port_status = evaluate_port_status(ctx.port, mcp_port, hook_port);
@@ -144,10 +144,7 @@ impl ClientAdapter for ClaudeAdapter {
             }
             let arr = entry.as_array_mut().unwrap();
             // Idempotent: strip any existing 0x1-memory entries first
-            arr.retain(|item| {
-                !item.to_string().contains("0x1-memory")
-                    && !item.to_string().contains("hook claude")
-            });
+            strip_own_hooks(arr, "claude", &bin);
             let cmd = format!("\"{bin}\" hook claude {ev} --port {}", ctx.port);
             let mut group = json!({
                 "hooks": [{
@@ -183,10 +180,7 @@ impl ClientAdapter for ClaudeAdapter {
                 if let Some(hooks) = sj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
                     for (_k, v) in hooks.iter_mut() {
                         if let Some(arr) = v.as_array_mut() {
-                            arr.retain(|item| {
-                                !item.to_string().contains("0x1-memory")
-                                    && !item.to_string().contains("hook claude")
-                            });
+                            strip_own_hooks(arr, "claude", &ctx.bin_str());
                         }
                     }
                 }
