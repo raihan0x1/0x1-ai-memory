@@ -244,8 +244,8 @@ fn upsert_project_reuses_existing_id_when_remote_url_changes() {
     let p1 = db
         .upsert_project(&ProjectIdentity {
             id: "proj_old_remote".into(),
-            name: "nahiarhdlog".into(),
-            remote_url: Some("github.com/nahiarhd/nahiarhdlog".into()),
+            name: "legacy-log".into(),
+            remote_url: Some("github.com/example/legacy-log".into()),
             root_path: "/tmp/0x1log".into(),
             branch: Some("main".into()),
         })
