@@ -10,17 +10,6 @@ Single Rust binary (`0x1-memory`) with an embedded React/Vite Web UI (`ui/dist/`
   - Changing daemon lifecycle, Auto-Start, or self-update → read `docs/adr/0004-service-manager-supervision-and-restart-handoff.md`.
   - Changing schema, distillation, budget caps, or privacy → read `docs/ARCHITECTURE.md` (and `docs/adr/0003-raw-events-as-event-log.md` + `docs/adr/0005-passive-client-usage-and-cache-safe-recall.md` for `raw_events` and Client telemetry).
   - Reviewing diffs or PRs → read `CODING_STANDARDS.md`.
+  - Editing the embedded console UI (`ui/`) → read `DESIGN.md` (anchor for `recast`).
+  - Domain vocabulary & GitHub Issues workflow → read `GLOSSARY.md` and `docs/agents/tracker.md`.
 
-## Agent skills
-
-### Issue tracker
-
-GitHub Issues on `raihan0x1/0x1-ai-memory` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
