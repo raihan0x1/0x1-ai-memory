@@ -38,7 +38,7 @@
       }
     }
     ```
-  - Output `opencode debug config` mengonfirmasi OpenCode `1.19.6` secara otomatis mengisi `plugin` dari direktori `~/.config/opencode/plugins/` (`"plugin": ["file:///Users/nahiarhd/.config/opencode/plugins/orca-opencode-status.js"]`).
+  - Output `opencode debug config` mengonfirmasi OpenCode `1.19.6` secara otomatis mengisi `plugin` dari direktori `~/.config/opencode/plugins/` (`"plugin": ["file:///Users/<user>/.config/opencode/plugins/orca-opencode-status.js"]`).
 
 - **Perbandingan Isi Database (`opencode.db` vs `memory.db`, 29 Nov 2026):**
 

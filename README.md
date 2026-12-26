@@ -1,17 +1,15 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/raihan0x1/0x1-ai-memory/main/docs/banner-dark.webp">
+  <img alt="raihan0x1/0x1-ai-memory — Local-first cross-agent AI memory" src="https://raw.githubusercontent.com/raihan0x1/0x1-ai-memory/main/docs/banner-light.webp">
+</picture>
+
 <p align="center">
-  <img src="https://raw.githubusercontent.com/raihan0x1/0x1-ai-memory/main/docs/logo.svg" width="64" alt="0x1-ai-memory">
-</p>
-<h1 align="center">0x1-ai-memory</h1>
-<p align="center">
-  <em>Shared, local-first memory for Claude Code, Codex, and Antigravity. One Rust binary, zero extra runtimes, zero subscription drain.</em>
-</p>
-<p align="center">
-  <a href="https://www.npmjs.com/package/0x1-ai-memory"><img src="https://img.shields.io/npm/v/0x1-ai-memory?style=flat-square&color=111111&label=npm" alt="npm version"></a>
-  <a href="https://github.com/raihan0x1/0x1-ai-memory/releases"><img src="https://img.shields.io/github/v/release/raihan0x1/0x1-ai-memory?style=flat-square&color=111111&label=release" alt="GitHub release"></a>
-  <a href="https://github.com/raihan0x1/0x1-ai-memory/actions/workflows/ci.yml"><img src="https://github.com/raihan0x1/0x1-ai-memory/actions/workflows/ci.yml/badge.svg?style=flat-square" alt="CI"></a>
+  <a href="https://www.npmjs.com/package/0x1-ai-memory"><img src="https://img.shields.io/npm/v/0x1-ai-memory?style=flat-square&color=121A2E&label=npm" alt="npm version"></a>
+  <a href="https://github.com/raihan0x1/0x1-ai-memory/releases"><img src="https://img.shields.io/github/v/release/raihan0x1/0x1-ai-memory?style=flat-square&color=121A2E&label=release" alt="GitHub release"></a>
+  <a href="https://github.com/raihan0x1/0x1-ai-memory/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/raihan0x1/0x1-ai-memory/ci.yml?branch=main&style=flat-square&label=CI&labelColor=121A2E" alt="CI"></a>
   <a href="https://sonarcloud.io/summary/new_code?id=raihan0x1_0x1-ai-memory"><img src="https://sonarcloud.io/api/project_badges/measure?project=raihan0x1_0x1-ai-memory&metric=alert_status" alt="Quality Gate Status"></a>
   <a href="https://m8ven.ai/mcp/raihan0x1/0x1-ai-memory?s=readme"><img src="https://m8ven.ai/badge/mcp/raihan0x1/0x1-ai-memory?variant=verified" alt="M8ven Verified"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-121A2E?style=flat-square" alt="MIT license"></a>
 </p>
 <p align="center">
   <img src="https://raw.githubusercontent.com/raihan0x1/0x1-ai-memory/main/docs/hero.png" width="880" alt="0x1-ai-memory Live Stream dashboard showing daily spend, cross-agent memories, sessions with Host attribution, and the Signal event tail">
