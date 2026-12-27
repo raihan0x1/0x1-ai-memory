@@ -3,7 +3,9 @@
 
 use axum::{Json, Router, routing::post};
 use chrono::{Duration, Utc};
-use ox1_memory::backup::{ExportOptions, ImportOptions, export_portable_bundle};
+use ox1_memory::backup::{
+    ExportOptions, ImportOptions, PortableBundle, export_portable_bundle, import_portable_bundle,
+};
 use ox1_memory::clock::Clock;
 use ox1_memory::config::Settings;
 use ox1_memory::db::{MemoryDb, Replacement, UsageRecord};
@@ -38,10 +40,15 @@ struct Provider {
     /// Which confirmation question the provider answers with "no": 1 or 2.
     objection: Option<u8>,
     prompts: Vec<String>,
+    /// Runs once, while the first call is being answered.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn answer(provider: &mut Provider, system: &str, user: &str) -> String {
     provider.prompts.push(user.to_string());
+    if let Some(change) = provider.meanwhile.take() {
+        change();
+    }
     if provider.broken {
         return "not json".into();
     }
@@ -351,15 +358,7 @@ async fn partly_replaced_memory_stays_active_and_shows_its_correction() {
 
     // A second machine receives it, and later its removal, although `updated_at` never changed.
     let other = MemoryDb::open(&env.tmp.path().join("other.db")).unwrap();
-    let sync = || {
-        let bundle = export_portable_bundle(&env.db, &ExportOptions::default()).unwrap();
-        let options = ImportOptions {
-            create_safety_backup: false,
-            ..Default::default()
-        };
-        ox1_memory::backup::import_portable_bundle(&other, env.tmp.path(), &bundle, &options)
-            .unwrap()
-    };
+    let sync = || import(&other, &env.tmp, &export(&env.db));
     sync();
     let copy = |id: &str| other.get_memories_by_ids(&[id.to_string()]).unwrap()[0].clone();
     assert_eq!(copy(&old).corrections, after.corrections);
@@ -377,6 +376,35 @@ async fn partly_replaced_memory_stays_active_and_shows_its_correction() {
     assert!(copy(&old).corrections.is_empty());
 }
 
+fn export(db: &MemoryDb) -> PortableBundle {
+    // Sync carries tombstones, unlike a plain export.
+    let options = ExportOptions {
+        include_tombstones: true,
+        ..Default::default()
+    };
+    export_portable_bundle(db, &options).unwrap()
+}
+
+fn import(db: &MemoryDb, tmp: &TempDir, bundle: &PortableBundle) {
+    let options = ImportOptions {
+        create_safety_backup: false,
+        ..Default::default()
+    };
+    import_portable_bundle(db, tmp.path(), bundle, &options).unwrap();
+}
+
+fn edit(db: &MemoryDb, id: &str, content: &str) {
+    let patch = UpdateMemoryInput {
+        content: Some(content.into()),
+        ..Default::default()
+    };
+    db.update_memory(id, patch).unwrap();
+}
+
+fn load(db: &MemoryDb, id: &str) -> Memory {
+    db.get_memories_by_ids(&[id.to_string()]).unwrap()[0].clone()
+}
+
 fn correct(db: &MemoryDb, new: &str, old: &str) -> Vec<Memory> {
     let part = Replacement {
         old_id: old.into(),
@@ -384,14 +412,15 @@ fn correct(db: &MemoryDb, new: &str, old: &str) -> Vec<Memory> {
         quote: "limit is 90k".into(),
         now: "Gone.".into(),
     };
-    db.apply_replacements(new, &[part], Utc::now()).unwrap()
+    db.apply_replacements(&load(db, new), &[part], Utc::now())
+        .unwrap()
 }
 
 #[tokio::test]
 async fn corrections_end_with_their_cause() {
     let env = Env::new().await;
     let old = save(&env.db, "proj_a", "active", "Old limit", OLD);
-    let second = save(&env.db, "proj_a", "active", "Newer", NEW);
+    let second = save(&env.db, "proj_a", "active", "Newer", OLD);
     let third = save(&env.db, "proj_a", "active", "Newest", NEW);
 
     // The newest correction of the same phrase wins.
@@ -406,7 +435,7 @@ async fn corrections_end_with_their_cause() {
     assert!(env.get(&old).corrections.is_empty());
 
     // Archiving it does too, but the archived memory keeps its own corrections.
-    let archived = save(&env.db, "proj_a", "active", "Wrong note", NEW);
+    let archived = save(&env.db, "proj_a", "active", "Wrong note", OLD);
     correct(&env.db, &archived, &old);
     assert_eq!(correct(&env.db, &archived, &second).len(), 1);
     let later = save(&env.db, "proj_a", "active", "Later note", NEW);
@@ -468,7 +497,7 @@ async fn two_memories_replacing_the_same_one_leave_one_valid_link() {
                     quote: "limit is 90k".into(),
                     now: "Gone.".into(),
                 };
-                db.apply_replacements(&new, &[full], Utc::now())
+                db.apply_replacements(&load(&db, &new), &[full], Utc::now())
                     .unwrap()
                     .len()
             })
@@ -552,4 +581,230 @@ fn existing_database_gains_corrections_without_losing_memories() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn text_that_becomes_private_during_a_sweep_is_not_sent() {
+    // The provider is local here, so a paused project stands in for "may not be sent".
+    let env = Env::new().await;
+    save(&env.db, "proj_a", "active", "Old limit", OLD);
+    env.settle().await;
+    save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    save(&env.db, "proj_b", "active", "Old B", "Secret plan of B");
+    save(&env.db, "proj_b", "active", "New B", "Secret change of B");
+    env.verdicts(vec![verdict("Old limit", "part", "project")]);
+    let db = env.db.clone();
+    env.provider.lock().unwrap().meanwhile = Some(Box::new(move || {
+        db.set_project_privacy("proj_b", "paused").unwrap();
+    }));
+    env.settle().await;
+    let prompts = env.provider.lock().unwrap().prompts.join("\n");
+    assert!(!prompts.contains("Secret change of B"), "{prompts}");
+
+    // The same holds between two calls of one check, and nothing is written afterwards.
+    let env = Env::new().await;
+    let old = save(&env.db, "proj_a", "active", "Old limit", OLD);
+    env.settle().await;
+    save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    env.verdicts(vec![verdict("Old limit", "all", "project")]);
+    let before = env.provider.lock().unwrap().prompts.len();
+    let db = env.db.clone();
+    env.provider.lock().unwrap().meanwhile = Some(Box::new(move || {
+        db.set_project_privacy("proj_a", "paused").unwrap();
+    }));
+    env.settle().await;
+    assert_eq!(env.provider.lock().unwrap().prompts.len(), before + 1);
+    assert_eq!(env.get(&old).status, "active");
+
+    // The check was only postponed.
+    env.db.set_project_privacy("proj_a", "full").unwrap();
+    env.settle().await;
+    assert_eq!(env.get(&old).status, "superseded");
+}
+
+#[tokio::test]
+async fn a_changed_provider_stops_the_check() {
+    let env = Env::new().await;
+    save(&env.db, "proj_a", "active", "Old limit", OLD);
+    save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    let mut other = env.settings.clone();
+    other.base_url = "http://127.0.0.1:9/v1".into();
+    env.db.save_settings(&other).unwrap();
+    env.settle().await;
+    assert!(env.provider.lock().unwrap().prompts.is_empty());
+}
+
+#[tokio::test]
+async fn a_private_source_is_not_quoted_elsewhere_when_applied() {
+    let env = Env::new().await;
+    let old = save(&env.db, "proj_a", "active", "Old limit", OLD);
+    let new = save(&env.db, "proj_b", "active", "Limit removed", NEW);
+    env.db.set_project_privacy("proj_b", "local_only").unwrap();
+    assert!(correct(&env.db, &new, &old).is_empty());
+}
+
+#[tokio::test]
+async fn a_repo_decision_leaves_global_memories_alone() {
+    for (about, status) in [("project", "active"), ("computer", "superseded")] {
+        let env = Env::new().await;
+        let global = env
+            .db
+            .create_memory(
+                NewMemoryInput {
+                    scope: Some("global".into()),
+                    project_id: None,
+                    session_id: None,
+                    source_client: Some("codex".into()),
+                    memory_type: "preference".into(),
+                    title: "Global limit".into(),
+                    summary: "Compact limit setting".into(),
+                    content: OLD.into(),
+                    files: None,
+                    tags: None,
+                    status: None,
+                    supersedes_id: None,
+                },
+                None,
+            )
+            .unwrap()
+            .id;
+        save(&env.db, "proj_a", "active", "Limit removed", NEW);
+        env.verdicts(vec![verdict("Global limit", "all", about)]);
+        env.settle().await;
+        assert_eq!(env.get(&global).status, status, "{about}");
+    }
+}
+
+#[tokio::test]
+async fn the_newest_fact_wins_whatever_order_checks_finish_in() {
+    let env = Env::new().await;
+    let old = save(&env.db, "proj_a", "active", "Old limit", OLD);
+    let first = save(&env.db, "proj_a", "active", "First", NEW);
+    let second = save(&env.db, "proj_a", "active", "Second", NEW);
+    correct(&env.db, &second, &old);
+    assert!(correct(&env.db, &first, &old).is_empty());
+    let other_phrase = Replacement {
+        old_id: old.clone(),
+        full: false,
+        quote: "Restart after editing".into(),
+        now: "No restart.".into(),
+    };
+    env.db
+        .apply_replacements(&env.get(&first), &[other_phrase], Utc::now())
+        .unwrap();
+    let sources: Vec<String> = env
+        .get(&old)
+        .corrections
+        .into_iter()
+        .map(|c| c.by_memory_id)
+        .collect();
+    assert_eq!(sources, [first, second], "Recall shows the last one");
+
+    // An edit made after the new memory was saved is the newer fact, even with the phrase kept.
+    let edited = save(&env.db, "proj_a", "active", "Edited", OLD);
+    let late = save(&env.db, "proj_a", "active", "Late", NEW);
+    edit(&env.db, &edited, "Since today the limit is 90k again.");
+    assert!(correct(&env.db, &late, &edited).is_empty());
+    let candidates = env.db.replacement_candidates(&env.get(&late)).unwrap();
+    assert!(candidates.iter().all(|m| m.id != edited));
+
+    // A new memory edited after it was judged is judged again instead.
+    let target = save(&env.db, "proj_a", "active", "Target", OLD);
+    let new = save(&env.db, "proj_a", "active", "New", NEW);
+    let judged = env.get(&new);
+    edit(&env.db, &new, "The limit stays.");
+    let full = Replacement {
+        old_id: target.clone(),
+        full: true,
+        quote: "limit is 90k".into(),
+        now: "Gone.".into(),
+    };
+    assert!(
+        env.db
+            .apply_replacements(&judged, &[full], Utc::now())
+            .unwrap()
+            .is_empty()
+    );
+    let due = env.db.due_replacement_checks(true, Utc::now(), 50).unwrap();
+    assert!(due.iter().any(|c| c.memory.id == new));
+}
+
+#[tokio::test]
+async fn sync_does_not_bring_back_corrections_that_ended() {
+    let env = Env::new().await;
+    let other = MemoryDb::open(&env.tmp.path().join("other.db")).unwrap();
+    let both_ways = || {
+        for _ in 0..2 {
+            import(&other, &env.tmp, &export(&env.db));
+            import(&env.db, &env.tmp, &export(&other));
+        }
+    };
+    let assert_clear = |id: &str, why: &str| {
+        for db in [&env.db, &other] {
+            assert!(load(db, id).corrections.is_empty(), "{why}");
+        }
+    };
+
+    // One machine archives the source while the other one corrects.
+    let old = save(&env.db, "proj_a", "active", "Old limit", OLD);
+    let new = save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    both_ways();
+    assert_eq!(correct(&other, &new, &old).len(), 1);
+    let archive = UpdateMemoryInput {
+        status: Some("archived".into()),
+        ..Default::default()
+    };
+    env.db.update_memory(&new, archive).unwrap();
+    both_ways();
+    assert_clear(&old, "archived source");
+
+    // One machine edits the phrase away while the other one corrects it.
+    let new = save(&env.db, "proj_a", "active", "Limit removed again", NEW);
+    both_ways();
+    assert_eq!(correct(&env.db, &new, &old).len(), 1);
+    edit(&other, &old, "No limit. Restart after editing.");
+    both_ways();
+    assert_clear(&old, "resolved by an edit");
+
+    // An older bundle still carries the correction of a memory deleted since.
+    let old = save(&env.db, "proj_a", "active", "Another limit", OLD);
+    correct(
+        &env.db,
+        &save(&env.db, "proj_a", "active", "Gone", NEW),
+        &old,
+    );
+    let bundle = export(&env.db);
+    let source = env.get(&old).corrections[0].by_memory_id.clone();
+    import(&other, &env.tmp, &bundle);
+    assert_eq!(load(&other, &old).corrections.len(), 1);
+    let fresh = MemoryDb::open(&env.tmp.path().join("fresh.db")).unwrap();
+    env.db.delete_memory(&source).unwrap();
+    let mut tombstone = export(&env.db);
+    tombstone
+        .memories
+        .iter_mut()
+        .for_each(|m| m.corrected_at = None);
+    import(&fresh, &env.tmp, &tombstone);
+    import(&fresh, &env.tmp, &bundle);
+    assert!(load(&fresh, &old).corrections.is_empty(), "deleted source");
+}
+
+#[tokio::test]
+async fn a_long_corrected_phrase_survives_an_import() {
+    let env = Env::new().await;
+    let phrase = format!("limit is 90k {}", "because of the quota ".repeat(30));
+    let old = save(&env.db, "proj_a", "active", "Old limit", &phrase);
+    let new = save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    let part = Replacement {
+        old_id: old.clone(),
+        full: false,
+        quote: phrase.trim().into(),
+        now: "Gone.".into(),
+    };
+    env.db
+        .apply_replacements(&env.get(&new), &[part], Utc::now())
+        .unwrap();
+    let other = MemoryDb::open(&env.tmp.path().join("other.db")).unwrap();
+    import(&other, &env.tmp, &export(&env.db));
+    assert_eq!(load(&other, &old).corrections.len(), 1);
 }

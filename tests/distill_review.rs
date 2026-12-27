@@ -20,6 +20,8 @@ struct Provider {
     review: Value,
     repeat: Value,
     review_prompts: Vec<String>,
+    /// Pauses the project while Distillation is being answered.
+    pause: Option<MemoryDb>,
 }
 
 struct Env {
@@ -50,6 +52,9 @@ impl Env {
                 } else if system.starts_with("Two notes") {
                     provider.repeat.clone()
                 } else {
+                    if let Some(db) = provider.pause.take() {
+                        db.set_project_privacy("proj_a", "paused").unwrap();
+                    }
                     json!({ "memories": provider.memories })
                 };
                 async move {
@@ -275,12 +280,24 @@ async fn a_failed_check_never_loses_a_new_memory_and_says_so() {
     env.provider.lock().unwrap().repeat = json!("broken");
     let other = memory("decision", "Use pnpm", "This repo uses pnpm 11");
     let again = env.distill("use pnpm", other, fine()).await;
-    assert_eq!(again.stored, ["Use pnpm"]);
+    assert_eq!(again.stored.len(), 2);
     assert!(
-        again.line.contains("but the check failed"),
+        again.line.contains("1 saved without review"),
         "{}",
         again.line
     );
+}
+
+#[tokio::test]
+async fn privacy_changed_during_distillation_stops_the_remaining_calls() {
+    let env = Env::new().await;
+    env.provider.lock().unwrap().pause = Some(env.db.clone());
+    let rule = memory("decision", "Use pnpm", "This repo uses pnpm");
+    env.distill("use pnpm", rule, fine()).await;
+    assert!(env.provider.lock().unwrap().review_prompts.is_empty());
+    let project = env.db.get_project("proj_a").unwrap().unwrap();
+    assert_eq!(project.privacy_mode, "paused");
+    assert_eq!(env.active().len(), 1, "the memory itself is kept locally");
 }
 
 #[tokio::test]

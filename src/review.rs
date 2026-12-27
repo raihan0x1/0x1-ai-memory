@@ -6,6 +6,7 @@
 
 use crate::config::Settings;
 use crate::db::{MemoryDb, contains_normalized};
+use crate::distill::still_sendable;
 use crate::llm::{ExtractedMemory, MemoryLlmClient, events_block};
 use crate::models::{RawEvent, normalize_memory_type};
 use crate::replace::ask;
@@ -105,10 +106,12 @@ pub(crate) async fn review_memory(
     db: &MemoryDb,
     llm: &MemoryLlmClient,
     settings: &Settings,
+    project_id: &str,
     session_id: &str,
     item: &ExtractedMemory,
     events: &str,
 ) -> Result<Option<String>, String> {
+    still_sendable(db, settings, project_id)?;
     let user = format!(
         "NOTE\n{}\n\nSESSION EVENTS\n{events}",
         note(&item.title, &item.summary, &item.content)
@@ -133,22 +136,24 @@ pub(crate) async fn changes_existing(
     db: &MemoryDb,
     llm: &MemoryLlmClient,
     settings: &Settings,
+    project_id: &str,
     session_id: &str,
     item: &ExtractedMemory,
     existing_id: &str,
 ) -> Result<bool, String> {
-    let Some(existing) = db
+    let found = db
         .get_memories_by_ids(&[existing_id.to_string()])
-        .ok()
-        .and_then(|found| found.into_iter().next())
-    else {
-        return Ok(false);
+        .map_err(|error| error.to_string())?;
+    let Some(existing) = found.into_iter().next() else {
+        // Deleted meanwhile, so the new memory repeats nothing.
+        return Ok(true);
     };
     let old = note(&existing.title, &existing.summary, &existing.content);
     let new = note(&item.title, &item.summary, &item.content);
     if old == new {
         return Ok(false);
     }
+    still_sendable(db, settings, project_id)?;
     let user = format!("EXISTING note\n{old}\n\nNEW note\n{new}");
     let repeat: Repeat = ask(
         db,
@@ -161,5 +166,9 @@ pub(crate) async fn changes_existing(
         200,
     )
     .await?;
-    Ok(repeat.answer == "changed")
+    match repeat.answer.as_str() {
+        "changed" => Ok(true),
+        "repeat" => Ok(false),
+        _ => Err("The model response was not a valid check".into()),
+    }
 }

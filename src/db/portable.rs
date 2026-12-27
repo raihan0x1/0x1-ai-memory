@@ -1,7 +1,7 @@
 #![deny(clippy::string_slice)]
 
 use super::MemoryDb;
-use super::replacements::{clean_corrections, forget_corrections_locked, parse_corrections};
+use super::replacements::{clean_corrections, drop_stale_corrections_locked, parse_corrections};
 use crate::backup::{
     ExportOptions, ImportReport, PORTABLE_SCHEMA_VERSION, PortableBundle, PortableMemory,
     PortableProject, PortableRecallStat, is_project_export_allowed, opt_normalized_remote,
@@ -385,22 +385,6 @@ fn merge_corrections(
         )?;
         if merged != local_json {
             report.corrections_merged += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Runs after `merge_corrections`, so an incoming correction cannot outlive its deleted source.
-fn forget_deleted(conn: &Connection, ids: &HashSet<String>, now: &str) -> Result<()> {
-    for id in ids {
-        // A tombstone that lost to a newer local row leaves the memory alive.
-        let deleted: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1 AND status = 'deleted')",
-            params![id],
-            |r| r.get(0),
-        )?;
-        if deleted {
-            forget_corrections_locked(conn, id, now)?;
         }
     }
     Ok(())
@@ -793,7 +777,7 @@ fn run_import_tx(
     }
     drop(select_stmt);
     merge_corrections(&tx, bundle, &mut report)?;
-    forget_deleted(&tx, &touched_deleted_ids, &now_fallback)?;
+    drop_stale_corrections_locked(&tx, &now_fallback)?;
 
     // Monotonic merge for recall stats.
     for rs in &bundle.recall_stats {

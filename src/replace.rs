@@ -117,7 +117,8 @@ fn render(memory: &Memory, content_chars: usize) -> String {
 }
 
 fn accept(new: &Memory, old: &Memory, claim: &Claim, check: &Verification) -> Option<Replacement> {
-    let other_project = old.scope != "global" && old.project_id != new.project_id;
+    // A global memory applies to every project, so one repo's decision may not retire it either.
+    let other_project = old.project_id != new.project_id;
     let evidence = check.evidence.as_deref().unwrap_or_default();
     let agreed = check.same_thing
         && !check.both_true
@@ -176,112 +177,115 @@ pub(crate) async fn ask<T: serde::de::DeserializeOwned>(
     answer
 }
 
-async fn judge(
-    db: &MemoryDb,
-    llm: &MemoryLlmClient,
-    settings: &Settings,
-    new: &Memory,
-    candidates: &[Memory],
-) -> Result<Vec<Replacement>, String> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let session_id = new.session_id.as_deref();
-    let older: Vec<String> = candidates
-        .iter()
-        .enumerate()
-        .map(|(i, memory)| format!("[{}] {}", i + 1, render(memory, 700)))
-        .collect();
-    let user = format!(
-        "NEW memory:\n{}\n\nOLDER memories:\n{}",
-        render(new, 700),
-        older.join("\n\n")
-    );
-    let judgment: Judgment = ask(
-        db,
-        llm,
-        settings,
-        OPERATION,
-        session_id,
-        JUDGE_PROMPT,
-        &user,
-        1500,
-    )
-    .await?;
-
-    let mut seen = HashSet::new();
-    let claims = judgment
-        .outdated
-        .into_iter()
-        .filter_map(|value| serde_json::from_value::<Claim>(value).ok())
-        .filter_map(|claim| {
-            let old = candidates.get(claim.n.checked_sub(1)?)?;
-            let usable = matches!(claim.verdict.as_str(), "all" | "part")
-                && contains_normalized(&full_text(old), &claim.quote)
-                && seen.insert(claim.n);
-            usable.then_some((old, claim))
-        })
-        .take(MAX_CLAIMS);
-
-    let mut replacements = Vec::new();
-    for (old, claim) in claims {
-        let user = format!(
-            "OLDER note:\n{}\n\nCLAIM from the older note: \"{}\"\n\nNEWER note:\n{}",
-            render(old, 1500),
-            redact_secrets(&claim.quote),
-            render(new, 1500)
-        );
-        let check: Verification = ask(
-            db,
-            llm,
-            settings,
-            OPERATION,
-            session_id,
-            VERIFY_PROMPT,
-            &user,
-            300,
-        )
-        .await?;
-        if let Some(replacement) = accept(new, old, &claim, &check)
-            && confirmed(db, llm, settings, new, old, &claim).await?
-        {
-            replacements.push(replacement);
-        }
-    }
-    Ok(replacements)
+/// Why a check ended without a verdict.
+enum Stop {
+    /// A memory, its privacy or the provider changed meanwhile. The check stays queued as it is.
+    Changed,
+    Failed(String),
 }
 
-async fn confirmed(
-    db: &MemoryDb,
-    llm: &MemoryLlmClient,
-    settings: &Settings,
-    new: &Memory,
-    old: &Memory,
-    claim: &Claim,
-) -> Result<bool, String> {
-    let user = format!(
-        "OLDER note:\n{}\n\nCLAIM: \"{}\"\n\nNEWER note:\n{}",
-        render(old, 0),
-        redact_secrets(&claim.quote),
-        render(new, 1500)
-    );
-    for (expected, prompt) in CONFIRM_PROMPTS {
-        let confirmation: Confirmation = ask(
-            db,
-            llm,
-            settings,
-            OPERATION,
-            new.session_id.as_deref(),
-            prompt,
-            &user,
-            250,
-        )
-        .await?;
-        if confirmation.answer != expected {
-            return Ok(false);
+struct Judge<'a> {
+    db: &'a MemoryDb,
+    llm: &'a MemoryLlmClient,
+    settings: &'a Settings,
+    new: &'a Memory,
+}
+
+impl Judge<'_> {
+    /// Asks about the new memory and `older`, unless one of them may no longer be sent.
+    async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        older: &[&Memory],
+        system: &str,
+        user: &str,
+        max_output_tokens: i64,
+    ) -> Result<T, Stop> {
+        let current = self
+            .db
+            .replacement_inputs_current(self.settings, self.new, older)
+            .map_err(|error| Stop::Failed(error.to_string()))?;
+        if !current {
+            return Err(Stop::Changed);
         }
+        ask(
+            self.db,
+            self.llm,
+            self.settings,
+            OPERATION,
+            self.new.session_id.as_deref(),
+            system,
+            user,
+            max_output_tokens,
+        )
+        .await
+        .map_err(Stop::Failed)
     }
-    Ok(true)
+
+    async fn judge(&self, candidates: &[Memory]) -> Result<Vec<Replacement>, Stop> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new = self.new;
+        let older: Vec<String> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, memory)| format!("[{}] {}", i + 1, render(memory, 700)))
+            .collect();
+        let user = format!(
+            "NEW memory:\n{}\n\nOLDER memories:\n{}",
+            render(new, 700),
+            older.join("\n\n")
+        );
+        let all: Vec<&Memory> = candidates.iter().collect();
+        let judgment: Judgment = self.ask(&all, JUDGE_PROMPT, &user, 1500).await?;
+
+        let mut seen = HashSet::new();
+        let claims = judgment
+            .outdated
+            .into_iter()
+            .filter_map(|value| serde_json::from_value::<Claim>(value).ok())
+            .filter_map(|claim| {
+                let old = candidates.get(claim.n.checked_sub(1)?)?;
+                let usable = matches!(claim.verdict.as_str(), "all" | "part")
+                    && contains_normalized(&full_text(old), &claim.quote)
+                    && seen.insert(claim.n);
+                usable.then_some((old, claim))
+            })
+            .take(MAX_CLAIMS);
+
+        let mut replacements = Vec::new();
+        for (old, claim) in claims {
+            let user = format!(
+                "OLDER note:\n{}\n\nCLAIM from the older note: \"{}\"\n\nNEWER note:\n{}",
+                render(old, 1500),
+                redact_secrets(&claim.quote),
+                render(new, 1500)
+            );
+            let check: Verification = self.ask(&[old], VERIFY_PROMPT, &user, 300).await?;
+            if let Some(replacement) = accept(new, old, &claim, &check)
+                && self.confirmed(old, &claim).await?
+            {
+                replacements.push(replacement);
+            }
+        }
+        Ok(replacements)
+    }
+
+    async fn confirmed(&self, old: &Memory, claim: &Claim) -> Result<bool, Stop> {
+        let user = format!(
+            "OLDER note:\n{}\n\nCLAIM: \"{}\"\n\nNEWER note:\n{}",
+            render(old, 0),
+            redact_secrets(&claim.quote),
+            render(self.new, 1500)
+        );
+        for (expected, prompt) in CONFIRM_PROMPTS {
+            let confirmation: Confirmation = self.ask(&[old], prompt, &user, 250).await?;
+            if confirmation.answer != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Checks may use at most half of a daily cap, so they never starve Distillation.
@@ -308,21 +312,35 @@ pub async fn run_replacement_checks(
         return;
     }
     let external = settings.is_external_destination();
-    let Ok(checks) = db.due_replacement_checks(external, clock.now(), CHECKS_PER_SWEEP) else {
-        return;
-    };
-    for check in checks {
-        if !within_budget(db, embedder, settings) {
+    // One at a time: a check loaded early could hold text that is private by the time it is sent.
+    for _ in 0..CHECKS_PER_SWEEP {
+        let same_destination = db
+            .get_settings()
+            .is_ok_and(|current| current.same_destination(settings));
+        if !same_destination || !within_budget(db, embedder, settings) {
             return;
         }
+        let Some(check) = db
+            .due_replacement_checks(external, clock.now(), 1)
+            .ok()
+            .and_then(|due| due.into_iter().next())
+        else {
+            return;
+        };
         let new = &check.memory;
+        let judge = Judge {
+            db,
+            llm,
+            settings,
+            new,
+        };
         let verdicts = match db.replacement_candidates(new) {
-            Ok(candidates) => judge(db, llm, settings, new, &candidates).await,
-            Err(error) => Err(error.to_string()),
+            Ok(candidates) => judge.judge(&candidates).await,
+            Err(error) => Err(Stop::Failed(error.to_string())),
         };
         let applied = verdicts.and_then(|replacements| {
-            db.apply_replacements(&new.id, &replacements, clock.now())
-                .map_err(|error| error.to_string())
+            db.apply_replacements(new, &replacements, clock.now())
+                .map_err(|error| Stop::Failed(error.to_string()))
         });
         match applied {
             Ok(changed) => {
@@ -334,7 +352,8 @@ pub async fn run_replacement_checks(
                     });
                 }
             }
-            Err(error) => {
+            Err(Stop::Changed) => {}
+            Err(Stop::Failed(error)) => {
                 let will_retry = db
                     .retry_replacement_check(&check, clock.now())
                     .unwrap_or(false);

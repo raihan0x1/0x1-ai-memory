@@ -143,6 +143,34 @@ fn blocked_distillation_reason(privacy_mode: &str, settings: &Settings) -> Optio
     }
 }
 
+/// Checks run long after a pass started, so privacy and the provider are read again before each one.
+pub(crate) fn still_sendable(
+    db: &MemoryDb,
+    settings: &Settings,
+    project_id: &str,
+) -> Result<(), String> {
+    let current = db.get_settings().map_err(|error| error.to_string())?;
+    let project = db
+        .get_project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("The project is gone")?;
+    if !current.same_destination(settings)
+        || blocked_distillation_reason(&project.privacy_mode, &current).is_some()
+    {
+        return Err("Privacy or provider settings changed".into());
+    }
+    Ok(())
+}
+
+fn may_embed_externally(
+    db: &MemoryDb,
+    settings: &Settings,
+    project_id: &str,
+    privacy_mode: &str,
+) -> bool {
+    privacy_mode != "local_only" && still_sendable(db, settings, project_id).is_ok()
+}
+
 fn defer_blocked_events(
     db: &MemoryDb,
     events_tx: &broadcast::Sender<StreamEvent>,
@@ -466,7 +494,7 @@ async fn prepare_extracted_writes(
                 &embed_input,
                 settings,
                 Some(db),
-                privacy_mode != "local_only",
+                may_embed_externally(db, settings, project_id, privacy_mode),
             )
             .await;
         if no_supersede
@@ -483,27 +511,34 @@ async fn prepare_extracted_writes(
                 .ok()
                 .flatten();
         }
+        // Losing a real decision is worse than keeping an unchecked note, so after a failed check
+        // the memory is stored and the Stream tail says so.
+        let mut check_failed = false;
         if let Some(id) = &similar_id {
-            match changes_existing(db, llm, settings, session_id, &item, id).await {
+            match changes_existing(db, llm, settings, project_id, session_id, &item, id).await {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(_) => {
-                    let reason = format!("looks like {id}, but the check failed");
-                    skipped.push(skipped_item(&item.title, &reason));
-                    continue;
-                }
+                Err(_) => check_failed = true,
             }
         }
-        match review_memory(db, llm, settings, session_id, &item, &review_events).await {
+        let review = review_memory(
+            db,
+            llm,
+            settings,
+            project_id,
+            session_id,
+            &item,
+            &review_events,
+        );
+        match review.await {
             Ok(Some(reason)) => {
                 skipped.push(skipped_item(&item.title, &reason));
                 continue;
             }
             Ok(None) => {}
-            // Losing a real decision is worse than keeping an unchecked note, so it is stored
-            // and the Stream tail says so.
-            Err(_) => unchecked += 1,
+            Err(_) => check_failed = true,
         }
+        unchecked += usize::from(check_failed);
         let hit_title = item.title.clone();
         let hit_summary = item.summary.clone();
         writes.push(DistilledMemoryWrite {

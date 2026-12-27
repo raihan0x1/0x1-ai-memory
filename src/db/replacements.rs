@@ -1,7 +1,8 @@
 //! Finding, applying and showing what a new memory makes outdated in older ones.
 
-use super::MemoryDb;
 use super::memories::{MEMORY_SELECT, row_to_memory};
+use super::{MemoryDb, get_settings_locked};
+use crate::config::Settings;
 use crate::models::{Memory, MemoryCorrection};
 use crate::scrub::scrub_and_truncate;
 use anyhow::Result;
@@ -14,6 +15,7 @@ const MAX_CORRECTION_CHARS: usize = 300;
 const NEARBY_CANDIDATES: usize = 10;
 const OTHER_PROJECT_CANDIDATES: usize = 16;
 const MAX_CHECK_ATTEMPTS: i64 = 8;
+const TRUNCATION_MARK: &str = "\n... [truncated ";
 
 /// A new memory whose effect on older memories has not been judged yet.
 #[derive(Debug, Clone)]
@@ -81,6 +83,13 @@ pub(crate) fn correction_note(corrections: &[MemoryCorrection]) -> String {
     )
 }
 
+/// Whether the outdated phrase is still in the memory. A long quote is stored with its middle cut
+/// out, so then only its start is compared.
+fn quote_present(text: &str, quote: &str) -> bool {
+    let start = quote.split(TRUNCATION_MARK).next().unwrap_or(quote);
+    contains_normalized(text, start)
+}
+
 /// Drops the corrections a user dismissed, and those whose outdated phrase was edited away.
 pub(super) fn drop_resolved_corrections(
     mem: &mut Memory,
@@ -91,7 +100,7 @@ pub(super) fn drop_resolved_corrections(
     let text = format!("{} {} {}", mem.title, mem.summary, mem.content);
     mem.corrections.retain(|c| {
         Some(c.by_memory_id.as_str()) != dismissed_by
-            && (!text_changed || contains_normalized(&text, &c.quote))
+            && (!text_changed || quote_present(&text, &c.quote))
     });
     mem.corrections.len() != before
 }
@@ -125,15 +134,88 @@ pub(super) fn forget_corrections_by_locked(conn: &Connection, id: &str, now: &st
     Ok(())
 }
 
-// Older active memories a new one may replace. Pinned memories are never touched.
+/// Drops corrections an import brought in or left behind whose source is deleted or archived here,
+/// or whose outdated phrase is no longer in the memory.
+pub(super) fn drop_stale_corrections_locked(conn: &Connection, now: &str) -> Result<()> {
+    let retired: HashSet<String> = conn
+        .prepare("SELECT id FROM memories WHERE status IN ('deleted', 'archived')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let corrected: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT id, title || ' ' || summary || ' ' || content, corrections_json
+             FROM memories WHERE corrections_json != '[]'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, text, raw) in corrected {
+        let mut kept = parse_corrections(&raw);
+        let before = kept.len();
+        kept.retain(|c| !retired.contains(&c.by_memory_id) && quote_present(&text, &c.quote));
+        if kept.len() != before {
+            conn.execute(
+                "UPDATE memories SET corrections_json = ?2, corrected_at = ?3 WHERE id = ?1",
+                params![id, serde_json::to_string(&kept)?, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// When the source of a correction was created. Unknown sources count as oldest.
+fn source_created_at(conn: &Connection, id: &str) -> Result<String> {
+    Ok(conn
+        .query_row(
+            "SELECT created_at FROM memories WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+/// The older memory's corrections with this one added, or `None` when a newer memory already
+/// corrected the same phrase. Order follows when each fact was saved, not when its check finished.
+fn with_correction(
+    conn: &Connection,
+    raw: &str,
+    new: &Memory,
+    item: &Replacement,
+    now: &str,
+) -> Result<Option<Vec<MemoryCorrection>>> {
+    let mut corrections = Vec::new();
+    for c in parse_corrections(raw) {
+        let created_at = source_created_at(conn, &c.by_memory_id)?;
+        let same_phrase = normalized(&c.quote) == normalized(&item.quote);
+        if same_phrase && created_at > new.created_at {
+            return Ok(None);
+        }
+        if !same_phrase && c.by_memory_id != new.id {
+            corrections.push((created_at, c));
+        }
+    }
+    let correction = MemoryCorrection {
+        quote: item.quote.clone(),
+        now: item.now.clone(),
+        by_memory_id: new.id.clone(),
+        created_at: now.to_string(),
+    };
+    corrections.push((new.created_at.clone(), correction));
+    // Recall shows the last one.
+    corrections.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(corrections.into_iter().map(|(_, c)| c).collect()))
+}
+
+// Older active memories a new one may replace. Pinned memories are never touched, nor
+// memories edited after the new one was saved: the edit is the newer fact.
 // ?2 = new memory id, ?3 = its created_at, ?4 = its project, ?5 = its project is private.
 const NEARBY: &str = "
-    m.id != ?2 AND m.status = 'active' AND m.created_at < ?3
+    m.id != ?2 AND m.status = 'active' AND m.created_at < ?3 AND m.updated_at <= ?3
     AND ((m.scope = 'global' AND NOT ?5) OR (?4 IS NOT NULL AND m.project_id = ?4))
 ";
 // A private project's text must not be copied into another project's correction, nor read from it.
 const OTHER_PROJECTS: &str = "
-    m.id != ?2 AND m.status = 'active' AND m.created_at < ?3 AND NOT ?5
+    m.id != ?2 AND m.status = 'active' AND m.created_at < ?3 AND m.updated_at <= ?3 AND NOT ?5
     AND m.scope != 'global' AND m.project_id IS NOT ?4
     AND EXISTS (SELECT 1 FROM projects p WHERE p.id = m.project_id AND p.privacy_mode = 'full')
 ";
@@ -306,57 +388,115 @@ impl MemoryDb {
             .collect()
     }
 
+    /// Whether these memories may still be sent as they were read: same provider, unchanged text,
+    /// still in use, and allowed by their projects' current privacy.
+    pub fn replacement_inputs_current(
+        &self,
+        settings: &Settings,
+        new: &Memory,
+        older: &[&Memory],
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let current = get_settings_locked(&conn)?;
+        if !current.same_destination(settings) {
+            return Ok(false);
+        }
+        let external = current.is_external_destination();
+        let mut stmt = conn.prepare(
+            "SELECT m.status, CASE WHEN m.project_id IS NULL THEN 'full'
+                                   ELSE COALESCE(p.privacy_mode, 'paused') END
+             FROM memories m LEFT JOIN projects p ON p.id = m.project_id
+             WHERE m.id = ?1 AND m.title = ?2 AND m.summary = ?3 AND m.content = ?4
+               AND m.project_id IS ?5",
+        )?;
+        let mut read = |m: &Memory| {
+            stmt.query_row(
+                params![m.id, m.title, m.summary, m.content, m.project_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+        };
+        let Some((status, new_privacy)) = read(new)? else {
+            return Ok(false);
+        };
+        let sendable = new_privacy == "full" || (new_privacy == "local_only" && !external);
+        if !sendable || !matches!(status.as_str(), "active" | "pinned") {
+            return Ok(false);
+        }
+        for old in older {
+            let Some((status, privacy)) = read(old)? else {
+                return Ok(false);
+            };
+            // Private text is only ever compared inside its own project.
+            let allowed =
+                old.project_id == new.project_id || (new_privacy == "full" && privacy == "full");
+            if status != "active" || !allowed {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Applies the verdicts and closes the check in one transaction. Returns the older memories
-    /// that changed. Anything pinned, already replaced or newer in the meantime is left alone.
+    /// that changed. Anything pinned, already replaced, edited or made private in the meantime is
+    /// left alone. If the new memory itself changed, nothing is applied and the check stays queued.
     pub fn apply_replacements(
         &self,
-        new_id: &str,
+        new: &Memory,
         replacements: &[Replacement],
         now: DateTime<Utc>,
     ) -> Result<Vec<Memory>> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let now = now.to_rfc3339();
+        let new_id = new.id.as_str();
+        let unchanged: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories
+                 WHERE id = ?1 AND title = ?2 AND summary = ?3 AND content = ?4)",
+            params![new_id, new.title, new.summary, new.content],
+            |r| r.get(0),
+        )?;
+        if !unchanged {
+            return Ok(Vec::new());
+        }
         let mut changed = Vec::new();
         for item in replacements {
             const GUARD: &str = "id = ?1 AND status = 'active' AND EXISTS (
                 SELECT 1 FROM memories n WHERE n.id = ?2 AND n.status IN ('active', 'pinned')
-                  AND n.created_at > memories.created_at)";
-            if item.full {
-                let updated = tx.execute(
-                    &format!(
-                        "UPDATE memories
-                         SET status = 'superseded', superseded_by = ?2, updated_at = ?3
-                         WHERE {GUARD}"
-                    ),
-                    params![item.old_id, new_id, now],
-                )?;
-                if updated == 1 {
-                    changed.push(item.old_id.clone());
-                }
-                continue;
-            }
-            let Some(raw) = tx
+                  AND n.created_at > memories.created_at
+                  AND n.created_at >= memories.updated_at
+                  AND (n.project_id IS memories.project_id OR NOT EXISTS (
+                      SELECT 1 FROM projects p WHERE p.id IN (n.project_id, memories.project_id)
+                        AND p.privacy_mode != 'full')))";
+            let Some((text, raw)) = tx
                 .query_row(
-                    &format!("SELECT corrections_json FROM memories WHERE {GUARD}"),
+                    &format!(
+                        "SELECT title || ' ' || summary || ' ' || content, corrections_json
+                         FROM memories WHERE {GUARD}"
+                    ),
                     params![item.old_id, new_id],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?
             else {
                 continue;
             };
-            let mut corrections = parse_corrections(&raw);
-            // The newest fact wins: a second change to the same phrase replaces the first.
-            corrections.retain(|c| {
-                c.by_memory_id != new_id && normalized(&c.quote) != normalized(&item.quote)
-            });
-            corrections.push(MemoryCorrection {
-                quote: item.quote.clone(),
-                now: item.now.clone(),
-                by_memory_id: new_id.to_string(),
-                created_at: now.clone(),
-            });
+            if !contains_normalized(&text, &item.quote) {
+                continue;
+            }
+            if item.full {
+                tx.execute(
+                    "UPDATE memories
+                     SET status = 'superseded', superseded_by = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![item.old_id, new_id, now],
+                )?;
+                changed.push(item.old_id.clone());
+                continue;
+            }
+            let Some(corrections) = with_correction(&tx, &raw, new, item, &now)? else {
+                continue;
+            };
             // `updated_at` stays: an outdated memory must not start ranking as a recent one.
             tx.execute(
                 "UPDATE memories SET corrections_json = ?2, corrected_at = ?3 WHERE id = ?1",
