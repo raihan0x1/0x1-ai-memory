@@ -35,13 +35,23 @@ struct Verdict {
 struct Provider {
     verdicts: Vec<Verdict>,
     broken: bool,
+    /// Which confirmation question the provider answers with "no": 1 or 2.
+    objection: Option<u8>,
     prompts: Vec<String>,
 }
 
-fn answer(provider: &mut Provider, user: &str) -> String {
+fn answer(provider: &mut Provider, system: &str, user: &str) -> String {
     provider.prompts.push(user.to_string());
     if provider.broken {
         return "not json".into();
+    }
+    if system.contains("conflict|no_conflict") {
+        let no = provider.objection == Some(1);
+        return json!({ "answer": if no { "no_conflict" } else { "conflict" } }).to_string();
+    }
+    if system.contains("right|wrong") {
+        let no = provider.objection == Some(2);
+        return json!({ "answer": if no { "wrong" } else { "right" } }).to_string();
     }
     if let Some((_, older)) = user.split_once("OLDER memories:\n") {
         let mut outdated = vec![json!({"n": 99, "verdict": "all", "quote": "x", "now": "y"})];
@@ -89,7 +99,8 @@ impl Env {
             "/v1/chat/completions",
             post(move |Json(body): Json<Value>| {
                 let user = body["messages"][1]["content"].as_str().unwrap().to_string();
-                let content = answer(&mut shared.lock().unwrap(), &user);
+                let system = body["messages"][0]["content"].as_str().unwrap().to_string();
+                let content = answer(&mut shared.lock().unwrap(), &system, &user);
                 async move {
                     Json(json!({
                         "choices": [{ "message": { "content": content } }],
@@ -248,6 +259,25 @@ async fn one_memory_replaces_several_and_leaves_protected_ones_alone() {
         .filter(|p| p.contains("Private note"))
     {
         assert!(prompt.trim_start().starts_with("(proj_private"), "{prompt}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_objection_keeps_the_older_memory_unchanged() {
+    for objection in [Some(1), Some(2), None] {
+        let env = Env::new().await;
+        env.provider.lock().unwrap().objection = objection;
+        env.verdicts(vec![verdict("Compact limit", "part", "project")]);
+        let old = save(&env.db, "proj_a", "active", "Compact limit", OLD);
+        env.settle().await;
+        save(&env.db, "proj_a", "active", "Limit removed", NEW);
+        env.check(&Clock::system()).await;
+        let kept = env.get(&old);
+        assert_eq!(
+            kept.corrections.is_empty(),
+            objection.is_some(),
+            "{objection:?}"
+        );
     }
 }
 
