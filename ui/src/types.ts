@@ -8,6 +8,13 @@ export interface Project {
   updated_at: string;
 }
 
+export interface MemoryCorrection {
+  quote: string;
+  now: string;
+  by_memory_id: string;
+  created_at: string;
+}
+
 export interface MemoryHit {
   id: string;
   scope: 'project' | 'global';
@@ -22,6 +29,7 @@ export interface MemoryHit {
   files: string[];
   tags: string[];
   superseded_by: string | null;
+  corrections?: MemoryCorrection[];
   recall_count: number;
   last_recalled_at: string | null;
   last_recalled_clients: string[];
@@ -429,6 +437,7 @@ export interface ImportReport {
   memories_skipped_older: number;
   memories_tombstoned: number;
   recall_stats_merged: number;
+  corrections_merged: number;
   embeddings_queued_hint: number;
   unmapped_local_projects: string[];
 }

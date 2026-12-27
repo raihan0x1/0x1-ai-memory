@@ -1253,7 +1253,7 @@ fn run_import(
     )?;
 
     println!(
-        "{}Import summary: projects matched={}, created={}; memories inserted={}, updated={}, tombstoned={}, skipped_older={}; recall_stats={}",
+        "{}Import summary: projects matched={}, created={}; memories inserted={}, updated={}, tombstoned={}, skipped_older={}; recall_stats={}, corrections={}",
         if report.dry_run { "[DRY-RUN] " } else { "" },
         report.projects_matched,
         report.projects_created,
@@ -1261,7 +1261,8 @@ fn run_import(
         report.memories_updated,
         report.memories_tombstoned,
         report.memories_skipped_older,
-        report.recall_stats_merged
+        report.recall_stats_merged,
+        report.corrections_merged
     );
     if let Some(backup) = report.backup_path {
         println!("Safety backup : {backup}");

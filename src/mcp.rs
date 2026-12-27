@@ -408,6 +408,7 @@ async fn execute_tool_call(
                     .get("superseded_by")
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned),
+                dismiss_correction_by: None,
             };
             let needs_reembed =
                 patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();
@@ -476,6 +477,15 @@ fn compact_search_hit(h: &crate::models::MemoryHit, now: &chrono::DateTime<Local
     }
     if h.status != "active" {
         obj.insert("status".into(), json!(h.status));
+    }
+    if !h.corrections.is_empty() {
+        obj.insert(
+            "possibly_outdated".into(),
+            h.corrections
+                .iter()
+                .map(|c| json!({ "quote": c.quote, "now": c.now, "by": c.by_memory_id }))
+                .collect(),
+        );
     }
     obj.insert(
         "updated".into(),

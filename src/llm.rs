@@ -81,7 +81,7 @@ fn provider_error(class: LlmFailureClass, message: impl Into<String>) -> anyhow:
     .into()
 }
 
-fn failure_from_anyhow(error: &anyhow::Error) -> LlmFailure {
+pub(crate) fn failure_from_anyhow(error: &anyhow::Error) -> LlmFailure {
     let class = error
         .chain()
         .find_map(|source| source.downcast_ref::<ProviderError>())
@@ -324,7 +324,7 @@ impl MemoryLlmClient {
         }
     }
 
-    async fn complete_json(
+    pub(crate) async fn complete_json(
         &self,
         settings: &Settings,
         system_prompt: &str,
@@ -863,14 +863,14 @@ fn deepseek_balance_url(settings: &Settings) -> Option<String> {
     None
 }
 
-struct RawCompletion {
-    text: String,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_creation_tokens: i64,
-    cost_usd: f64,
-    cost_known: bool,
+pub(crate) struct RawCompletion {
+    pub(crate) text: String,
+    pub(crate) input_tokens: i64,
+    pub(crate) output_tokens: i64,
+    pub(crate) cache_read_tokens: i64,
+    pub(crate) cache_creation_tokens: i64,
+    pub(crate) cost_usd: f64,
+    pub(crate) cost_known: bool,
 }
 
 fn extract_openai_cache_tokens(usage: &serde_json::Value) -> (i64, i64) {
@@ -911,17 +911,25 @@ fn resolve_completion_cost(
 /// Renders the prompt's event lines and returns how many leading events it included,
 /// so the caller marks only those as Processed and leaves the rest pending.
 pub fn distill_events_block(events: &[RawEvent]) -> (String, usize) {
+    events_block(&events[..events.len().min(30)], 900, 7_500)
+}
+
+pub(crate) fn events_block(
+    events: &[RawEvent],
+    per_event_chars: usize,
+    max_len: usize,
+) -> (String, usize) {
     let mut block = String::new();
     let mut included = 0;
-    for ev in events.iter().take(30) {
+    for ev in events {
         let tool = ev.tool_name.as_deref().unwrap_or("-");
-        let snippet = truncate_head_tail(&redact_secrets(&ev.payload_json), 900);
+        let snippet = truncate_head_tail(&redact_secrets(&ev.payload_json), per_event_chars);
         block.push_str(&format!(
             "[{} | tool:{}] {}\n",
             ev.event_type, tool, snippet
         ));
         included += 1;
-        if block.len() > 7_500 {
+        if block.len() > max_len {
             break;
         }
     }
@@ -976,7 +984,7 @@ Respond ONLY with valid JSON matching:
     (system, user)
 }
 
-fn parse_extraction_value(trimmed: &str) -> Result<serde_json::Value> {
+pub(crate) fn parse_extraction_value(trimmed: &str) -> Result<serde_json::Value> {
     if let Ok(value) = serde_json::from_str(trimmed) {
         return Ok(value);
     }
@@ -1210,6 +1218,7 @@ mod tests {
                 files: Vec::new(),
                 tags: Vec::new(),
                 superseded_by: None,
+                corrections: Vec::new(),
                 recall_count: 0,
                 last_recalled_at: None,
                 last_recalled_clients: Vec::new(),

@@ -13,6 +13,8 @@ pub mod mcp;
 pub mod models;
 pub mod project;
 pub mod recall_gate;
+pub mod replace;
+mod review;
 pub mod scrub;
 pub mod server;
 pub mod sync;

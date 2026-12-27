@@ -351,6 +351,11 @@ impl Settings {
         }
     }
 
+    /// Whether both settings send model calls to the same place.
+    pub fn same_destination(&self, other: &Settings) -> bool {
+        self.provider == other.provider && self.effective_base_url() == other.effective_base_url()
+    }
+
     pub fn is_local_base_url(&self) -> bool {
         is_loopback_http_url(&self.effective_base_url())
     }

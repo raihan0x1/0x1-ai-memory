@@ -9,6 +9,7 @@ use crate::models::{
     RAW_EVENT_STATE_PENDING, RawEvent, SearchFilter, StreamEvent, normalize_memory_type,
     normalize_scope,
 };
+use crate::review::{changes_existing, review_events, review_memory};
 use crate::scrub::redact_secrets;
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -140,6 +141,34 @@ fn blocked_distillation_reason(privacy_mode: &str, settings: &Settings) -> Optio
     } else {
         None
     }
+}
+
+/// Checks run long after a pass started, so privacy and the provider are read again before each one.
+pub(crate) fn still_sendable(
+    db: &MemoryDb,
+    settings: &Settings,
+    project_id: &str,
+) -> Result<(), String> {
+    let current = db.get_settings().map_err(|error| error.to_string())?;
+    let project = db
+        .get_project(project_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("The project is gone")?;
+    if !current.same_destination(settings)
+        || blocked_distillation_reason(&project.privacy_mode, &current).is_some()
+    {
+        return Err("Privacy or provider settings changed".into());
+    }
+    Ok(())
+}
+
+fn may_embed_externally(
+    db: &MemoryDb,
+    settings: &Settings,
+    project_id: &str,
+    privacy_mode: &str,
+) -> bool {
+    privacy_mode != "local_only" && still_sendable(db, settings, project_id).is_ok()
 }
 
 fn defer_blocked_events(
@@ -398,10 +427,21 @@ fn load_existing_recent_memories(db: &MemoryDb, project_id: &str) -> Vec<MemoryH
     existing_recent
 }
 
+struct PreparedWrites {
+    writes: Vec<DistilledMemoryWrite>,
+    skipped: Vec<serde_json::Value>,
+    unchecked: usize,
+}
+
+fn skipped_item(title: &str, reason: &str) -> serde_json::Value {
+    json!({ "title": title, "reason": reason })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_extracted_writes(
     db: &MemoryDb,
     embedder: &Embedder,
+    llm: &MemoryLlmClient,
     settings: &Settings,
     project_id: &str,
     project_name: &str,
@@ -410,13 +450,16 @@ async fn prepare_extracted_writes(
     source_client: &str,
     now: DateTime<Utc>,
     existing_recent: &[MemoryHit],
+    events: &[RawEvent],
     envelope: crate::llm::ExtractionEnvelope,
-) -> (Vec<DistilledMemoryWrite>, Vec<serde_json::Value>) {
+) -> PreparedWrites {
     let mut writes = Vec::new();
-    let skipped: Vec<serde_json::Value> = envelope
+    let mut unchecked = 0;
+    let review_events = review_events(events);
+    let mut skipped: Vec<serde_json::Value> = envelope
         .skipped
         .into_iter()
-        .map(|item| json!({ "title": item.title, "reason": item.reason }))
+        .map(|item| skipped_item(&item.title, &item.reason))
         .collect();
     let mut accepted_in_turn: Vec<MemoryHit> = Vec::new();
     for item in envelope.memories {
@@ -429,17 +472,15 @@ async fn prepare_extracted_writes(
             .supersedes_id
             .as_deref()
             .is_none_or(|s| s.trim().is_empty());
-        if no_supersede
-            && (is_near_duplicate_memory(eff_scope, &item.title, &item.summary, existing_recent)
-                || is_near_duplicate_memory(
-                    eff_scope,
-                    &item.title,
-                    &item.summary,
-                    &accepted_in_turn,
-                ))
-        {
+        let find_near = |memories: &[MemoryHit]| {
+            near_duplicate(eff_scope, &item.title, &item.summary, memories)
+                .filter(|_| no_supersede)
+                .cloned()
+        };
+        if find_near(&accepted_in_turn).is_some() {
             continue;
         }
+        let mut similar_id = find_near(existing_recent).map(|memory| memory.id);
         let embed_input = crate::embed::memory_embed_text(
             (eff_scope == "project").then_some(project_name),
             &item.title,
@@ -453,12 +494,14 @@ async fn prepare_extracted_writes(
                 &embed_input,
                 settings,
                 Some(db),
-                privacy_mode != "local_only",
+                may_embed_externally(db, settings, project_id, privacy_mode),
             )
             .await;
         if no_supersede
+            && similar_id.is_none()
             && let Some(ref ev) = vec
-            && db
+        {
+            similar_id = db
                 .find_semantic_duplicate(
                     eff_scope,
                     (eff_scope == "project").then_some(project_id),
@@ -466,11 +509,36 @@ async fn prepare_extracted_writes(
                     SEMANTIC_DUPLICATE_MAX_DISTANCE,
                 )
                 .ok()
-                .flatten()
-                .is_some()
-        {
-            continue;
+                .flatten();
         }
+        // Losing a real decision is worse than keeping an unchecked note, so after a failed check
+        // the memory is stored and the Stream tail says so.
+        let mut check_failed = false;
+        if let Some(id) = &similar_id {
+            match changes_existing(db, llm, settings, project_id, session_id, &item, id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => check_failed = true,
+            }
+        }
+        let review = review_memory(
+            db,
+            llm,
+            settings,
+            project_id,
+            session_id,
+            &item,
+            &review_events,
+        );
+        match review.await {
+            Ok(Some(reason)) => {
+                skipped.push(skipped_item(&item.title, &reason));
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => check_failed = true,
+        }
+        unchecked += usize::from(check_failed);
         let hit_title = item.title.clone();
         let hit_summary = item.summary.clone();
         writes.push(DistilledMemoryWrite {
@@ -504,6 +572,7 @@ async fn prepare_extracted_writes(
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,
             last_recalled_clients: Vec::new(),
@@ -512,7 +581,11 @@ async fn prepare_extracted_writes(
             explain: None,
         });
     }
-    (writes, skipped)
+    PreparedWrites {
+        writes,
+        skipped,
+        unchecked,
+    }
 }
 
 async fn distill_session_pass(
@@ -580,9 +653,14 @@ async fn distill_session_pass(
     let usage = AttemptUsage::from(&call);
     match call.memories {
         Ok(envelope) => {
-            let (writes, skipped) = prepare_extracted_writes(
+            let PreparedWrites {
+                writes,
+                skipped,
+                unchecked,
+            } = prepare_extracted_writes(
                 db,
                 embedder,
+                llm,
                 &settings,
                 &project_id,
                 &project.name,
@@ -591,6 +669,7 @@ async fn distill_session_pass(
                 &source_client,
                 now,
                 &existing_recent,
+                &events,
                 envelope,
             )
             .await;
@@ -628,6 +707,7 @@ async fn distill_session_pass(
                             "events": events.len(),
                             "skipped_count": skipped_count,
                             "skipped": skipped,
+                            "unchecked": unchecked,
                         }),
                     );
                     let _ = events_tx.send(StreamEvent {
@@ -739,6 +819,7 @@ pub async fn run_periodic_maintenance(
     };
 
     sweep_queued_sessions(db, embedder, llm, events_tx, &settings, clock).await;
+    crate::replace::run_replacement_checks(db, embedder, llm, events_tx, &settings, clock).await;
 
     // 2. Backfill missing vectors (skip local_only rows when external API is enabled, avoid retry storms).
     if settings.embedding_mode != "fts_only" {
@@ -790,12 +871,12 @@ fn token_set(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(crate) fn is_near_duplicate_memory(
+fn near_duplicate<'a>(
     scope: &str,
     title: &str,
     summary: &str,
-    existing: &[MemoryHit],
-) -> bool {
+    existing: &'a [MemoryHit],
+) -> Option<&'a MemoryHit> {
     let norm_title = title.trim().to_ascii_lowercase();
     let candidate_tokens = token_set(&format!("{title} {summary}"));
     for m in existing {
@@ -803,7 +884,7 @@ pub(crate) fn is_near_duplicate_memory(
             continue;
         }
         if m.title.trim().to_ascii_lowercase() == norm_title {
-            return true;
+            return Some(m);
         }
         if candidate_tokens.len() >= 4 {
             let existing_tokens = token_set(&format!("{} {}", m.title, m.summary));
@@ -811,12 +892,12 @@ pub(crate) fn is_near_duplicate_memory(
                 let intersection = candidate_tokens.intersection(&existing_tokens).count();
                 let union = candidate_tokens.len() + existing_tokens.len() - intersection;
                 if union > 0 && (intersection as f64 / union as f64) >= 0.75 {
-                    return true;
+                    return Some(m);
                 }
             }
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -838,6 +919,7 @@ mod tests {
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,
             last_recalled_clients: Vec::new(),
@@ -872,35 +954,47 @@ mod tests {
         )];
 
         // Exact title match (case-insensitive)
-        assert!(is_near_duplicate_memory(
-            "project",
-            "  api_keys parse failure in phase export ",
-            "Different summary",
-            &existing,
-        ));
+        assert!(
+            near_duplicate(
+                "project",
+                "  api_keys parse failure in phase export ",
+                "Different summary",
+                &existing,
+            )
+            .is_some()
+        );
 
         // Near-duplicate token overlap (>= 0.75 Jaccard)
-        assert!(is_near_duplicate_memory(
-            "project",
-            "API_KEYS parse failure Phase export",
-            "Store API_KEYS unquoted CSV name key pairs Docker Compose",
-            &existing,
-        ));
+        assert!(
+            near_duplicate(
+                "project",
+                "API_KEYS parse failure Phase export",
+                "Store API_KEYS unquoted CSV name key pairs Docker Compose",
+                &existing,
+            )
+            .is_some()
+        );
 
         // Different scope is allowed
-        assert!(!is_near_duplicate_memory(
-            "global",
-            "API_KEYS parse failure in Phase export",
-            "Store API_KEYS as unquoted CSV name key pairs for Docker Compose",
-            &existing,
-        ));
+        assert!(
+            near_duplicate(
+                "global",
+                "API_KEYS parse failure in Phase export",
+                "Store API_KEYS as unquoted CSV name key pairs for Docker Compose",
+                &existing,
+            )
+            .is_none()
+        );
 
         // Distinct topic in same scope is allowed
-        assert!(!is_near_duplicate_memory(
-            "project",
-            "Qdrant collection uses org namespace",
-            "Intelligence service isolates vectors per organization id",
-            &existing,
-        ));
+        assert!(
+            near_duplicate(
+                "project",
+                "Qdrant collection uses org namespace",
+                "Intelligence service isolates vectors per organization id",
+                &existing,
+            )
+            .is_none()
+        );
     }
 }
