@@ -12,7 +12,8 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 use super::replacements::{
-    correction_note, drop_resolved_corrections, forget_corrections_locked, parse_corrections,
+    correction_note, drop_resolved_corrections, forget_corrections_by_locked,
+    forget_corrections_locked, parse_corrections,
 };
 use super::sessions::{display_client_name, display_host_name};
 
@@ -180,6 +181,31 @@ fn normalized_to_memory(mem: NormalizedNewMemory, project_name: Option<String>) 
         created_at: mem.created_at.clone(),
         updated_at: mem.created_at,
     }
+}
+
+/// Blanks a deleted memory and drops the corrections a retired memory left on others.
+/// Returns the deletion time, or `None` when the memory is not deleted.
+fn retire_memory_locked(
+    conn: &Connection,
+    mem: &mut Memory,
+    was_archived: bool,
+) -> Result<Option<String>> {
+    if mem.status == "deleted" {
+        mem.title.clear();
+        mem.summary.clear();
+        mem.content.clear();
+        mem.files.clear();
+        mem.tags.clear();
+        mem.superseded_by = None;
+        mem.corrections.clear();
+        forget_corrections_locked(conn, &mem.id, &mem.updated_at)?;
+        return Ok(Some(mem.updated_at.clone()));
+    }
+    if mem.status == "archived" && !was_archived {
+        // An archived memory is no longer recalled, so it must not keep warning others.
+        forget_corrections_by_locked(conn, &mem.id, &mem.updated_at)?;
+    }
+    Ok(None)
 }
 
 impl MemoryDb {
@@ -421,6 +447,7 @@ impl MemoryDb {
         let Some(mut mem) = existing else {
             return Ok(None);
         };
+        let was_archived = mem.status == "archived";
         let text_changed = patch.title.is_some()
             || patch.summary.is_some()
             || patch.content.is_some()
@@ -462,19 +489,7 @@ impl MemoryDb {
             patch.dismiss_correction_by.as_deref(),
             text_changed,
         );
-        let deleted_at = if mem.status == "deleted" {
-            mem.title.clear();
-            mem.summary.clear();
-            mem.content.clear();
-            mem.files.clear();
-            mem.tags.clear();
-            mem.superseded_by = None;
-            mem.corrections.clear();
-            forget_corrections_locked(&tx, id, &mem.updated_at)?;
-            Some(mem.updated_at.clone())
-        } else {
-            None
-        };
+        let deleted_at = retire_memory_locked(&tx, &mut mem, was_archived)?;
 
         let files_json = serde_json::to_string(&mem.files)?;
         let tags_json = serde_json::to_string(&mem.tags)?;

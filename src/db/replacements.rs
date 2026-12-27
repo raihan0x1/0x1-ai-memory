@@ -102,6 +102,11 @@ pub(super) fn forget_corrections_locked(conn: &Connection, id: &str, now: &str) 
         "UPDATE memories SET corrections_json = '[]' WHERE id = ?1 AND corrections_json != '[]'",
         params![id],
     )?;
+    forget_corrections_by_locked(conn, id, now)
+}
+
+/// Clears every correction that came from this memory.
+pub(super) fn forget_corrections_by_locked(conn: &Connection, id: &str, now: &str) -> Result<()> {
     let quoting: Vec<(String, String)> = conn
         .prepare(
             "SELECT id, corrections_json FROM memories

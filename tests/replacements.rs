@@ -405,6 +405,24 @@ async fn corrections_end_with_their_cause() {
     env.db.delete_memory(&third).unwrap();
     assert!(env.get(&old).corrections.is_empty());
 
+    // Archiving it does too, but the archived memory keeps its own corrections.
+    let archived = save(&env.db, "proj_a", "active", "Wrong note", NEW);
+    correct(&env.db, &archived, &old);
+    assert_eq!(correct(&env.db, &archived, &second).len(), 1);
+    let later = save(&env.db, "proj_a", "active", "Later note", NEW);
+    correct(&env.db, &later, &archived);
+    let archive = |id: &str| {
+        let patch = UpdateMemoryInput {
+            status: Some("archived".into()),
+            ..Default::default()
+        };
+        env.db.update_memory(id, patch).unwrap();
+    };
+    archive(&archived);
+    assert!(env.get(&old).corrections.is_empty());
+    assert!(env.get(&second).corrections.is_empty());
+    assert_eq!(env.get(&archived).corrections.len(), 1);
+
     // Editing the outdated phrase away resolves it.
     correct(&env.db, &second, &old);
     env.db
