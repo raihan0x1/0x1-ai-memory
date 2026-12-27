@@ -1307,6 +1307,15 @@ fn summarize_distill_result(parsed: &serde_json::Value) -> String {
             None => summary.push_str(&format!(" · {skipped} skipped")),
         }
     }
+    let unchecked = parsed
+        .get("unchecked")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if unchecked > 0 {
+        summary.push_str(&format!(
+            " · {unchecked} saved without review (check failed)"
+        ));
+    }
     summary
 }
 

@@ -92,6 +92,10 @@ _Avoid_: Outdated, deleted, archived
 A warning attached to a still active memory that a newer memory replaced one phrase of it; the original text stays unchanged and every **Recall** shows both.
 _Avoid_: Edit, patch, amendment
 
+**Memory Review**:
+The Daemon's check of one distilled memory against its session events before storing it, which keeps out guesses, contradicted claims, and notes that only matter right now.
+_Avoid_: Filter, validation, quality gate
+
 **Replacement Check**:
 The Daemon's background comparison of one new memory with similar older ones, which ends in **Superseded** memories, **Corrections**, or no change.
 _Avoid_: Conflict detection, deduplication

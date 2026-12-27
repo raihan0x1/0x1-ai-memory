@@ -1991,6 +1991,20 @@ impl TmpPathHelper for tempfile::TempDir {
     }
 }
 
+/// The mock's answer to the review of a distilled memory: nothing wrong, so store it.
+fn accepted_review(body: &Value) -> Option<axum::Json<Value>> {
+    let system = body["messages"][0]["content"].as_str()?;
+    system
+        .starts_with("A coding agent wants to save a NOTE")
+        .then(|| {
+            let review = json!({"unsure": "no", "events": "fine", "lasts": "yes"});
+            axum::Json(json!({
+                "choices": [{ "message": { "content": review.to_string() } }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0 }
+            }))
+        })
+}
+
 #[tokio::test]
 async fn distillation_sends_every_event_once_and_guards_supersede() {
     use axum::{Router, extract::Request as AxumRequest, routing::post};
@@ -2011,6 +2025,9 @@ async fn distillation_sends_every_event_once_and_guards_supersede() {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                if let Some(accepted) = accepted_review(&payload) {
+                    return accepted;
+                }
                 prompts_srv.lock().unwrap().push(user);
                 let content = json!({"memories": [{
                     "scope": "project",
@@ -2504,7 +2521,10 @@ async fn distill_results_are_stored_events_that_never_revive_a_session() {
 
     let mock_router = Router::new().route(
         "/v1/chat/completions",
-        post(|| async {
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            if let Some(accepted) = accepted_review(&body) {
+                return accepted;
+            }
             let content = json!({"memories": [{
                 "scope": "project", "type": "decision", "title": "Queue retries",
                 "summary": "Retries go through the queue", "content": "Details."
@@ -6544,10 +6564,13 @@ async fn retry_rechecks_blocking_conditions_defers_without_attempt_and_succeeds_
     let llm_hits_server = llm_hits.clone();
     let mock_router = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |axum::Json(body): axum::Json<Value>| {
             let should_fail = should_fail_server.clone();
             let llm_hits = llm_hits_server.clone();
             async move {
+                if let Some(accepted) = accepted_review(&body) {
+                    return (StatusCode::OK, accepted);
+                }
                 llm_hits.fetch_add(1, Ordering::SeqCst);
                 if should_fail.load(Ordering::SeqCst) {
                     return (
@@ -6678,9 +6701,12 @@ async fn processed_handles_zero_memories_partial_invalid_items_and_duplicate_rep
     let llm_hits_server = llm_hits.clone();
     let mock_router = Router::new().route(
         "/v1/chat/completions",
-        post(move || {
+        post(move |axum::Json(body): axum::Json<Value>| {
             let llm_hits = llm_hits_server.clone();
             async move {
+                if let Some(accepted) = accepted_review(&body) {
+                    return accepted;
+                }
                 let hit = llm_hits.fetch_add(1, Ordering::SeqCst) + 1;
                 let content = match hit {
                     1 => json!({ "memories": [] }),

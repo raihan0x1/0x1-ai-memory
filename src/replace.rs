@@ -16,6 +16,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use tokio::sync::broadcast;
 
+const OPERATION: &str = "replace";
 const CHECKS_PER_SWEEP: usize = 3;
 const MAX_CLAIMS: usize = 10;
 
@@ -110,10 +111,12 @@ fn accept(new: &Memory, old: &Memory, claim: &Claim, check: &Verification) -> Op
     })
 }
 
-async fn ask<T: serde::de::DeserializeOwned>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ask<T: serde::de::DeserializeOwned>(
     db: &MemoryDb,
     llm: &MemoryLlmClient,
     settings: &Settings,
+    operation: &str,
     session_id: Option<&str>,
     system: &str,
     user: &str,
@@ -126,7 +129,7 @@ async fn ask<T: serde::de::DeserializeOwned>(
         Ok(raw) => parse_extraction_value(raw.text.trim())
             .ok()
             .and_then(|value| serde_json::from_value(value).ok())
-            .ok_or_else(|| "The model response was not a valid replacement check".to_string()),
+            .ok_or_else(|| "The model response was not a valid check".to_string()),
         Err(error) => Err(failure_from_anyhow(error).message),
     };
     let usage = raw.ok();
@@ -134,7 +137,7 @@ async fn ask<T: serde::de::DeserializeOwned>(
     let _ = db.record_usage(&UsageRecord {
         provider: &settings.provider,
         model: &settings.model,
-        operation: "replace",
+        operation,
         input_tokens: usage.map_or(0, |u| u.input_tokens),
         output_tokens: usage.map_or(0, |u| u.output_tokens),
         cache_read_tokens: usage.map_or(0, |u| u.cache_read_tokens),
@@ -169,7 +172,17 @@ async fn judge(
         render(new, 700),
         older.join("\n\n")
     );
-    let judgment: Judgment = ask(db, llm, settings, session_id, JUDGE_PROMPT, &user, 1500).await?;
+    let judgment: Judgment = ask(
+        db,
+        llm,
+        settings,
+        OPERATION,
+        session_id,
+        JUDGE_PROMPT,
+        &user,
+        1500,
+    )
+    .await?;
 
     let mut seen = HashSet::new();
     let claims = judgment
@@ -193,8 +206,17 @@ async fn judge(
             redact_secrets(&claim.quote),
             render(new, 1500)
         );
-        let check: Verification =
-            ask(db, llm, settings, session_id, VERIFY_PROMPT, &user, 300).await?;
+        let check: Verification = ask(
+            db,
+            llm,
+            settings,
+            OPERATION,
+            session_id,
+            VERIFY_PROMPT,
+            &user,
+            300,
+        )
+        .await?;
         replacements.extend(accept(new, old, &claim, &check));
     }
     Ok(replacements)

@@ -911,17 +911,25 @@ fn resolve_completion_cost(
 /// Renders the prompt's event lines and returns how many leading events it included,
 /// so the caller marks only those as Processed and leaves the rest pending.
 pub fn distill_events_block(events: &[RawEvent]) -> (String, usize) {
+    events_block(&events[..events.len().min(30)], 900, 7_500)
+}
+
+pub(crate) fn events_block(
+    events: &[RawEvent],
+    per_event_chars: usize,
+    max_len: usize,
+) -> (String, usize) {
     let mut block = String::new();
     let mut included = 0;
-    for ev in events.iter().take(30) {
+    for ev in events {
         let tool = ev.tool_name.as_deref().unwrap_or("-");
-        let snippet = truncate_head_tail(&redact_secrets(&ev.payload_json), 900);
+        let snippet = truncate_head_tail(&redact_secrets(&ev.payload_json), per_event_chars);
         block.push_str(&format!(
             "[{} | tool:{}] {}\n",
             ev.event_type, tool, snippet
         ));
         included += 1;
-        if block.len() > 7_500 {
+        if block.len() > max_len {
             break;
         }
     }
