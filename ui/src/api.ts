@@ -164,6 +164,7 @@ export const api = {
       tags: string[];
       files: string[];
       superseded_by: string;
+      dismiss_correction_by: string;
     }>,
   ) =>
     req<{ memory: MemoryDetail }>(`/api/memories/${encodeURIComponent(id)}`, {

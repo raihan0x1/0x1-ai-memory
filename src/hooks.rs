@@ -583,14 +583,15 @@ fn format_prompt_recall_lines(hits: &[MemoryHit], current_project_id: Option<&st
             _ => String::new(),
         };
         lines.push_str(&format!(
-            "- [{}|{}{}] {}: {} ({}; id:{})\n",
+            "- [{}|{}{}] {}: {} ({}; id:{}){}\n",
             h.source_client,
             h.memory_type,
             origin,
             h.title,
             h.summary,
             memory_when(&h.updated_at, &now, "this recall"),
-            h.id
+            h.id,
+            crate::db::correction_note(&h.corrections)
         ));
     }
     lines
@@ -1590,6 +1591,7 @@ mod tests {
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,
             last_recalled_clients: Vec::new(),
@@ -1597,6 +1599,26 @@ mod tests {
             score,
             explain: Some(explain),
         }
+    }
+
+    #[test]
+    fn prompt_recall_line_carries_the_latest_correction() {
+        let mut hit = make_test_hit("m1", "active", 1.0, Default::default());
+        hit.corrections = ["first", "second"]
+            .map(|quote| crate::models::MemoryCorrection {
+                quote: quote.into(),
+                now: "It\nchanged".into(),
+                by_memory_id: "mem_new".into(),
+                created_at: String::new(),
+            })
+            .into();
+        let lines = format_prompt_recall_lines(&[hit], None);
+        assert!(
+            lines.contains(
+                "id:m1) ⚠ Possibly outdated: \"second\". Newer: It changed (id:mem_new; +1 more in memory_get)"
+            ),
+            "{lines}"
+        );
     }
 
     #[tokio::test]

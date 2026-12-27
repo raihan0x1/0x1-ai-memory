@@ -53,6 +53,18 @@ pub struct RawEvent {
     pub failure_reason: Option<String>,
 }
 
+/// A newer memory's claim that one phrase of an older, still active memory no longer holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCorrection {
+    /// The outdated phrase, as written in the older memory.
+    pub quote: String,
+    /// The current fact.
+    pub now: String,
+    /// The newer memory the correction came from.
+    pub by_memory_id: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
     pub id: String,
@@ -69,6 +81,8 @@ pub struct Memory {
     pub tags: Vec<String>,
     pub status: String, // "active" | "pinned" | "superseded" | "archived" | "deleted"
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<MemoryCorrection>,
     #[serde(default)]
     pub recall_count: i64,
     #[serde(default)]
@@ -109,6 +123,8 @@ pub struct MemoryHit {
     pub tags: Vec<String>,
     #[serde(default)]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<MemoryCorrection>,
     #[serde(default)]
     pub recall_count: i64,
     #[serde(default)]
@@ -137,7 +153,7 @@ pub struct NewMemoryInput {
     pub supersedes_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateMemoryInput {
     pub status: Option<String>,
     pub title: Option<String>,
@@ -146,6 +162,9 @@ pub struct UpdateMemoryInput {
     pub files: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
     pub superseded_by: Option<String>,
+    /// Removes the correction that came from this memory ID.
+    #[serde(default)]
+    pub dismiss_correction_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

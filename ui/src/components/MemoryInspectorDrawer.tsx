@@ -468,6 +468,21 @@ export function MemoryInspectorDrawer({
     }
   }
 
+  async function handleDismissCorrection(byMemoryId: string) {
+    if (!mem) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updateMemory(mem.id, { dismiss_correction_by: byMemoryId });
+      await Promise.all([reloadContext(), onMutated()]);
+      setSaveNotice('Correction removed.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to remove the correction');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function openSupersedePicker() {
     if (!mem) return;
     setSupersedeOpen(true);
@@ -697,6 +712,31 @@ export function MemoryInspectorDrawer({
                   {!isEditing ? (
                     <>
                       <h2 className="reader-title">{mem.title}</h2>
+
+                      {mem.corrections?.map((c) => (
+                        <div key={c.by_memory_id} className="callout warn">
+                          <span>
+                            Possibly outdated: “{c.quote}”. Newer: {c.now}
+                          </span>
+                          <div className="head-actions">
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              onClick={() => onSelectMemory(c.by_memory_id)}
+                            >
+                              Open newer memory
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-subtle"
+                              disabled={saving}
+                              onClick={() => void handleDismissCorrection(c.by_memory_id)}
+                            >
+                              Remove correction
+                            </button>
+                          </div>
+                        </div>
+                      ))}
 
                       <div className="stack-sm" style={{ gap: '6px' }}>
                         <span className="field-hint">Summary (included in Briefing)</span>

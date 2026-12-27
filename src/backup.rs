@@ -2,6 +2,7 @@
 
 use crate::config::write_atomic_file;
 use crate::db::MemoryDb;
+use crate::models::MemoryCorrection;
 use crate::project::normalize_remote_url;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -98,6 +99,11 @@ pub struct PortableMemory {
     pub status: String,
     #[serde(default)]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<MemoryCorrection>,
+    /// When `corrections` last changed; merged separately from `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrected_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -179,6 +185,8 @@ pub struct ImportReport {
     pub memories_skipped_older: usize,
     pub memories_tombstoned: usize,
     pub recall_stats_merged: usize,
+    #[serde(default)]
+    pub corrections_merged: usize,
     pub embeddings_queued_hint: usize,
     #[serde(default)]
     pub unmapped_local_projects: Vec<String>,
@@ -559,6 +567,7 @@ pub fn import_portable_bundle(
         + preview.memories_updated
         + preview.memories_tombstoned
         + preview.recall_stats_merged
+        + preview.corrections_merged
         > 0;
 
     let backup_path = if opts.create_safety_backup && would_mutate {
@@ -984,6 +993,7 @@ mod tests {
                 files: None,
                 tags: None,
                 superseded_by: None,
+                dismiss_correction_by: None,
             },
         )
         .unwrap();

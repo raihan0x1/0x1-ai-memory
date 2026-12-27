@@ -356,6 +356,7 @@ fn update_memory_invalidates_stale_vector_and_marks_unembedded() {
             files: None,
             tags: None,
             superseded_by: None,
+            dismiss_correction_by: None,
         },
     )
     .unwrap();

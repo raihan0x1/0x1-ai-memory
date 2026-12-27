@@ -781,6 +781,9 @@ export function StreamPage({
                                   {m.status === 'pinned' ? (
                                     <span className="tag accent">pinned</span>
                                   ) : null}
+                                  {m.corrections?.length ? (
+                                    <span className="tag warn">possibly outdated</span>
+                                  ) : null}
                                   <span className="meta-item">
                                     {m.scope === 'global'
                                       ? 'global'

@@ -21,6 +21,15 @@ fn rel_project_path(proj_id: &str, encrypted: bool) -> Result<String> {
     Ok(format!("projects/{proj_id}.{ext}"))
 }
 
+fn has_unredacted_secret(m: &PortableMemory) -> bool {
+    [&m.title, &m.summary, &m.content]
+        .into_iter()
+        .chain(&m.files)
+        .chain(&m.tags)
+        .chain(m.corrections.iter().flat_map(|c| [&c.quote, &c.now]))
+        .any(|text| redact_secrets(text) != *text)
+}
+
 fn rel_memory_path(mem: &PortableMemory, encrypted: bool) -> Result<String> {
     if !is_safe_record_id(&mem.id) {
         anyhow::bail!("Unsafe memory id '{}'", mem.id);
@@ -607,12 +616,7 @@ pub fn verify_vault_at_paths(vault_dir: &Path, key_path: &Path) -> Result<VaultV
         };
         match serde_json::from_slice::<PortableMemory>(&plain) {
             Ok(m) => {
-                let secret_found = [&m.title, &m.summary, &m.content]
-                    .iter()
-                    .any(|s| redact_secrets(s) != **s)
-                    || m.files.iter().any(|f| redact_secrets(f) != *f)
-                    || m.tags.iter().any(|t| redact_secrets(t) != *t);
-                if secret_found {
+                if has_unredacted_secret(&m) {
                     rep.secret_leaks += 1;
                     rep.issues.push(format!(
                         "Unredacted secret pattern detected in {rel_str} (memory '{}')",

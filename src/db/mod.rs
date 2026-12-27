@@ -2,6 +2,7 @@ mod client_usage;
 mod graph;
 mod memories;
 mod portable;
+mod replacements;
 mod search;
 mod sessions;
 mod usage;
@@ -10,6 +11,8 @@ mod usage;
 mod tests;
 
 pub use memories::{DistilledMemoryWrite, HandoffSession};
+pub use replacements::{Replacement, ReplacementCheck};
+pub(crate) use replacements::{contains_normalized, correction_note};
 pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
     BatchFailureOutcome, display_client_name, display_host_name, raw_event_stream_event,
@@ -258,6 +261,14 @@ impl MemoryDb {
                 embedded_at TEXT NOT NULL
             );
 
+            -- New memories waiting to be compared with older ones. Local to this machine.
+            CREATE TABLE IF NOT EXISTS replacement_checks (
+                memory_id TEXT PRIMARY KEY,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_mem_emb_meta_sig
                 ON memory_embeddings_meta(model_sig);
             "
@@ -336,6 +347,13 @@ impl MemoryDb {
             ensure_column_locked(&conn, "sessions", col, ddl)?;
         }
         ensure_column_locked(&conn, "memories", "deleted_at", "deleted_at TEXT")?;
+        ensure_column_locked(
+            &conn,
+            "memories",
+            "corrections_json",
+            "corrections_json TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        ensure_column_locked(&conn, "memories", "corrected_at", "corrected_at TEXT")?;
         ensure_column_locked(
             &conn,
             "usage_ledger",

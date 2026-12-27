@@ -1,6 +1,7 @@
 #![deny(clippy::string_slice)]
 
 use super::MemoryDb;
+use super::replacements::{clean_corrections, forget_corrections_locked, parse_corrections};
 use crate::backup::{
     ExportOptions, ImportReport, PORTABLE_SCHEMA_VERSION, PortableBundle, PortableMemory,
     PortableProject, PortableRecallStat, is_project_export_allowed, opt_normalized_remote,
@@ -78,10 +79,24 @@ impl MemoryDb {
 
         let mut mem_stmt = conn.prepare(
             "SELECT id, scope, project_id, source_client, memory_type, title, summary, content,
-                    files_json, tags_json, status, superseded_by, created_at, updated_at, deleted_at
+                    files_json, tags_json, status, superseded_by, created_at, updated_at, deleted_at,
+                    corrections_json, corrected_at
              FROM memories
              ORDER BY id ASC",
         )?;
+        // A correction quotes its source memory, so it follows that memory's privacy.
+        let private_sources: HashSet<String> = conn
+            .prepare("SELECT id, project_id FROM memories WHERE project_id IS NOT NULL")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, pid)| {
+                all_privacy
+                    .get(pid)
+                    .is_some_and(|mode| !is_project_export_allowed(mode, opts.include_local_only))
+            })
+            .map(|(id, _)| id)
+            .collect();
         let mut memories = Vec::new();
         let mut exported_active_ids = HashSet::new();
         let rows = mem_stmt.query_map([], |r| {
@@ -103,6 +118,8 @@ impl MemoryDb {
                 r.get::<_, String>(12)?,
                 r.get::<_, String>(13)?,
                 r.get::<_, Option<String>>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, Option<String>>(16)?,
             ))
         })?;
         for row in rows {
@@ -122,6 +139,8 @@ impl MemoryDb {
                 created_at,
                 updated_at,
                 deleted_at,
+                corrections_json,
+                corrected_at,
             ) = row?;
 
             let status = normalize_status(Some(&raw_status)).to_string();
@@ -169,6 +188,8 @@ impl MemoryDb {
                     tags: Vec::new(),
                     status: "deleted".into(),
                     superseded_by: None,
+                    corrections: Vec::new(),
+                    corrected_at: None,
                     created_at,
                     updated_at: updated_at.clone(),
                     deleted_at: deleted_at.or(Some(updated_at)),
@@ -198,6 +219,11 @@ impl MemoryDb {
                         .collect(),
                     status,
                     superseded_by,
+                    corrections: clean_corrections(parse_corrections(&corrections_json))
+                        .into_iter()
+                        .filter(|c| !private_sources.contains(&c.by_memory_id))
+                        .collect(),
+                    corrected_at,
                     created_at,
                     updated_at,
                     deleted_at: None,
@@ -322,6 +348,62 @@ struct ExistingMemoryRow {
     status: String,
     superseded_by: Option<String>,
     updated_at: String,
+}
+
+/// Corrections carry their own timestamp: they must not refresh `updated_at`, which would make an
+/// outdated memory rank as recent, so they cannot ride on the row's last-write-wins merge.
+fn merge_corrections(
+    conn: &Connection,
+    bundle: &PortableBundle,
+    report: &mut ImportReport,
+) -> Result<()> {
+    for mem in &bundle.memories {
+        let Some(incoming_at) = mem.corrected_at.as_deref() else {
+            continue;
+        };
+        let local: Option<(Option<String>, String)> = conn
+            .query_row(
+                "SELECT corrected_at, corrections_json FROM memories
+                 WHERE id = ?1 AND status != 'deleted'",
+                params![mem.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((local_at, local_json)) = local else {
+            continue;
+        };
+        if local_at
+            .as_deref()
+            .is_some_and(|at| compare_timestamps(incoming_at, at) != Ordering::Greater)
+        {
+            continue;
+        }
+        let merged = serde_json::to_string(&clean_corrections(mem.corrections.clone()))?;
+        conn.execute(
+            "UPDATE memories SET corrections_json = ?2, corrected_at = ?3 WHERE id = ?1",
+            params![mem.id, merged, incoming_at],
+        )?;
+        if merged != local_json {
+            report.corrections_merged += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Runs after `merge_corrections`, so an incoming correction cannot outlive its deleted source.
+fn forget_deleted(conn: &Connection, ids: &HashSet<String>, now: &str) -> Result<()> {
+    for id in ids {
+        // A tombstone that lost to a newer local row leaves the memory alive.
+        let deleted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1 AND status = 'deleted')",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if deleted {
+            forget_corrections_locked(conn, id, now)?;
+        }
+    }
+    Ok(())
 }
 
 fn run_import_tx(
@@ -710,6 +792,8 @@ fn run_import_tx(
         }
     }
     drop(select_stmt);
+    merge_corrections(&tx, bundle, &mut report)?;
+    forget_deleted(&tx, &touched_deleted_ids, &now_fallback)?;
 
     // Monotonic merge for recall stats.
     for rs in &bundle.recall_stats {

@@ -368,6 +368,7 @@ async fn two_laptop_git_bare_repo_sync_tombstones_lww_and_local_only_gate() {
                     files: None,
                     tags: None,
                     superseded_by: None,
+                    dismiss_correction_by: None,
                 },
             )
             .unwrap();
@@ -401,6 +402,7 @@ async fn two_laptop_git_bare_repo_sync_tombstones_lww_and_local_only_gate() {
                     files: None,
                     tags: None,
                     superseded_by: None,
+                    dismiss_correction_by: None,
                 },
             )
             .unwrap();

@@ -504,6 +504,7 @@ async fn prepare_extracted_writes(
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,
             last_recalled_clients: Vec::new(),
@@ -739,6 +740,7 @@ pub async fn run_periodic_maintenance(
     };
 
     sweep_queued_sessions(db, embedder, llm, events_tx, &settings, clock).await;
+    crate::replace::run_replacement_checks(db, embedder, llm, events_tx, &settings, clock).await;
 
     // 2. Backfill missing vectors (skip local_only rows when external API is enabled, avoid retry storms).
     if settings.embedding_mode != "fts_only" {
@@ -838,6 +840,7 @@ mod tests {
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,
             last_recalled_clients: Vec::new(),

@@ -11,6 +11,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+use super::replacements::{
+    correction_note, drop_resolved_corrections, forget_corrections_locked, parse_corrections,
+};
 use super::sessions::{display_client_name, display_host_name};
 
 #[derive(Debug, Clone)]
@@ -145,6 +148,12 @@ fn write_normalized_memory(
             params![old_id, mem.id, mem.created_at, mem.scope, mem.project_id],
         )?;
     }
+    if matches!(mem.status.as_str(), "active" | "pinned") {
+        tx.execute(
+            "INSERT OR IGNORE INTO replacement_checks(memory_id, created_at) VALUES (?1, ?2)",
+            params![mem.id, mem.created_at],
+        )?;
+    }
     Ok(())
 }
 
@@ -164,6 +173,7 @@ fn normalized_to_memory(mem: NormalizedNewMemory, project_name: Option<String>) 
         tags: mem.tags,
         status: mem.status,
         superseded_by: None,
+        corrections: Vec::new(),
         recall_count: 0,
         last_recalled_at: None,
         last_recalled_clients: Vec::new(),
@@ -447,6 +457,11 @@ impl MemoryDb {
             };
         }
         mem.updated_at = Utc::now().to_rfc3339();
+        let corrections_changed = drop_resolved_corrections(
+            &mut mem,
+            patch.dismiss_correction_by.as_deref(),
+            text_changed,
+        );
         let deleted_at = if mem.status == "deleted" {
             mem.title.clear();
             mem.summary.clear();
@@ -454,6 +469,8 @@ impl MemoryDb {
             mem.files.clear();
             mem.tags.clear();
             mem.superseded_by = None;
+            mem.corrections.clear();
+            forget_corrections_locked(&tx, id, &mem.updated_at)?;
             Some(mem.updated_at.clone())
         } else {
             None
@@ -464,7 +481,9 @@ impl MemoryDb {
         tx.execute(
             "UPDATE memories
              SET title = ?2, summary = ?3, content = ?4, files_json = ?5, tags_json = ?6,
-                 status = ?7, superseded_by = ?8, updated_at = ?9, deleted_at = ?10
+                 status = ?7, superseded_by = ?8, updated_at = ?9, deleted_at = ?10,
+                 corrections_json = ?11,
+                 corrected_at = CASE WHEN ?12 THEN ?9 ELSE corrected_at END
              WHERE id = ?1",
             params![
                 mem.id,
@@ -476,7 +495,9 @@ impl MemoryDb {
                 mem.status,
                 mem.superseded_by,
                 mem.updated_at,
-                deleted_at
+                deleted_at,
+                serde_json::to_string(&mem.corrections)?,
+                corrections_changed
             ],
         )?;
         if text_changed || mem.status == "deleted" {
@@ -528,10 +549,12 @@ impl MemoryDb {
             tx.execute(
                 "UPDATE memories
                  SET title = '', summary = '', content = '', files_json = '[]', tags_json = '[]',
-                     status = 'deleted', superseded_by = NULL, updated_at = ?2, deleted_at = ?2
+                     status = 'deleted', superseded_by = NULL, updated_at = ?2, deleted_at = ?2,
+                     corrections_json = '[]'
                  WHERE id = ?1",
                 params![id, now],
             )?;
+            forget_corrections_locked(&tx, id, &now)?;
             tx.commit()?;
             Ok(true)
         } else {
@@ -663,7 +686,8 @@ pub(super) const MEMORY_SELECT: &str = "
     SELECT m.id, m.scope, m.project_id, p.name, m.session_id, m.source_client,
            m.memory_type, m.title, m.summary, m.content, m.files_json, m.tags_json,
            m.status, m.superseded_by, m.created_at, m.updated_at,
-           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]')
+           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
+           m.corrections_json
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -673,7 +697,8 @@ pub(super) const MEMORY_HIT_SELECT: &str = "
     SELECT m.id, m.scope, m.project_id, p.name, m.session_id, m.source_client,
            m.memory_type, m.title, m.summary, m.status, m.files_json, m.tags_json,
            m.superseded_by, m.updated_at,
-           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]')
+           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
+           m.corrections_json
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -684,7 +709,8 @@ pub(super) const GRAPH_NODE_SELECT: &str = "
            m.id, m.scope, m.project_id, p.name, m.session_id, m.source_client,
            m.memory_type, m.title, m.summary, m.status, m.files_json, m.tags_json,
            m.superseded_by, m.updated_at,
-           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]')
+           COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
+           m.corrections_json
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -711,6 +737,7 @@ pub(crate) fn memory_to_hit(m: &Memory, score: f64) -> MemoryHit {
         files: m.files.clone(),
         tags: m.tags.clone(),
         superseded_by: m.superseded_by.clone(),
+        corrections: m.corrections.clone(),
         recall_count: m.recall_count,
         last_recalled_at: m.last_recalled_at.clone(),
         last_recalled_clients: m.last_recalled_clients.clone(),
@@ -746,6 +773,7 @@ fn row_to_memory_hit_offset(
         recall_count: r.get(offset + 14)?,
         last_recalled_at: r.get(offset + 15)?,
         last_recalled_clients: serde_json::from_str(&clients_json).unwrap_or_default(),
+        corrections: parse_corrections(&r.get::<_, String>(offset + 17)?),
         score,
         explain: None,
     })
@@ -824,7 +852,8 @@ fn query_handoff_sessions_locked(
          ORDER BY created_at DESC, id DESC LIMIT 10",
     )?;
     let mut mem_stmt = conn.prepare(
-        "SELECT id, title FROM memories
+        "SELECT id, title || CASE WHEN corrections_json != '[]' THEN ' (possibly outdated)' ELSE '' END
+         FROM memories
          WHERE session_id = ?1 AND status IN ('active', 'pinned')
          ORDER BY updated_at DESC LIMIT 5",
     )?;
@@ -1003,7 +1032,7 @@ fn build_briefing_locked(
 
     // 1. Pinned memories (project + global)
     let mut stmt = conn.prepare(
-        "SELECT id, source_client, memory_type, status, title, summary, updated_at
+        "SELECT id, source_client, memory_type, status, title, summary, updated_at, corrections_json
          FROM memories
          WHERE status = 'pinned' AND (scope = 'global' OR project_id = ?1)
          ORDER BY updated_at DESC LIMIT 5",
@@ -1018,19 +1047,21 @@ fn build_briefing_locked(
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .filter_map(Result::ok)
     {
         if seen.insert(row.0.clone()) {
             let line = format!(
-                "- [pinned|{}|{}] {} — {} ({}; id:{})",
+                "- [pinned|{}|{}] {} — {} ({}; id:{}){}",
                 row.1,
                 row.2,
                 row.4,
                 row.5,
                 when(&row.6),
-                row.0
+                row.0,
+                correction_note(&parse_corrections(&row.7))
             );
             pinned_items.push(CandidateLine {
                 item: BriefingItemBreakdown {
@@ -1049,7 +1080,7 @@ fn build_briefing_locked(
 
     // 2. Global user preferences
     let mut stmt = conn.prepare(
-        "SELECT id, source_client, memory_type, status, title, summary, updated_at
+        "SELECT id, source_client, memory_type, status, title, summary, updated_at, corrections_json
          FROM memories
          WHERE scope = 'global' AND status = 'active'
          ORDER BY updated_at DESC LIMIT 4",
@@ -1064,18 +1095,20 @@ fn build_briefing_locked(
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?
         .filter_map(Result::ok)
     {
         if seen.insert(row.0.clone()) {
             let line = format!(
-                "- [{}|{}] {} ({}; id:{})",
+                "- [{}|{}] {} ({}; id:{}){}",
                 row.1,
                 row.2,
                 row.4,
                 when(&row.6),
-                row.0
+                row.0,
+                correction_note(&parse_corrections(&row.7))
             );
             global_items.push(CandidateLine {
                 item: BriefingItemBreakdown {
@@ -1095,7 +1128,7 @@ fn build_briefing_locked(
     // 3. Recent cross-client active project memories
     if let Some(pid) = project_id {
         let mut stmt = conn.prepare(
-            "SELECT id, source_client, memory_type, status, title, summary, updated_at
+            "SELECT id, source_client, memory_type, status, title, summary, updated_at, corrections_json
              FROM memories
              WHERE project_id = ?1 AND status = 'active'
              ORDER BY updated_at DESC LIMIT 8",
@@ -1110,19 +1143,21 @@ fn build_briefing_locked(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })?
             .filter_map(Result::ok)
         {
             if seen.insert(row.0.clone()) {
                 let line = format!(
-                    "- [{}|{}] {}: {} ({}; id:{})",
+                    "- [{}|{}] {}: {} ({}; id:{}){}",
                     row.1,
                     row.2,
                     row.4,
                     row.5,
                     when(&row.6),
-                    row.0
+                    row.0,
+                    correction_note(&parse_corrections(&row.7))
                 );
                 project_items.push(CandidateLine {
                     item: BriefingItemBreakdown {
@@ -1381,5 +1416,6 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         recall_count: r.get(16)?,
         last_recalled_at: r.get(17)?,
         last_recalled_clients: serde_json::from_str(&clients_json).unwrap_or_default(),
+        corrections: parse_corrections(&r.get::<_, String>(19)?),
     })
 }
