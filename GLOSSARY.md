@@ -89,7 +89,7 @@ The status of a memory that a newer memory replaced as a whole; it is kept as hi
 _Avoid_: Outdated, deleted, archived
 
 **Correction**:
-A warning attached to a still active memory that a newer memory replaced one phrase of it; the original text stays unchanged and every **Recall** shows both.
+A warning attached to a still active memory that a newer memory replaced one phrase of it; the original text stays unchanged and every **Recall** shows both. On a pinned memory it is a question that only the user settles.
 _Avoid_: Edit, patch, amendment
 
 **Memory Review**:

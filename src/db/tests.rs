@@ -1695,3 +1695,53 @@ fn ensure_column_locked_handles_concurrent_alter_race_and_propagates_real_errors
     // Non-duplicate errors (e.g. missing table) must still propagate.
     assert!(ensure_column_locked(&conn, "no_such_table", "x", "x TEXT").is_err());
 }
+
+#[test]
+fn handoff_skips_prompts_and_sessions_that_say_nothing() {
+    let db = MemoryDb::open_in_memory().unwrap();
+    db.upsert_project(&ProjectIdentity {
+        id: "proj_a".into(),
+        name: "demo".into(),
+        remote_url: None,
+        root_path: "/tmp/demo".into(),
+        branch: None,
+    })
+    .unwrap();
+    let session = |ext_id: &str, prompts: &[&str]| {
+        let sess = db
+            .upsert_session("proj_a", "antigravity", ext_id, None)
+            .unwrap();
+        for prompt in prompts {
+            let payload = serde_json::json!({ "prompt": prompt }).to_string();
+            db.insert_raw_event(&sess.id, "proj_a", "antigravity", "prompt", None, &payload)
+                .unwrap();
+        }
+    };
+    // The oldest session is the useful one: empty ones must not use up its place.
+    session(
+        "useful",
+        &[
+            "fix login",
+            "/launch",
+            "修复登录错误",
+            "yes",
+            "[Image #1]",
+            "ok, gas!",
+        ],
+    );
+    for ext_id in ["empty-1", "empty-2", "empty-3"] {
+        session(
+            ext_id,
+            &["gas", "2", "Iya, lanjut", "[Image #1] [Image #2]"],
+        );
+    }
+
+    let (detail, _, handoffs) = db
+        .build_session_briefing_for_start("proj_a", "current", 900, true)
+        .unwrap();
+    assert_eq!(handoffs.len(), 1, "{}", detail.briefing);
+    assert_eq!(
+        handoffs[0].prompts,
+        ["修复登录错误", "/launch", "fix login"]
+    );
+}

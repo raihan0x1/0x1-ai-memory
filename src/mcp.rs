@@ -114,7 +114,11 @@ pub fn tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "summary": { "type": "string" },
                     "content": { "type": "string" },
-                    "superseded_by": { "type": "string" }
+                    "superseded_by": { "type": "string" },
+                    "dismiss_correction_by": {
+                        "type": "string",
+                        "description": "ID of the newer memory whose 'possibly outdated' warning is wrong; removes that warning"
+                    }
                 }
             }
         }
@@ -414,7 +418,10 @@ async fn execute_tool_call(
                     .get("superseded_by")
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned),
-                dismiss_correction_by: None,
+                dismiss_correction_by: args
+                    .get("dismiss_correction_by")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
             };
             let needs_reembed =
                 patch.title.is_some() || patch.summary.is_some() || patch.content.is_some();

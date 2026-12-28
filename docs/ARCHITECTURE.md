@@ -123,7 +123,7 @@ Total tool definition footprint kept under ~550 tokens:
 2. **`memory_get(ids[])`** — Fetches full `content`, `files`, and `tags` for specific memory IDs.
 3. **`memory_timeline(memory_id, before?, after?)`** — Returns chronological neighboring memories around an anchor ID.
 4. **`memory_save(title, summary, content, type, scope?, project?, files?, tags?, supersedes_id?)`** — Explicitly stores a curated memory (and optionally supersedes an older memory).
-5. **`memory_update(id, status?, title?, summary?, content?, superseded_by?)`** — Pin, edit, archive, or supersede an existing memory.
+5. **`memory_update(id, status?, title?, summary?, content?, superseded_by?, dismiss_correction_by?)`** — Pin, edit, archive, or supersede an existing memory, or remove a wrong Correction.
 
 ---
 

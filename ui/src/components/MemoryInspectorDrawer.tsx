@@ -716,7 +716,8 @@ export function MemoryInspectorDrawer({
                       {mem.corrections?.map((c) => (
                         <div key={c.by_memory_id} className="callout warn">
                           <span>
-                            Possibly outdated: “{c.quote}”. Newer: {c.now}
+                            {mem.status === 'pinned' ? 'Still valid?' : 'Possibly outdated:'}{' '}
+                            “{c.quote}”. Newer: {c.now}
                           </span>
                           <div className="head-actions">
                             <button
@@ -732,8 +733,18 @@ export function MemoryInspectorDrawer({
                               disabled={saving}
                               onClick={() => void handleDismissCorrection(c.by_memory_id)}
                             >
-                              Remove correction
+                              {mem.status === 'pinned' ? 'Still valid' : 'Remove correction'}
                             </button>
+                            {mem.status === 'pinned' ? (
+                              <button
+                                type="button"
+                                className="btn-subtle"
+                                disabled={saving}
+                                onClick={() => void handleStatus('archived')}
+                              >
+                                No, archive it
+                              </button>
+                            ) : null}
                           </div>
                         </div>
                       ))}
