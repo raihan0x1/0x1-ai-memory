@@ -18,6 +18,15 @@ use super::replacements::{
 use super::sessions::{display_client_name, display_host_name};
 
 #[derive(Debug, Clone)]
+pub(crate) struct MemoryMatchRow {
+    pub id: String,
+    pub status: String,
+    pub title: String,
+    pub summary: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct DistilledMemoryWrite {
     pub input: NewMemoryInput,
     pub embedding: Option<EmbeddingVector>,
@@ -174,6 +183,8 @@ fn normalized_to_memory(mem: NormalizedNewMemory, project_name: Option<String>) 
         tags: mem.tags,
         status: mem.status,
         superseded_by: None,
+        stale_at: None,
+        stale_reason: None,
         corrections: Vec::new(),
         recall_count: 0,
         last_recalled_at: None,
@@ -188,7 +199,7 @@ fn normalized_to_memory(mem: NormalizedNewMemory, project_name: Option<String>) 
 fn retire_memory_locked(
     conn: &Connection,
     mem: &mut Memory,
-    was_archived: bool,
+    was_retired: bool,
 ) -> Result<Option<String>> {
     if mem.status == "deleted" {
         mem.title.clear();
@@ -197,12 +208,14 @@ fn retire_memory_locked(
         mem.files.clear();
         mem.tags.clear();
         mem.superseded_by = None;
+        mem.stale_at = None;
+        mem.stale_reason = None;
         mem.corrections.clear();
         forget_corrections_locked(conn, &mem.id, &mem.updated_at)?;
         return Ok(Some(mem.updated_at.clone()));
     }
-    if mem.status == "archived" && !was_archived {
-        // An archived memory is no longer recalled, so it must not keep warning others.
+    if matches!(mem.status.as_str(), "archived" | "stale") && !was_retired {
+        // An archived or stale memory is no longer recalled, so it must not keep warning others.
         forget_corrections_by_locked(conn, &mem.id, &mem.updated_at)?;
     }
     Ok(None)
@@ -447,7 +460,7 @@ impl MemoryDb {
         let Some(mut mem) = existing else {
             return Ok(None);
         };
-        let was_archived = mem.status == "archived";
+        let was_retired = matches!(mem.status.as_str(), "archived" | "stale");
         let text_changed = patch.title.is_some()
             || patch.summary.is_some()
             || patch.content.is_some()
@@ -489,7 +502,7 @@ impl MemoryDb {
             patch.dismiss_correction_by.as_deref(),
             text_changed,
         );
-        let deleted_at = retire_memory_locked(&tx, &mut mem, was_archived)?;
+        let deleted_at = retire_memory_locked(&tx, &mut mem, was_retired)?;
 
         let files_json = serde_json::to_string(&mem.files)?;
         let tags_json = serde_json::to_string(&mem.tags)?;
@@ -564,8 +577,8 @@ impl MemoryDb {
             tx.execute(
                 "UPDATE memories
                  SET title = '', summary = '', content = '', files_json = '[]', tags_json = '[]',
-                     status = 'deleted', superseded_by = NULL, updated_at = ?2, deleted_at = ?2,
-                     corrections_json = '[]'
+                     status = 'deleted', superseded_by = NULL, stale_at = NULL, stale_reason = NULL,
+                     updated_at = ?2, deleted_at = ?2, corrections_json = '[]'
                  WHERE id = ?1",
                 params![id, now],
             )?;
@@ -575,6 +588,17 @@ impl MemoryDb {
         } else {
             Ok(false)
         }
+    }
+
+    /// Marks an existing active/pinned memory as `stale` with date and reason,
+    /// without deleting the row. Skips rows already `stale`, `deleted`, `archived`,
+    /// or `superseded`. Returns `true` if the row was updated.
+    pub fn mark_memory_stale(&self, id: &str, stale_at: &str, stale_reason: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let updated = mark_memory_stale_locked(&tx, id, stale_at, stale_reason)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn memory_timeline(
@@ -702,7 +726,7 @@ pub(super) const MEMORY_SELECT: &str = "
            m.memory_type, m.title, m.summary, m.content, m.files_json, m.tags_json,
            m.status, m.superseded_by, m.created_at, m.updated_at,
            COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
-           m.corrections_json
+           m.corrections_json, m.stale_at, m.stale_reason
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -713,7 +737,7 @@ pub(super) const MEMORY_HIT_SELECT: &str = "
            m.memory_type, m.title, m.summary, m.status, m.files_json, m.tags_json,
            m.superseded_by, m.updated_at,
            COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
-           m.corrections_json
+           m.corrections_json, m.stale_at, m.stale_reason
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -725,7 +749,7 @@ pub(super) const GRAPH_NODE_SELECT: &str = "
            m.memory_type, m.title, m.summary, m.status, m.files_json, m.tags_json,
            m.superseded_by, m.updated_at,
            COALESCE(rs.recall_count, 0), rs.last_recalled_at, COALESCE(rs.clients_json, '[]'),
-           m.corrections_json
+           m.corrections_json, m.stale_at, m.stale_reason
     FROM memories m
     LEFT JOIN projects p ON p.id = m.project_id
     LEFT JOIN memory_recall_stats rs ON rs.memory_id = m.id
@@ -752,6 +776,8 @@ pub(crate) fn memory_to_hit(m: &Memory, score: f64) -> MemoryHit {
         files: m.files.clone(),
         tags: m.tags.clone(),
         superseded_by: m.superseded_by.clone(),
+        stale_at: m.stale_at.clone(),
+        stale_reason: m.stale_reason.clone(),
         corrections: m.corrections.clone(),
         recall_count: m.recall_count,
         last_recalled_at: m.last_recalled_at.clone(),
@@ -784,6 +810,8 @@ fn row_to_memory_hit_offset(
         files: serde_json::from_str(&files_json).unwrap_or_default(),
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         superseded_by: r.get(offset + 12)?,
+        stale_at: r.get(offset + 18)?,
+        stale_reason: r.get(offset + 19)?,
         updated_at: r.get(offset + 13)?,
         recall_count: r.get(offset + 14)?,
         last_recalled_at: r.get(offset + 15)?,
@@ -1030,6 +1058,21 @@ fn append_handoff_section(
     included_handoffs
 }
 
+fn append_profile_section(
+    buf: &mut String,
+    profile: Option<&str>,
+) -> Option<BriefingSectionBreakdown> {
+    let text = profile?;
+    let block = format!("\n## Profile\n{text}\n");
+    buf.push_str(&block);
+    Some(BriefingSectionBreakdown {
+        kind: "profile".to_string(),
+        label: "Profile".to_string(),
+        tokens: block.len().div_ceil(4),
+        items: Vec::new(),
+    })
+}
+
 fn build_briefing_locked(
     conn: &Connection,
     project_id: Option<&str>,
@@ -1037,6 +1080,7 @@ fn build_briefing_locked(
     handoffs: &[HandoffSession],
 ) -> Result<(ContextPreviewDetailed, Vec<String>, Vec<HandoffSession>)> {
     let max_chars = token_budget.clamp(100, 2_000) * 4;
+    let profile = super::get_profile_locked(conn)?;
     let mut seen = HashSet::new();
     let now = Local::now();
     let when = |updated_at: &str| memory_when(updated_at, &now, "this briefing");
@@ -1202,7 +1246,12 @@ fn build_briefing_locked(
         .unwrap_or(0)
         .max(0) as usize;
 
-    let count = pinned_items.len() + global_items.len() + project_items.len() + handoffs.len();
+    let has_profile = profile.is_some();
+    let count = pinned_items.len()
+        + global_items.len()
+        + project_items.len()
+        + handoffs.len()
+        + usize::from(has_profile);
     if count == 0 {
         return Ok((
             ContextPreviewDetailed {
@@ -1224,6 +1273,9 @@ fn build_briefing_locked(
     );
     let mut included_ids = Vec::new();
     let mut sections = Vec::new();
+
+    // Always render the global profile first so every session starts with it.
+    sections.extend(append_profile_section(&mut buf, profile.as_deref()));
 
     // Render Pinned first so recent Handoff sessions never crowd out pinned preferences/decisions.
     if let Some(sec) = append_briefing_section(
@@ -1266,13 +1318,14 @@ fn build_briefing_locked(
         }
     }
 
-    let (briefing, approx_tokens) = if included_ids.is_empty() && included_handoffs.is_empty() {
-        (String::new(), 0)
-    } else {
-        let b = buf.trim().to_string();
-        let t = b.len().div_ceil(4);
-        (b, t)
-    };
+    let (briefing, approx_tokens) =
+        if !has_profile && included_ids.is_empty() && included_handoffs.is_empty() {
+            (String::new(), 0)
+        } else {
+            let b = buf.trim().to_string();
+            let t = b.len().div_ceil(4);
+            (b, t)
+        };
     Ok((
         ContextPreviewDetailed {
             briefing,
@@ -1426,6 +1479,8 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         status: r.get(12)?,
         superseded_by: r.get(13)?,
+        stale_at: r.get(20)?,
+        stale_reason: r.get(21)?,
         created_at: r.get(14)?,
         updated_at: r.get(15)?,
         recall_count: r.get(16)?,
@@ -1433,4 +1488,68 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         last_recalled_clients: serde_json::from_str(&clients_json).unwrap_or_default(),
         corrections: parse_corrections(&r.get::<_, String>(19)?),
     })
+}
+
+pub(crate) fn is_stale_skip_status(status: &str) -> bool {
+    matches!(status, "stale" | "deleted" | "archived" | "superseded")
+}
+
+pub(crate) fn mark_memory_stale_locked(
+    conn: &Connection,
+    id: &str,
+    stale_at: &str,
+    stale_reason: &str,
+) -> Result<bool> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT rowid, status FROM memories WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((rowid, status)) = row else {
+        return Ok(false);
+    };
+    if is_stale_skip_status(&status) {
+        return Ok(false);
+    }
+    let now = Utc::now().to_rfc3339();
+    let clean_at = scrub_and_truncate(stale_at.trim(), 100);
+    let clean_reason = scrub_and_truncate(stale_reason.trim(), 500);
+    conn.execute(
+        "UPDATE memories
+         SET status = 'stale', stale_at = ?2, stale_reason = ?3, updated_at = ?4
+         WHERE id = ?1",
+        params![id, clean_at, clean_reason, now],
+    )?;
+    conn.execute(
+        "DELETE FROM memories_vec WHERE memory_rowid = ?1",
+        params![rowid],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_embeddings_meta WHERE memory_rowid = ?1",
+        params![rowid],
+    )?;
+    forget_corrections_by_locked(conn, id, &now)?;
+    Ok(true)
+}
+
+pub(crate) fn list_memory_texts_for_matching_locked(
+    conn: &Connection,
+) -> Result<Vec<MemoryMatchRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, status, title, summary, content FROM memories ORDER BY updated_at DESC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MemoryMatchRow {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                title: r.get(2)?,
+                summary: r.get(3)?,
+                content: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }

@@ -80,7 +80,7 @@ impl MemoryDb {
         let mut mem_stmt = conn.prepare(
             "SELECT id, scope, project_id, source_client, memory_type, title, summary, content,
                     files_json, tags_json, status, superseded_by, created_at, updated_at, deleted_at,
-                    corrections_json, corrected_at
+                    corrections_json, corrected_at, stale_at, stale_reason
              FROM memories
              ORDER BY id ASC",
         )?;
@@ -120,6 +120,8 @@ impl MemoryDb {
                 r.get::<_, Option<String>>(14)?,
                 r.get::<_, String>(15)?,
                 r.get::<_, Option<String>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<String>>(18)?,
             ))
         })?;
         for row in rows {
@@ -141,6 +143,8 @@ impl MemoryDb {
                 deleted_at,
                 corrections_json,
                 corrected_at,
+                stale_at,
+                stale_reason,
             ) = row?;
 
             let status = normalize_status(Some(&raw_status)).to_string();
@@ -188,6 +192,8 @@ impl MemoryDb {
                     tags: Vec::new(),
                     status: "deleted".into(),
                     superseded_by: None,
+                    stale_at: None,
+                    stale_reason: None,
                     corrections: Vec::new(),
                     corrected_at: None,
                     created_at,
@@ -219,6 +225,10 @@ impl MemoryDb {
                         .collect(),
                     status,
                     superseded_by,
+                    stale_at: stale_at.filter(|s| !s.trim().is_empty()),
+                    stale_reason: stale_reason
+                        .map(|s| scrub_and_truncate(&s, 500))
+                        .filter(|s| !s.is_empty()),
                     corrections: clean_corrections(parse_corrections(&corrections_json))
                         .into_iter()
                         .filter(|c| !private_sources.contains(&c.by_memory_id))
@@ -306,9 +316,10 @@ fn compare_timestamps(incoming: &str, local: &str) -> Ordering {
 
 fn status_precedence(status: &str) -> u8 {
     match status {
-        "deleted" => 5,
-        "superseded" => 4,
-        "archived" => 3,
+        "deleted" => 6,
+        "superseded" => 5,
+        "archived" => 4,
+        "stale" => 3,
         "pinned" => 2,
         _ => 1,
     }
@@ -326,6 +337,8 @@ struct MemoryDigestInput<'a> {
     tags: &'a [String],
     status: &'a str,
     superseded_by: Option<&'a str>,
+    stale_at: Option<&'a str>,
+    stale_reason: Option<&'a str>,
 }
 
 fn memory_digest_hex(input: &MemoryDigestInput<'_>) -> String {
@@ -347,6 +360,8 @@ struct ExistingMemoryRow {
     tags: Vec<String>,
     status: String,
     superseded_by: Option<String>,
+    stale_at: Option<String>,
+    stale_reason: Option<String>,
     updated_at: String,
 }
 
@@ -502,7 +517,7 @@ fn run_import_tx(
 
     let mut select_stmt = tx.prepare(
         "SELECT rowid, scope, project_id, memory_type, title, summary, content,
-                files_json, tags_json, status, superseded_by, updated_at
+                files_json, tags_json, status, superseded_by, updated_at, stale_at, stale_reason
          FROM memories WHERE id = ?1",
     )?;
     let mut touched_deleted_ids = HashSet::new();
@@ -584,39 +599,58 @@ fn run_import_tx(
             mapped_project_id
         };
 
-        let (title, summary, content, files, tags, superseded_by, deleted_at) =
-            if norm_status == "deleted" {
-                (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    mem.deleted_at
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| Some(updated_at.clone())),
-                )
-            } else {
-                (
-                    scrub_and_truncate(&mem.title, 200),
-                    scrub_and_truncate(&mem.summary, 500),
-                    scrub_and_truncate(&mem.content, 16_000),
-                    mem.files
-                        .iter()
-                        .map(|f| redact_secrets(f))
-                        .take(50)
-                        .collect(),
-                    mem.tags
-                        .iter()
-                        .map(|t| redact_secrets(t).to_ascii_lowercase())
-                        .take(30)
-                        .collect(),
-                    mem.superseded_by.clone().filter(|s| !s.trim().is_empty()),
-                    None,
-                )
-            };
+        let (
+            title,
+            summary,
+            content,
+            files,
+            tags,
+            superseded_by,
+            deleted_at,
+            stale_at,
+            stale_reason,
+        ) = if norm_status == "deleted" {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                mem.deleted_at
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Some(updated_at.clone())),
+                None,
+                None,
+            )
+        } else {
+            (
+                scrub_and_truncate(&mem.title, 200),
+                scrub_and_truncate(&mem.summary, 500),
+                scrub_and_truncate(&mem.content, 16_000),
+                mem.files
+                    .iter()
+                    .map(|f| redact_secrets(f))
+                    .take(50)
+                    .collect(),
+                mem.tags
+                    .iter()
+                    .map(|t| redact_secrets(t).to_ascii_lowercase())
+                    .take(30)
+                    .collect(),
+                mem.superseded_by.clone().filter(|s| !s.trim().is_empty()),
+                None,
+                mem.stale_at
+                    .as_deref()
+                    .map(|s| scrub_and_truncate(s.trim(), 100))
+                    .filter(|s| !s.is_empty()),
+                mem.stale_reason
+                    .as_deref()
+                    .map(|s| scrub_and_truncate(s.trim(), 500))
+                    .filter(|s| !s.is_empty()),
+            )
+        };
 
         if norm_status == "deleted" {
             touched_deleted_ids.insert(mem.id.clone());
@@ -642,6 +676,8 @@ fn run_import_tx(
                     status: r.get(9)?,
                     superseded_by: r.get(10)?,
                     updated_at: r.get(11)?,
+                    stale_at: r.get(12)?,
+                    stale_reason: r.get(13)?,
                 })
             })
             .optional()?;
@@ -651,8 +687,9 @@ fn run_import_tx(
                 tx.execute(
                     "INSERT INTO memories(id, scope, project_id, session_id, source_client, memory_type,
                                           title, summary, content, files_json, tags_json, status,
-                                          superseded_by, created_at, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                          superseded_by, created_at, updated_at, deleted_at,
+                                          stale_at, stale_reason)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         mem.id,
                         scope,
@@ -669,6 +706,8 @@ fn run_import_tx(
                         created_at,
                         updated_at,
                         deleted_at,
+                        stale_at,
+                        stale_reason,
                     ],
                 )?;
                 if norm_status == "deleted" {
@@ -689,6 +728,8 @@ fn run_import_tx(
                     tags: &tags,
                     status: &norm_status,
                     superseded_by: superseded_by.as_deref(),
+                    stale_at: stale_at.as_deref(),
+                    stale_reason: stale_reason.as_deref(),
                 });
                 let loc_digest = memory_digest_hex(&MemoryDigestInput {
                     scope: &loc.scope,
@@ -701,6 +742,8 @@ fn run_import_tx(
                     tags: &loc.tags,
                     status: &loc.status,
                     superseded_by: loc.superseded_by.as_deref(),
+                    stale_at: loc.stale_at.as_deref(),
+                    stale_reason: loc.stale_reason.as_deref(),
                 });
                 if inc_digest == loc_digest {
                     continue;
@@ -728,13 +771,16 @@ fn run_import_tx(
                 let text_changed =
                     loc.title != title || loc.summary != summary || loc.content != content;
                 let drops_vector = text_changed
-                    || matches!(norm_status.as_str(), "deleted" | "archived" | "superseded");
+                    || matches!(
+                        norm_status.as_str(),
+                        "deleted" | "archived" | "superseded" | "stale"
+                    );
                 tx.execute(
                     "UPDATE memories
                      SET scope = ?2, project_id = ?3, session_id = NULL, source_client = ?4,
                          memory_type = ?5, title = ?6, summary = ?7, content = ?8,
                          files_json = ?9, tags_json = ?10, status = ?11, superseded_by = ?12,
-                         updated_at = ?13, deleted_at = ?14
+                         updated_at = ?13, deleted_at = ?14, stale_at = ?15, stale_reason = ?16
                      WHERE id = ?1",
                     params![
                         mem.id,
@@ -751,6 +797,8 @@ fn run_import_tx(
                         superseded_by,
                         updated_at,
                         deleted_at,
+                        stale_at,
+                        stale_reason,
                     ],
                 )?;
                 if drops_vector {

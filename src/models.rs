@@ -79,8 +79,12 @@ pub struct Memory {
     pub content: String,
     pub files: Vec<String>,
     pub tags: Vec<String>,
-    pub status: String, // "active" | "pinned" | "superseded" | "archived" | "deleted"
+    pub status: String, // "active" | "pinned" | "superseded" | "archived" | "stale" | "deleted"
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<MemoryCorrection>,
     #[serde(default)]
@@ -123,6 +127,10 @@ pub struct MemoryHit {
     pub tags: Vec<String>,
     #[serde(default)]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<MemoryCorrection>,
     #[serde(default)]
@@ -549,6 +557,7 @@ pub fn normalize_status(raw: Option<&str>) -> &'static str {
         Some("pinned") => "pinned",
         Some("superseded") => "superseded",
         Some("archived") => "archived",
+        Some("stale") => "stale",
         Some("deleted") => "deleted",
         _ => "active",
     }

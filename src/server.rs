@@ -362,13 +362,18 @@ async fn api_search_memories(
         .db
         .search_memories_paged_with_vector(&filter, q_vec.as_ref())
         .map_err(internal_err)?;
-    Ok(Json(json!({
+    let profile = st.db.get_profile().map_err(internal_err)?;
+    let mut payload = json!({
         "count": hits.len(),
         "total": total,
         "limit": limit,
         "offset": offset,
         "memories": hits,
-    })))
+    });
+    if let Some(p) = profile {
+        payload["profile"] = json!(p);
+    }
+    Ok(Json(payload))
 }
 
 async fn memory_query_embedding(

@@ -99,6 +99,10 @@ pub struct PortableMemory {
     pub status: String,
     #[serde(default)]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<MemoryCorrection>,
     /// When `corrections` last changed; merged separately from `updated_at`.

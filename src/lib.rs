@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod llm;
 pub mod mcp;
 pub mod models;
+pub mod profile;
 pub mod project;
 pub mod recall_gate;
 pub mod replace;
