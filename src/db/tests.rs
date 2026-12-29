@@ -1647,3 +1647,51 @@ fn retry_and_discard_blocking_failed_batch_are_safe_when_no_failed_batch() {
         "got: {reason}"
     );
 }
+
+#[test]
+fn ensure_column_locked_handles_concurrent_alter_race_and_propagates_real_errors() {
+    use std::sync::{Arc, Barrier};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("race.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE race_tbl (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+    }
+
+    let threads = 8;
+    let columns = 20;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+
+    for _ in 0..threads {
+        let path = db_path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<()> {
+            let conn = Connection::open(&path)?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            for i in 0..columns {
+                let col = format!("c{i}");
+                let ddl = format!("{col} TEXT");
+                barrier.wait();
+                ensure_column_locked(&conn, "race_tbl", &col, &ddl)?;
+            }
+            Ok(())
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    for i in 0..columns {
+        assert!(column_exists_locked(&conn, "race_tbl", &format!("c{i}")).unwrap());
+    }
+    // Non-duplicate errors (e.g. missing table) must still propagate.
+    assert!(ensure_column_locked(&conn, "no_such_table", "x", "x TEXT").is_err());
+}

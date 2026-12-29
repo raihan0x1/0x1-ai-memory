@@ -590,63 +590,15 @@ impl MemoryDb {
         }
     }
 
-    /// Marks an existing non-deleted, non-stale memory as `stale` with date and reason,
-    /// without deleting the row. Returns `true` if the row was updated.
+    /// Marks an existing active/pinned memory as `stale` with date and reason,
+    /// without deleting the row. Skips rows already `stale`, `deleted`, `archived`,
+    /// or `superseded`. Returns `true` if the row was updated.
     pub fn mark_memory_stale(&self, id: &str, stale_at: &str, stale_reason: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
-        let row: Option<(i64, String)> = tx
-            .query_row(
-                "SELECT rowid, status FROM memories WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((rowid, status)) = row else {
-            return Ok(false);
-        };
-        if matches!(status.as_str(), "stale" | "deleted") {
-            return Ok(false);
-        }
-        let now = Utc::now().to_rfc3339();
-        let clean_at = scrub_and_truncate(stale_at.trim(), 100);
-        let clean_reason = scrub_and_truncate(stale_reason.trim(), 500);
-        tx.execute(
-            "UPDATE memories
-             SET status = 'stale', stale_at = ?2, stale_reason = ?3, updated_at = ?4
-             WHERE id = ?1",
-            params![id, clean_at, clean_reason, now],
-        )?;
-        tx.execute(
-            "DELETE FROM memories_vec WHERE memory_rowid = ?1",
-            params![rowid],
-        )?;
-        tx.execute(
-            "DELETE FROM memory_embeddings_meta WHERE memory_rowid = ?1",
-            params![rowid],
-        )?;
-        forget_corrections_by_locked(&tx, id, &now)?;
+        let updated = mark_memory_stale_locked(&tx, id, stale_at, stale_reason)?;
         tx.commit()?;
-        Ok(true)
-    }
-
-    pub(crate) fn list_memory_texts_for_matching(&self) -> Result<Vec<MemoryMatchRow>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, status, title, summary, content FROM memories ORDER BY updated_at DESC, id ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(MemoryMatchRow {
-                    id: r.get(0)?,
-                    status: r.get(1)?,
-                    title: r.get(2)?,
-                    summary: r.get(3)?,
-                    content: r.get(4)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        Ok(updated)
     }
 
     pub fn memory_timeline(
@@ -1536,4 +1488,68 @@ pub(super) fn row_to_memory(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         last_recalled_clients: serde_json::from_str(&clients_json).unwrap_or_default(),
         corrections: parse_corrections(&r.get::<_, String>(19)?),
     })
+}
+
+pub(crate) fn is_stale_skip_status(status: &str) -> bool {
+    matches!(status, "stale" | "deleted" | "archived" | "superseded")
+}
+
+pub(crate) fn mark_memory_stale_locked(
+    conn: &Connection,
+    id: &str,
+    stale_at: &str,
+    stale_reason: &str,
+) -> Result<bool> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT rowid, status FROM memories WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((rowid, status)) = row else {
+        return Ok(false);
+    };
+    if is_stale_skip_status(&status) {
+        return Ok(false);
+    }
+    let now = Utc::now().to_rfc3339();
+    let clean_at = scrub_and_truncate(stale_at.trim(), 100);
+    let clean_reason = scrub_and_truncate(stale_reason.trim(), 500);
+    conn.execute(
+        "UPDATE memories
+         SET status = 'stale', stale_at = ?2, stale_reason = ?3, updated_at = ?4
+         WHERE id = ?1",
+        params![id, clean_at, clean_reason, now],
+    )?;
+    conn.execute(
+        "DELETE FROM memories_vec WHERE memory_rowid = ?1",
+        params![rowid],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_embeddings_meta WHERE memory_rowid = ?1",
+        params![rowid],
+    )?;
+    forget_corrections_by_locked(conn, id, &now)?;
+    Ok(true)
+}
+
+pub(crate) fn list_memory_texts_for_matching_locked(
+    conn: &Connection,
+) -> Result<Vec<MemoryMatchRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, status, title, summary, content FROM memories ORDER BY updated_at DESC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MemoryMatchRow {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                title: r.get(2)?,
+                summary: r.get(3)?,
+                content: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }

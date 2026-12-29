@@ -10,8 +10,11 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use memories::MemoryMatchRow;
 pub use memories::{DistilledMemoryWrite, HandoffSession};
+pub(crate) use memories::{
+    MemoryMatchRow, is_stale_skip_status, list_memory_texts_for_matching_locked,
+    mark_memory_stale_locked,
+};
 pub use replacements::{Replacement, ReplacementCheck};
 pub(crate) use replacements::{contains_normalized, correction_note};
 pub(crate) use search::has_meaningful_fts_tokens;
@@ -605,17 +608,20 @@ impl MemoryDb {
 
     pub fn set_profile(&self, profile: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let trimmed = profile.trim();
-        if trimmed.is_empty() {
-            conn.execute("DELETE FROM settings WHERE key = 'profile'", [])?;
-        } else {
-            conn.execute(
-                "INSERT INTO settings(key, value) VALUES ('profile', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![trimmed],
-            )?;
-        }
-        Ok(())
+        set_profile_locked(&conn, profile)
+    }
+
+    /// Runs a closure inside a single SQLite transaction on the locked connection.
+    /// The closure MUST NOT call any `&MemoryDb` methods (non-reentrant mutex).
+    pub(crate) fn with_transaction<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -832,6 +838,20 @@ pub(super) fn get_profile_locked(conn: &Connection) -> Result<Option<String>> {
     Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
+pub(crate) fn set_profile_locked(conn: &Connection, profile: &str) -> Result<()> {
+    let trimmed = profile.trim();
+    if trimmed.is_empty() {
+        conn.execute("DELETE FROM settings WHERE key = 'profile'", [])?;
+    } else {
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('profile', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![trimmed],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn read_active_embedding_signature_locked(conn: &Connection) -> Option<String> {
     get_settings_locked(conn)
         .ok()
@@ -853,8 +873,14 @@ fn ensure_column_locked(
     column: &str,
     column_ddl: &str,
 ) -> Result<()> {
-    if !column_exists_locked(conn, table, column)? {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_ddl}"), [])?;
+    if !column_exists_locked(conn, table, column)?
+        && let Err(err) = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column_ddl}"), [])
+    {
+        // Another process/connection may have added the column concurrently.
+        if column_exists_locked(conn, table, column)? {
+            return Ok(());
+        }
+        return Err(err.into());
     }
     Ok(())
 }

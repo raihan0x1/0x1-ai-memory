@@ -13,7 +13,7 @@ use ox1_memory::embed::Embedder;
 use ox1_memory::hooks::{HookState, handle_hook};
 use ox1_memory::llm::MemoryLlmClient;
 use ox1_memory::mcp::handle_rpc;
-use ox1_memory::models::{NewMemoryInput, SearchFilter, StreamEvent};
+use ox1_memory::models::{NewMemoryInput, SearchFilter, StreamEvent, UpdateMemoryInput};
 use ox1_memory::profile::{
     apply_profile_and_stale_rules, parse_stale_rules, plan_profile_apply_readonly,
     read_profile_readonly,
@@ -982,5 +982,374 @@ async fn cli_search_with_include_stale_via_ephemeral_server_and_direct_sqlite() 
     assert!(fallback_stdout.contains("## Profile"));
     assert!(
         fallback_stdout.contains("[STALE 2026-12-27: no longer in force (Raihan, 29 Dec 2026)]")
+    );
+}
+
+#[test]
+fn profile_apply_skips_archived_and_superseded_and_shows_per_rule_counts_in_dry_run() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("memory.db");
+    let db = MemoryDb::open(&db_path).unwrap();
+
+    let active_id = add_global_memory(
+        &db,
+        "preference",
+        "Legacy deploy workflow active",
+        "Uses legacy deploy workflow on staging",
+        "Run legacy deploy workflow manually.",
+    );
+    let archived_id = add_global_memory(
+        &db,
+        "preference",
+        "Legacy deploy workflow archived",
+        "Archived legacy deploy workflow note",
+        "Old archived legacy deploy workflow.",
+    );
+    db.update_memory(
+        &archived_id,
+        UpdateMemoryInput {
+            status: Some("archived".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let superseded_id = add_global_memory(
+        &db,
+        "decision",
+        "Legacy deploy workflow superseded",
+        "Superseded legacy deploy workflow decision",
+        "Replaced legacy deploy workflow decision.",
+    );
+    db.create_memory(
+        NewMemoryInput {
+            scope: Some("global".into()),
+            project_id: None,
+            session_id: None,
+            source_client: Some("codex".into()),
+            memory_type: "decision".into(),
+            title: "Modern CI deploy pipeline".into(),
+            summary: "Replaces the old workflow".into(),
+            content: "Automated release pipeline.".into(),
+            files: None,
+            tags: None,
+            status: Some("active".into()),
+            supersedes_id: Some(superseded_id.clone()),
+        },
+        None,
+    )
+    .unwrap();
+
+    let already_stale_id = add_global_memory(
+        &db,
+        "preference",
+        "Legacy deploy workflow stale",
+        "Already marked stale",
+        "Previously retired legacy deploy workflow.",
+    );
+    assert!(
+        db.mark_memory_stale(&already_stale_id, "2026-12-20", "earlier retirement")
+            .unwrap()
+    );
+
+    let rules_path = tmp.path().join("rules.txt");
+    std::fs::write(
+        &rules_path,
+        "legacy deploy workflow | 2026-12-29 | replaced by CI\n\
+         nonexistent phrase xyz | 2026-12-29 | unused rule\n",
+    )
+    .unwrap();
+
+    // Dry-run must report per-rule counts and mark archived/superseded/stale as SKIP.
+    let dry = Command::new(bin_path())
+        .env("OX1_MEMORY_DATA_DIR", tmp.path())
+        .env("OX1_MEMORY_DISABLE_ONNX", "1")
+        .args([
+            "profile",
+            "apply",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--stale-file",
+            rules_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        dry_out.contains("matches=4 (eligible=1, skipped=3)"),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains("matches=0 (eligible=0, skipped=0)"),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!("[WOULD MARK STALE] id={active_id} status=active")),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!("[SKIP] id={archived_id} status=archived")),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!("[SKIP] id={superseded_id} status=superseded")),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains(&format!("[SKIP] id={already_stale_id} status=stale")),
+        "stdout: {dry_out}"
+    );
+    assert!(!dry_out.contains("[REFUSE]"), "stdout: {dry_out}");
+
+    // --apply marks only the single eligible active row and leaves archived/superseded untouched.
+    let applied = Command::new(bin_path())
+        .env("OX1_MEMORY_DATA_DIR", tmp.path())
+        .env("OX1_MEMORY_DISABLE_ONNX", "1")
+        .args([
+            "profile",
+            "apply",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--stale-file",
+            rules_path.to_str().unwrap(),
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        applied.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_out = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        applied_out.contains("marked_stale=1"),
+        "stdout: {applied_out}"
+    );
+    assert!(applied_out.contains("skipped=3"), "stdout: {applied_out}");
+
+    let rows = db
+        .get_memories_by_ids(&[
+            active_id.clone(),
+            archived_id.clone(),
+            superseded_id.clone(),
+        ])
+        .unwrap();
+    let status_of = |id: &str| rows.iter().find(|m| m.id == id).unwrap();
+    assert_eq!(status_of(&active_id).status, "stale");
+    assert_eq!(status_of(&archived_id).status, "archived");
+    assert_eq!(status_of(&archived_id).stale_at, None);
+    assert_eq!(status_of(&superseded_id).status, "superseded");
+    assert_eq!(status_of(&superseded_id).stale_at, None);
+
+    // Direct mark_memory_stale also skips archived and superseded rows.
+    assert!(
+        !db.mark_memory_stale(&archived_id, "2026-12-29", "should skip")
+            .unwrap()
+    );
+    assert!(
+        !db.mark_memory_stale(&superseded_id, "2026-12-29", "should skip")
+            .unwrap()
+    );
+}
+
+#[test]
+fn profile_apply_refuses_ambiguous_rule_with_nothing_written_and_nonzero_exit() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("memory.db");
+    let db = MemoryDb::open(&db_path).unwrap();
+
+    let amb_1 = add_global_memory(
+        &db,
+        "preference",
+        "Shared pattern alpha",
+        "Contains shared pattern in summary",
+        "First eligible memory matching shared pattern.",
+    );
+    let amb_2 = add_global_memory(
+        &db,
+        "preference",
+        "Shared pattern beta",
+        "Also contains shared pattern",
+        "Second eligible memory matching shared pattern.",
+    );
+    let unique_id = add_global_memory(
+        &db,
+        "decision",
+        "Unique obsolete rule",
+        "Only one row matches this rule",
+        "Unique obsolete rule body.",
+    );
+
+    let profile_path = tmp.path().join("profile.md");
+    std::fs::write(
+        &profile_path,
+        "# Candidate Profile\n- Must not be written.\n",
+    )
+    .unwrap();
+    let rules_path = tmp.path().join("rules.txt");
+    std::fs::write(
+        &rules_path,
+        "shared pattern | 2026-12-29 | ambiguous pattern\n\
+         unique obsolete rule | 2026-12-29 | valid single match\n",
+    )
+    .unwrap();
+
+    // Dry-run shows per-rule counts and clearly warns that --apply will be refused.
+    let dry = Command::new(bin_path())
+        .env("OX1_MEMORY_DATA_DIR", tmp.path())
+        .env("OX1_MEMORY_DISABLE_ONNX", "1")
+        .args([
+            "profile",
+            "apply",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--profile-file",
+            profile_path.to_str().unwrap(),
+            "--stale-file",
+            rules_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        dry_out.contains("matches=2 (eligible=2, skipped=0)"),
+        "stdout: {dry_out}"
+    );
+    assert!(
+        dry_out.contains("matches=1 (eligible=1, skipped=0)"),
+        "stdout: {dry_out}"
+    );
+    assert!(dry_out.contains("[REFUSE]"), "stdout: {dry_out}");
+    assert!(
+        dry_out.contains("--apply will be refused"),
+        "stdout: {dry_out}"
+    );
+
+    // --apply MUST exit non-zero and write NOTHING (neither profile nor any stale status).
+    let applied = Command::new(bin_path())
+        .env("OX1_MEMORY_DATA_DIR", tmp.path())
+        .env("OX1_MEMORY_DISABLE_ONNX", "1")
+        .args([
+            "profile",
+            "apply",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--profile-file",
+            profile_path.to_str().unwrap(),
+            "--stale-file",
+            rules_path.to_str().unwrap(),
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !applied.status.success(),
+        "ambiguous --apply must exit non-zero; stdout: {}",
+        String::from_utf8_lossy(&applied.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert!(stderr.contains("Refusing to apply"), "stderr: {stderr}");
+    assert!(stderr.contains("shared pattern"), "stderr: {stderr}");
+
+    assert_eq!(read_profile_readonly(&db_path).unwrap(), None);
+    let rows = db
+        .get_memories_by_ids(&[amb_1.clone(), amb_2.clone(), unique_id.clone()])
+        .unwrap();
+    for id in [&amb_1, &amb_2, &unique_id] {
+        let row = rows.iter().find(|m| &m.id == id).unwrap();
+        assert_eq!(row.status, "active", "row {id} must stay active on refusal");
+        assert_eq!(row.stale_at, None);
+        assert_eq!(row.stale_reason, None);
+    }
+}
+
+#[test]
+fn profile_apply_rolls_back_profile_and_all_stale_marks_on_midway_failure() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("memory.db");
+    let db = MemoryDb::open(&db_path).unwrap();
+
+    let first_id = add_global_memory(
+        &db,
+        "preference",
+        "First stale target",
+        "First rule target",
+        "First stale target body.",
+    );
+    let second_id = add_global_memory(
+        &db,
+        "preference",
+        "Second stale target",
+        "Second rule target",
+        "Second stale target body.",
+    );
+
+    // Force an error on the second stale update via a SQLite trigger on this temp DB.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_second_stale
+                 BEFORE UPDATE ON memories
+                 WHEN NEW.id = '{second_id}' AND NEW.status = 'stale'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated mid-apply failure');
+                 END;"
+            ))
+            .unwrap();
+    }
+
+    let rules = parse_stale_rules(
+        "first stale target | 2026-12-29 | first reason\n\
+         second stale target | 2026-12-29 | second reason\n",
+    )
+    .unwrap();
+
+    let err = apply_profile_and_stale_rules(&db, Some("# Atomic Profile"), &rules)
+        .expect_err("mid-apply trigger failure must abort apply");
+    assert!(
+        err.to_string().contains("simulated mid-apply failure"),
+        "unexpected err: {err:#}"
+    );
+
+    // Entire transaction rolled back: profile is still unset and both memories remain active.
+    assert_eq!(db.get_profile().unwrap(), None);
+    let rows = db
+        .get_memories_by_ids(&[first_id.clone(), second_id.clone()])
+        .unwrap();
+    for id in [&first_id, &second_id] {
+        let row = rows.iter().find(|m| &m.id == id).unwrap();
+        assert_eq!(
+            row.status, "active",
+            "row {id} must be rolled back to active"
+        );
+        assert_eq!(row.stale_at, None);
+        assert_eq!(row.stale_reason, None);
+    }
+
+    // Removing the fault lets the same apply succeed cleanly.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER fail_second_stale;")
+            .unwrap();
+    }
+    let report = apply_profile_and_stale_rules(&db, Some("# Atomic Profile"), &rules).unwrap();
+    assert!(report.profile_written);
+    assert_eq!(report.marked_stale, 2);
+    assert_eq!(
+        db.get_profile().unwrap().as_deref(),
+        Some("# Atomic Profile")
     );
 }

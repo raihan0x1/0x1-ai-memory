@@ -1,6 +1,9 @@
 #![deny(clippy::string_slice)]
 
-use crate::db::{MemoryDb, MemoryMatchRow};
+use crate::db::{
+    MemoryDb, MemoryMatchRow, is_stale_skip_status, list_memory_texts_for_matching_locked,
+    mark_memory_stale_locked, set_profile_locked,
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
@@ -158,7 +161,7 @@ fn match_rules_against_rows(rows: &[MemoryMatchRow], rules: &[StaleRule]) -> Vec
                     memory_id: row.id.clone(),
                     status: row.status.clone(),
                     title: row.title.clone(),
-                    would_skip: matches!(row.status.as_str(), "stale" | "deleted"),
+                    would_skip: is_stale_skip_status(&row.status),
                 });
             }
         }
@@ -204,43 +207,97 @@ pub fn plan_profile_apply_readonly(
     })
 }
 
-/// Applies the profile and stale rules to an already-opened writable `MemoryDb`.
+fn find_ambiguous_rules(rules: &[StaleRule], matches: &[StaleRuleMatch]) -> Vec<(usize, usize)> {
+    rules
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, _)| {
+            let eligible = matches
+                .iter()
+                .filter(|m| m.rule_index == idx && !m.would_skip)
+                .count();
+            (eligible > 1).then_some((idx, eligible))
+        })
+        .collect()
+}
+
+fn ensure_no_ambiguous_rules(rules: &[StaleRule], matches: &[StaleRuleMatch]) -> Result<()> {
+    let ambiguous = find_ambiguous_rules(rules, matches);
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<String> = ambiguous
+        .into_iter()
+        .map(|(idx, count)| {
+            format!(
+                "rule #{} \"{}\" matched {} eligible memories",
+                idx + 1,
+                rules[idx].pattern,
+                count
+            )
+        })
+        .collect();
+    anyhow::bail!(
+        "Refusing to apply: ambiguous stale rule(s) match more than one eligible memory ({}). Refine each pattern to match at most 1 eligible row.",
+        details.join("; ")
+    );
+}
+
+/// Applies the profile and stale rules atomically to an already-opened writable `MemoryDb`.
+/// Refuses without writing anything if any stale rule matches more than one eligible memory.
 pub fn apply_profile_and_stale_rules(
     db: &MemoryDb,
     profile: Option<&str>,
     rules: &[StaleRule],
 ) -> Result<ProfileApplyReport> {
-    let mut report = ProfileApplyReport::default();
-    if let Some(text) = profile.map(str::trim).filter(|s| !s.is_empty()) {
-        db.set_profile(text)?;
-        report.profile_written = true;
-    }
-    if rules.is_empty() {
-        return Ok(report);
-    }
-    let rows = db.list_memory_texts_for_matching()?;
-    let matches = match_rules_against_rows(&rows, rules);
-    let mut marked_ids = HashSet::new();
-    for m in &matches {
-        if m.would_skip || !marked_ids.insert(m.memory_id.clone()) {
-            report.skipped += 1;
-            continue;
-        }
-        if db.mark_memory_stale(&m.memory_id, &m.date, &m.reason)? {
-            report.marked_stale += 1;
+    let clean_profile = profile.map(str::trim).filter(|s| !s.is_empty());
+    db.with_transaction(|tx| {
+        let mut report = ProfileApplyReport::default();
+        let matches = if rules.is_empty() {
+            Vec::new()
         } else {
-            report.skipped += 1;
+            let rows = list_memory_texts_for_matching_locked(tx)?;
+            let matches = match_rules_against_rows(&rows, rules);
+            ensure_no_ambiguous_rules(rules, &matches)?;
+            matches
+        };
+
+        if let Some(text) = clean_profile {
+            set_profile_locked(tx, text)?;
+            report.profile_written = true;
         }
-    }
-    report.matches = matches;
-    Ok(report)
+
+        let mut marked_ids = HashSet::new();
+        for m in &matches {
+            if m.would_skip || !marked_ids.insert(m.memory_id.clone()) {
+                report.skipped += 1;
+                continue;
+            }
+            if mark_memory_stale_locked(tx, &m.memory_id, &m.date, &m.reason)? {
+                report.marked_stale += 1;
+            } else {
+                report.skipped += 1;
+            }
+        }
+        report.matches = matches;
+        Ok(report)
+    })
 }
 
 fn append_rule_matches(out: &mut String, rule: &StaleRule, matches: &[&StaleRuleMatch]) {
+    let total = matches.len();
+    let eligible = matches.iter().filter(|m| !m.would_skip).count();
+    let skipped = total - eligible;
     out.push_str(&format!(
-        "- Rule \"{}\": date={} | reason={}\n",
-        rule.pattern, rule.date, rule.reason
+        "- Rule \"{}\": date={} | reason={} | matches={} (eligible={}, skipped={})\n",
+        rule.pattern, rule.date, rule.reason, total, eligible, skipped
     ));
+    if eligible > 1 {
+        out.push_str(&format!(
+            "    [REFUSE] Ambiguous rule: matches {} eligible memories (max 1 allowed; refine the pattern)\n",
+            eligible
+        ));
+    }
     if matches.is_empty() {
         out.push_str("    (no matching memories)\n");
         return;
@@ -266,6 +323,7 @@ pub fn format_dry_run_report(plan: &ProfileApplyPlan, rules: &[StaleRule]) -> St
         out.push_str(prof);
         out.push('\n');
     }
+    let ambiguous = find_ambiguous_rules(rules, &plan.matches);
     if !rules.is_empty() {
         out.push_str("\nStale rule matches:\n");
         for (idx, rule) in rules.iter().enumerate() {
@@ -277,9 +335,16 @@ pub fn format_dry_run_report(plan: &ProfileApplyPlan, rules: &[StaleRule]) -> St
             append_rule_matches(&mut out, rule, &rule_matches);
         }
     }
-    out.push_str(
-        "\nDry-run complete: nothing was written. Re-run with --apply to write changes.\n",
-    );
+    if !ambiguous.is_empty() {
+        out.push_str(&format!(
+            "\nDry-run complete: nothing was written. REFUSED: {} stale rule(s) match more than one eligible memory; --apply will be refused until each rule matches at most 1 eligible row.\n",
+            ambiguous.len()
+        ));
+    } else {
+        out.push_str(
+            "\nDry-run complete: nothing was written. Re-run with --apply to write changes.\n",
+        );
+    }
     out
 }
 
