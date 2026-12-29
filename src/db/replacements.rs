@@ -138,7 +138,7 @@ pub(super) fn forget_corrections_by_locked(conn: &Connection, id: &str, now: &st
 /// or whose outdated phrase is no longer in the memory.
 pub(super) fn drop_stale_corrections_locked(conn: &Connection, now: &str) -> Result<()> {
     let retired: HashSet<String> = conn
-        .prepare("SELECT id FROM memories WHERE status IN ('deleted', 'archived')")?
+        .prepare("SELECT id FROM memories WHERE status IN ('deleted', 'archived', 'stale')")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let corrected: Vec<(String, String, String)> = conn

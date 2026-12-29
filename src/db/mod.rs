@@ -10,6 +10,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use memories::MemoryMatchRow;
 pub use memories::{DistilledMemoryWrite, HandoffSession};
 pub use replacements::{Replacement, ReplacementCheck};
 pub(crate) use replacements::{contains_normalized, correction_note};
@@ -347,6 +348,8 @@ impl MemoryDb {
             ensure_column_locked(&conn, "sessions", col, ddl)?;
         }
         ensure_column_locked(&conn, "memories", "deleted_at", "deleted_at TEXT")?;
+        ensure_column_locked(&conn, "memories", "stale_at", "stale_at TEXT")?;
+        ensure_column_locked(&conn, "memories", "stale_reason", "stale_reason TEXT")?;
         ensure_column_locked(
             &conn,
             "memories",
@@ -595,6 +598,26 @@ impl MemoryDb {
         has_existing_user_data_locked(&conn)
     }
 
+    pub fn get_profile(&self) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        get_profile_locked(&conn)
+    }
+
+    pub fn set_profile(&self, profile: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let trimmed = profile.trim();
+        if trimmed.is_empty() {
+            conn.execute("DELETE FROM settings WHERE key = 'profile'", [])?;
+        } else {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('profile', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![trimmed],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -796,6 +819,17 @@ fn get_settings_locked(conn: &Connection) -> Result<Settings> {
         map.insert(k, v);
     }
     Ok(Settings::from_map(&map))
+}
+
+pub(super) fn get_profile_locked(conn: &Connection) -> Result<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'profile'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
 pub(super) fn read_active_embedding_signature_locked(conn: &Connection) -> Option<String> {

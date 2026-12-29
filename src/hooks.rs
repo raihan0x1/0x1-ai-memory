@@ -488,7 +488,9 @@ async fn run_prompt_recall(
     let ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
     let _ = db.record_memory_recalls(&ids, client);
     let lines = format_prompt_recall_lines(&hits, resolved.map(|(p, _)| p.id.as_str()));
-    let injected = lines.trim();
+    let profile = db.get_profile().ok().flatten();
+    let with_profile = prepend_profile_to_recall(profile.as_deref(), &lines);
+    let injected = with_profile.trim();
     let (bytes, approx_tokens) = recall_footprint(injected);
     if let Some((project, session)) = resolved {
         let _ = db.record_session_recall_footprint(&session.id, bytes, approx_tokens);
@@ -566,6 +568,13 @@ fn strip_system_reminders(prompt: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn prepend_profile_to_recall(profile: Option<&str>, recall_lines: &str) -> String {
+    match profile.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => format!("## Profile\n{p}\n\n{recall_lines}"),
+        None => recall_lines.to_string(),
+    }
 }
 
 fn format_prompt_recall_lines(hits: &[MemoryHit], current_project_id: Option<&str>) -> String {
@@ -1591,6 +1600,8 @@ mod tests {
             files: Vec::new(),
             tags: Vec::new(),
             superseded_by: None,
+            stale_at: None,
+            stale_reason: None,
             corrections: Vec::new(),
             recall_count: 0,
             last_recalled_at: None,

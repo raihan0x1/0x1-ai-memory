@@ -1218,6 +1218,8 @@ mod tests {
                 files: Vec::new(),
                 tags: Vec::new(),
                 superseded_by: None,
+                stale_at: None,
+                stale_reason: None,
                 corrections: Vec::new(),
                 recall_count: 0,
                 last_recalled_at: None,

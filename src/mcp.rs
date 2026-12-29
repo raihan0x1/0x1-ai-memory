@@ -110,7 +110,7 @@ pub fn tool_definitions() -> Value {
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string" },
-                    "status": { "type": "string", "enum": ["active", "pinned", "superseded", "archived"] },
+                    "status": { "type": "string", "enum": ["active", "pinned", "superseded", "archived", "stale"] },
                     "title": { "type": "string" },
                     "summary": { "type": "string" },
                     "content": { "type": "string" },
@@ -257,7 +257,10 @@ async fn execute_tool_call(
             }
             let now = Local::now();
             let results: Vec<Value> = hits.iter().map(|h| compact_search_hit(h, &now)).collect();
-            json!({ "generated_at": generated_at(&now), "count": hits.len(), "results": results })
+            attach_profile(
+                json!({ "generated_at": generated_at(&now), "count": hits.len(), "results": results }),
+                db.get_profile().ok().flatten(),
+            )
         }
         "memory_get" => {
             let ids: Vec<String> = args
@@ -276,7 +279,10 @@ async fn execute_tool_call(
                 let found_ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
                 let _ = db.record_memory_recalls(&found_ids, client_hint.unwrap_or("mcp"));
             }
-            json!({ "count": memories.len(), "memories": memories })
+            attach_profile(
+                json!({ "count": memories.len(), "memories": memories }),
+                db.get_profile().ok().flatten(),
+            )
         }
         "memory_timeline" => {
             let memory_id = args
@@ -455,6 +461,13 @@ async fn execute_tool_call(
     }))
 }
 
+fn attach_profile(mut payload: Value, profile: Option<String>) -> Value {
+    if let (Some(p), Some(obj)) = (profile, payload.as_object_mut()) {
+        obj.insert("profile".into(), json!(p));
+    }
+    payload
+}
+
 fn compact_search_hit(h: &crate::models::MemoryHit, now: &chrono::DateTime<Local>) -> Value {
     let summary = if h.summary.chars().count() > 180 {
         let mut s: String = h.summary.chars().take(180).collect();
@@ -477,6 +490,12 @@ fn compact_search_hit(h: &crate::models::MemoryHit, now: &chrono::DateTime<Local
     }
     if h.status != "active" {
         obj.insert("status".into(), json!(h.status));
+    }
+    if let Some(ref stale_at) = h.stale_at {
+        obj.insert("stale_at".into(), json!(stale_at));
+    }
+    if let Some(ref stale_reason) = h.stale_reason {
+        obj.insert("stale_reason".into(), json!(stale_reason));
     }
     if !h.corrections.is_empty() {
         obj.insert(

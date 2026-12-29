@@ -19,6 +19,10 @@ use ox1_memory::hooks::HookState;
 use ox1_memory::llm::MemoryLlmClient;
 use ox1_memory::mcp::handle_rpc;
 use ox1_memory::models::{MemoryHit, SearchExplain, SearchFilter, StreamEvent};
+use ox1_memory::profile::{
+    apply_profile_and_stale_rules, format_dry_run_report, parse_stale_rules,
+    plan_profile_apply_readonly, read_profile_readonly,
+};
 use ox1_memory::server::{AppState, build_router};
 use ox1_memory::sync::{
     SyncConfigPatch, SyncInitOptions, SyncRunOptions, VaultSync, ensure_key_outside_vault,
@@ -50,6 +54,25 @@ enum AutoStartAction {
     Enable,
     Disable,
     Status,
+}
+
+#[derive(Subcommand)]
+enum ProfileSubcommand {
+    /// Preview (default read-only dry-run) or apply a global profile and stale rules
+    Apply {
+        /// Path to file containing the profile block
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        /// Path to stale rules file (`<text match> | <date> | <reason>` per line)
+        #[arg(long)]
+        stale_file: Option<PathBuf>,
+        /// Target SQLite database path (defaults to data dir memory.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Write changes to the database (default is strictly read-only dry-run)
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -191,8 +214,19 @@ enum Commands {
         /// Show FTS5/KNN rank & boost breakdown per match
         #[arg(long)]
         explain: bool,
+        /// Include stale/archived/superseded memories in search results
+        #[arg(long)]
+        include_stale: bool,
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
+    },
+    /// Print the global profile block (strictly read-only) or apply profile & stale rules
+    Profile {
+        #[command(subcommand)]
+        action: Option<ProfileSubcommand>,
+        /// Target SQLite database path (defaults to data dir memory.db)
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Create or list atomic SQLite VACUUM INTO backups
     Backup {
@@ -287,6 +321,11 @@ fn main() -> Result<()> {
         return run_hook_fast(&client, event.as_deref(), port);
     }
 
+    // Strictly read-only path for `profile` (and dry-run `profile apply`): never creates dirs or starts tokio.
+    if let Commands::Profile { action, db } = command {
+        return run_profile_cmd(action, db);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -373,8 +412,10 @@ async fn async_main(cmd: Commands) -> Result<u8> {
             query,
             limit,
             explain,
+            include_stale,
             port,
-        } => run_search(paths, &query, limit, explain, port).await?,
+        } => run_search(paths, &query, limit, explain, include_stale, port).await?,
+        Commands::Profile { .. } => unreachable!(),
         Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list)?,
         Commands::Export {
             output,
@@ -1082,9 +1123,22 @@ fn format_explain_line(score: f64, exp: &SearchExplain) -> String {
     )
 }
 
+fn format_stale_label(h: &MemoryHit) -> String {
+    if h.status != "stale" {
+        return String::new();
+    }
+    match (h.stale_at.as_deref(), h.stale_reason.as_deref()) {
+        (Some(at), Some(reason)) => format!(" [STALE {at}: {reason}]"),
+        (Some(at), None) => format!(" [STALE {at}]"),
+        (None, Some(reason)) => format!(" [STALE: {reason}]"),
+        (None, None) => " [STALE]".to_string(),
+    }
+}
+
 fn print_search_hit(h: &MemoryHit, explain: bool) {
+    let stale_label = format_stale_label(h);
     println!(
-        "[{}|{}|{}] {} — {} ({})",
+        "[{}|{}|{}] {} — {} ({}){stale_label}",
         h.source_client, h.memory_type, h.status, h.title, h.summary, h.id
     );
     if explain && let Some(ref exp) = h.explain {
@@ -1092,64 +1146,168 @@ fn print_search_hit(h: &MemoryHit, explain: bool) {
     }
 }
 
+fn print_search_results(profile: Option<&str>, hits: &[MemoryHit], explain: bool) {
+    if let Some(p) = profile {
+        println!("## Profile\n{p}\n");
+    }
+    if hits.is_empty() {
+        println!("No matching memories.");
+        return;
+    }
+    for h in hits {
+        print_search_hit(h, explain);
+    }
+}
+
+async fn try_daemon_search(
+    query: &str,
+    limit: usize,
+    explain: bool,
+    include_stale: bool,
+    port: u16,
+) -> Option<(Option<String>, Vec<MemoryHit>)> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(250))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let mut params = vec![("query", query.to_string()), ("limit", limit.to_string())];
+    if explain {
+        params.push(("explain", "true".into()));
+    }
+    if include_stale {
+        params.push(("include_inactive", "true".into()));
+    }
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/api/memories"))
+        .query(&params)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let arr = val.get("memories")?.as_array()?;
+    let profile = val
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let hits = arr
+        .iter()
+        .filter_map(|raw| serde_json::from_value::<MemoryHit>(raw.clone()).ok())
+        .collect();
+    Some((profile, hits))
+}
+
 async fn run_search(
     paths: AppPaths,
     query: &str,
     limit: usize,
     explain: bool,
+    include_stale: bool,
     port: u16,
 ) -> Result<()> {
     // Prefer running daemon for instant hybrid FTS5 + vector search; fallback to direct SQLite FTS5.
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_millis(250))
-        .timeout(Duration::from_secs(3))
-        .build()
-        .ok();
-    if let Some(client) = http {
-        let mut params = vec![("query", query.to_string()), ("limit", limit.to_string())];
-        if explain {
-            params.push(("explain", "true".into()));
-        }
-        if let Ok(resp) = client
-            .get(format!("http://127.0.0.1:{port}/api/memories"))
-            .query(&params)
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-            && let Some(arr) = val.get("memories").and_then(|v| v.as_array())
-        {
-            if arr.is_empty() {
-                println!("No matching memories.");
-                return Ok(());
-            }
-            for raw in arr {
-                if let Ok(hit) = serde_json::from_value::<MemoryHit>(raw.clone()) {
-                    print_search_hit(&hit, explain);
-                }
-            }
-            return Ok(());
-        }
+    if let Some((profile, hits)) =
+        try_daemon_search(query, limit, explain, include_stale, port).await
+    {
+        print_search_results(profile.as_deref(), &hits, explain);
+        return Ok(());
     }
 
     let db = MemoryDb::open(&paths.db_path)?;
+    let profile = db.get_profile()?;
     let hits = db.search_memories(
         &SearchFilter {
             query: Some(query.to_string()),
             limit: Some(limit),
             explain: explain.then_some(true),
+            include_inactive: include_stale.then_some(true),
             ..Default::default()
         },
         None,
     )?;
-    if hits.is_empty() {
-        println!("No matching memories.");
+    print_search_results(profile.as_deref(), &hits, explain);
+    Ok(())
+}
+
+fn run_profile_cmd(action: Option<ProfileSubcommand>, outer_db: Option<PathBuf>) -> Result<()> {
+    let default_db = || Ok::<PathBuf, anyhow::Error>(AppPaths::resolve()?.db_path);
+    match action {
+        None => {
+            let db_path = match outer_db {
+                Some(p) => p,
+                None => default_db()?,
+            };
+            match read_profile_readonly(&db_path)? {
+                Some(profile) => println!("{profile}"),
+                None => println!("No profile set."),
+            }
+            Ok(())
+        }
+        Some(ProfileSubcommand::Apply {
+            profile_file,
+            stale_file,
+            db,
+            apply,
+        }) => {
+            let db_path = match db.or(outer_db) {
+                Some(p) => p,
+                None => default_db()?,
+            };
+            run_profile_apply(db_path, profile_file, stale_file, apply)
+        }
+    }
+}
+
+fn run_profile_apply(
+    db_path: PathBuf,
+    profile_file: Option<PathBuf>,
+    stale_file: Option<PathBuf>,
+    apply: bool,
+) -> Result<()> {
+    if profile_file.is_none() && stale_file.is_none() {
+        anyhow::bail!("Provide at least one of --profile-file or --stale-file");
+    }
+    let profile_text = match profile_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read profile file at {}", path.display()))?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                anyhow::bail!("Profile file {} is empty", path.display());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let rules = match stale_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(&path).with_context(|| {
+                format!("Failed to read stale rules file at {}", path.display())
+            })?;
+            parse_stale_rules(&raw)?
+        }
+        None => Vec::new(),
+    };
+
+    if !apply {
+        let plan = plan_profile_apply_readonly(&db_path, profile_text.as_deref(), &rules)?;
+        print!("{}", format_dry_run_report(&plan, &rules));
         return Ok(());
     }
-    for h in &hits {
-        print_search_hit(h, explain);
-    }
+
+    let db = MemoryDb::open(&db_path)?;
+    let report = apply_profile_and_stale_rules(&db, profile_text.as_deref(), &rules)?;
+    println!(
+        "Applied changes to {}: profile_written={}, marked_stale={}, skipped={}",
+        db_path.display(),
+        report.profile_written,
+        report.marked_stale,
+        report.skipped
+    );
     Ok(())
 }
 
@@ -1681,10 +1839,59 @@ mod tests {
             Some(Commands::Status { json: true, .. })
         ));
         assert!(matches!(
-            Cli::try_parse_from(["0x1-memory", "search", "auth", "--explain"])
+            Cli::try_parse_from([
+                "0x1-memory",
+                "search",
+                "auth",
+                "--explain",
+                "--include-stale"
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Search {
+                explain: true,
+                include_stale: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["0x1-memory", "profile"])
                 .unwrap()
                 .command,
-            Some(Commands::Search { explain: true, .. })
+            Some(Commands::Profile { action: None, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "0x1-memory",
+                "profile",
+                "apply",
+                "--profile-file",
+                "docs/drafts/raihan-profile.md",
+                "--stale-file",
+                "docs/drafts/raihan-stale-rules.txt",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Profile {
+                action: Some(ProfileSubcommand::Apply { apply: false, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "0x1-memory",
+                "profile",
+                "apply",
+                "--profile-file",
+                "docs/drafts/raihan-profile.md",
+                "--apply",
+            ])
+            .unwrap()
+            .command,
+            Some(Commands::Profile {
+                action: Some(ProfileSubcommand::Apply { apply: true, .. }),
+                ..
+            })
         ));
     }
 }
