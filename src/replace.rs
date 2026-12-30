@@ -118,7 +118,9 @@ fn render(memory: &Memory, content_chars: usize) -> String {
 
 fn accept(new: &Memory, old: &Memory, claim: &Claim, check: &Verification) -> Option<Replacement> {
     // A global memory applies to every project, so one repo's decision may not retire it either.
-    let other_project = old.project_id != new.project_id;
+    // It may question a pinned one: that changes nothing until the user answers.
+    let pinned = old.status == "pinned";
+    let other_project = old.project_id != new.project_id && !pinned;
     let evidence = check.evidence.as_deref().unwrap_or_default();
     let agreed = check.same_thing
         && !check.both_true
@@ -127,6 +129,7 @@ fn accept(new: &Memory, old: &Memory, claim: &Claim, check: &Verification) -> Op
         && (!other_project || check.about == "computer");
     agreed.then(|| Replacement {
         old_id: old.id.clone(),
+        pinned,
         full: claim.verdict == "all" && !check.rest_useful,
         quote: claim.quote.clone(),
         now: claim

@@ -32,6 +32,9 @@ pub struct Replacement {
     pub full: bool,
     pub quote: String,
     pub now: String,
+    /// The older memory was pinned when it was judged. The user decided on it, so it only ever
+    /// gets a Correction to answer.
+    pub pinned: bool,
 }
 
 fn normalized(text: &str) -> String {
@@ -81,6 +84,14 @@ pub(crate) fn correction_note(corrections: &[MemoryCorrection]) -> String {
         one_line(&latest.now),
         latest.by_memory_id
     )
+}
+
+/// Appended to a pinned memory's warning at session start: only the user can settle it.
+pub(crate) fn pinned_question(corrections: &[MemoryCorrection]) -> &'static str {
+    if corrections.is_empty() {
+        return "";
+    }
+    " Ask the user whether it still applies, then memory_update: dismiss_correction_by = that id if yes, status archived if no."
 }
 
 /// Whether the outdated phrase is still in the memory. A long quote is stored with its middle cut
@@ -206,11 +217,11 @@ fn with_correction(
     Ok(Some(corrections.into_iter().map(|(_, c)| c).collect()))
 }
 
-// Older active memories a new one may replace. Pinned memories are never touched, nor
-// memories edited after the new one was saved: the edit is the newer fact.
+// Older memories a new one may replace, or question when they are pinned. Memories edited after
+// the new one was saved are never touched: the edit is the newer fact.
 // ?2 = new memory id, ?3 = its created_at, ?4 = its project, ?5 = its project is private.
 const NEARBY: &str = "
-    m.id != ?2 AND m.status = 'active' AND m.created_at < ?3 AND m.updated_at <= ?3
+    m.id != ?2 AND m.status IN ('active', 'pinned') AND m.created_at < ?3 AND m.updated_at <= ?3
     AND ((m.scope = 'global' AND NOT ?5) OR (?4 IS NOT NULL AND m.project_id = ?4))
 ";
 // A private project's text must not be copied into another project's correction, nor read from it.
@@ -430,7 +441,7 @@ impl MemoryDb {
             // Private text is only ever compared inside its own project.
             let allowed =
                 old.project_id == new.project_id || (new_privacy == "full" && privacy == "full");
-            if status != "active" || !allowed {
+            if status != old.status || !allowed {
                 return Ok(false);
             }
         }
@@ -438,7 +449,7 @@ impl MemoryDb {
     }
 
     /// Applies the verdicts and closes the check in one transaction. Returns the older memories
-    /// that changed. Anything pinned, already replaced, edited or made private in the meantime is
+    /// that changed. Anything pinned, unpinned, replaced, edited or made private in the meantime is
     /// left alone. If the new memory itself changed, nothing is applied and the check stays queued.
     pub fn apply_replacements(
         &self,
@@ -461,7 +472,7 @@ impl MemoryDb {
         }
         let mut changed = Vec::new();
         for item in replacements {
-            const GUARD: &str = "id = ?1 AND status = 'active' AND EXISTS (
+            const GUARD: &str = "id = ?1 AND status = ?3 AND EXISTS (
                 SELECT 1 FROM memories n WHERE n.id = ?2 AND n.status IN ('active', 'pinned')
                   AND n.created_at > memories.created_at
                   AND n.created_at >= memories.updated_at
@@ -474,7 +485,11 @@ impl MemoryDb {
                         "SELECT title || ' ' || summary || ' ' || content, corrections_json
                          FROM memories WHERE {GUARD}"
                     ),
-                    params![item.old_id, new_id],
+                    params![
+                        item.old_id,
+                        new_id,
+                        if item.pinned { "pinned" } else { "active" }
+                    ],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?
@@ -484,7 +499,7 @@ impl MemoryDb {
             if !contains_normalized(&text, &item.quote) {
                 continue;
             }
-            if item.full {
+            if item.full && !item.pinned {
                 tx.execute(
                     "UPDATE memories
                      SET status = 'superseded', superseded_by = ?2, updated_at = ?3

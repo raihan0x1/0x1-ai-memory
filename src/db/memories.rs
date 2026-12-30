@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::replacements::{
     correction_note, drop_resolved_corrections, forget_corrections_by_locked,
-    forget_corrections_locked, parse_corrections,
+    forget_corrections_locked, parse_corrections, pinned_question,
 };
 use super::sessions::{display_client_name, display_host_name};
 
@@ -839,6 +839,8 @@ pub(super) fn row_to_graph_record(
 
 const HANDOFF_WINDOW_HOURS: i64 = 12;
 const HANDOFF_MAX_SESSIONS: usize = 3;
+/// Sessions looked at, since those that say nothing are skipped.
+const HANDOFF_SCANNED_SESSIONS: i64 = 12;
 const HANDOFF_MAX_PROMPTS: usize = 3;
 const HANDOFF_PROMPT_MAX_CHARS: usize = 200;
 
@@ -851,6 +853,68 @@ pub struct HandoffSession {
     pub prompts: Vec<String>,
     pub memories: Vec<(String, String)>,
     pub undistilled_count: i64,
+}
+
+/// Words that only answer the agent, in the languages of our users so far.
+const FILLER_WORDS: &[&str] = &[
+    "yes",
+    "yep",
+    "yeah",
+    "no",
+    "ok",
+    "okay",
+    "sure",
+    "go",
+    "ahead",
+    "continue",
+    "proceed",
+    "next",
+    "please",
+    "thanks",
+    "do",
+    "it",
+    "ya",
+    "iya",
+    "yaudah",
+    "udah",
+    "oke",
+    "gas",
+    "lanjut",
+    "lanjutkan",
+    "boleh",
+    "sip",
+    "siap",
+    "tidak",
+    "gak",
+    "nggak",
+];
+
+/// The prompt without image placeholders, or `None` when nothing in it tells another session
+/// what this one was about.
+fn meaningful_prompt(prompt: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = prompt;
+    while let Some((before, after)) = rest.split_once("[Image") {
+        text.push_str(before);
+        rest = after.split_once(']').map_or("", |(_, tail)| tail);
+    }
+    text.push_str(rest);
+    let says_something = text.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        w.contains(char::is_alphabetic) && !FILLER_WORDS.contains(&w.to_lowercase().as_str())
+    });
+    says_something.then(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// One stored prompt as a Handoff shows it: redacted, on one line and shortened.
+fn handoff_prompt(payload_json: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    let scrubbed = redact_secrets(payload.get("prompt")?.as_str()?).replace("[PRIVATE]", "");
+    let prompt = meaningful_prompt(&scrubbed)?;
+    if prompt.chars().count() <= HANDOFF_PROMPT_MAX_CHARS {
+        return Some(prompt);
+    }
+    let start: String = prompt.chars().take(HANDOFF_PROMPT_MAX_CHARS - 3).collect();
+    Some(format!("{start}..."))
 }
 
 fn query_handoff_sessions_locked(
@@ -882,7 +946,7 @@ fn query_handoff_sessions_locked(
                 project_id,
                 exclude_session_id,
                 cutoff,
-                HANDOFF_MAX_SESSIONS as i64
+                HANDOFF_SCANNED_SESSIONS
             ],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?
@@ -901,43 +965,24 @@ fn query_handoff_sessions_locked(
          ORDER BY updated_at DESC LIMIT 5",
     )?;
 
-    let mut out = Vec::with_capacity(bases.len());
+    let mut out = Vec::with_capacity(HANDOFF_MAX_SESSIONS);
     for (session_id, source_client, host, last_turn_at, undistilled_count) in bases {
         let raw_prompts: Vec<String> = prompt_stmt
             .query_map(params![session_id], |r| r.get::<_, String>(0))?
             .filter_map(Result::ok)
             .collect();
-        let mut prompts = Vec::new();
-        for payload_json in raw_prompts {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
-                continue;
-            };
-            let Some(raw) = v.get("prompt").and_then(|p| p.as_str()) else {
-                continue;
-            };
-            let scrubbed = redact_secrets(raw).replace("[PRIVATE]", "");
-            let collapsed: String = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.is_empty() {
-                continue;
-            }
-            let snippet = if collapsed.chars().count() > HANDOFF_PROMPT_MAX_CHARS {
-                let prefix: String = collapsed
-                    .chars()
-                    .take(HANDOFF_PROMPT_MAX_CHARS - 3)
-                    .collect();
-                format!("{prefix}...")
-            } else {
-                collapsed
-            };
-            prompts.push(snippet);
-            if prompts.len() >= HANDOFF_MAX_PROMPTS {
-                break;
-            }
-        }
+        let prompts: Vec<String> = raw_prompts
+            .iter()
+            .filter_map(|payload| handoff_prompt(payload))
+            .take(HANDOFF_MAX_PROMPTS)
+            .collect();
         let memories: Vec<(String, String)> = mem_stmt
             .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .filter_map(Result::ok)
             .collect();
+        if prompts.is_empty() && memories.is_empty() {
+            continue;
+        }
         out.push(HandoffSession {
             session_id,
             source_client,
@@ -947,6 +992,9 @@ fn query_handoff_sessions_locked(
             memories,
             undistilled_count,
         });
+        if out.len() >= HANDOFF_MAX_SESSIONS {
+            break;
+        }
     }
     Ok(out)
 }
@@ -1112,15 +1160,17 @@ fn build_briefing_locked(
         .filter_map(Result::ok)
     {
         if seen.insert(row.0.clone()) {
+            let corrections = parse_corrections(&row.7);
             let line = format!(
-                "- [pinned|{}|{}] {} — {} ({}; id:{}){}",
+                "- [pinned|{}|{}] {} — {} ({}; id:{}){}{}",
                 row.1,
                 row.2,
                 row.4,
                 row.5,
                 when(&row.6),
                 row.0,
-                correction_note(&parse_corrections(&row.7))
+                correction_note(&corrections),
+                pinned_question(&corrections)
             );
             pinned_items.push(CandidateLine {
                 item: BriefingItemBreakdown {

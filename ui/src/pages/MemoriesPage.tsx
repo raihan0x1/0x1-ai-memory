@@ -762,7 +762,9 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
                                       </span>
                                     ) : null}
                                     {m.corrections?.length ? (
-                                      <span className="tag warn">possibly outdated</span>
+                                      <span className="tag warn">
+                                        {m.status === 'pinned' ? 'still valid?' : 'possibly outdated'}
+                                      </span>
                                     ) : null}
                                     <span className="meta-item">{m.project_name ?? 'global'}</span>
                                     {m.recall_count > 0 ? (

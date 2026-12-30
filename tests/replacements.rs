@@ -258,7 +258,10 @@ async fn one_memory_replaces_several_and_leaves_protected_ones_alone() {
         assert_eq!(old.status, "active", "{}", old.title);
         assert!(old.corrections.is_empty(), "{}", old.title);
     }
-    assert_eq!(env.get(&pinned).status, "pinned");
+    // A pinned memory is questioned, never replaced, even when nothing in it still holds.
+    let pinned = env.get(&pinned);
+    assert_eq!(pinned.status, "pinned");
+    assert_eq!(pinned.corrections[0].by_memory_id, new);
     let prompts = env.provider.lock().unwrap().prompts.join("\n");
     // The fake endpoint is local, so the private memory may be judged, but only by itself.
     for prompt in prompts
@@ -267,6 +270,91 @@ async fn one_memory_replaces_several_and_leaves_protected_ones_alone() {
     {
         assert!(prompt.trim_start().starts_with("(proj_private"), "{prompt}");
     }
+}
+
+#[tokio::test]
+async fn a_project_decision_questions_a_pinned_global_memory_until_the_user_answers() {
+    let env = Env::new().await;
+    let global = |title: &str, status: &str| {
+        let input = NewMemoryInput {
+            scope: Some("global".into()),
+            project_id: None,
+            session_id: None,
+            source_client: Some("mcp".into()),
+            memory_type: "preference".into(),
+            title: title.into(),
+            summary: "Compact limit setting".into(),
+            content: OLD.into(),
+            files: None,
+            tags: Some(vec!["compact".into(), "limit".into()]),
+            status: Some(status.into()),
+            supersedes_id: None,
+        };
+        env.db.create_memory(input, None).unwrap().id
+    };
+    let pinned = global("Pinned global", "pinned");
+    let unpinned = global("Plain global", "active");
+    let new = save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    env.verdicts(vec![
+        verdict("Pinned global", "all", "project"),
+        verdict("Plain global", "all", "project"),
+    ]);
+    env.settle().await;
+
+    assert_eq!(env.get(&unpinned).status, "active");
+    assert!(env.get(&unpinned).corrections.is_empty());
+    let questioned = env.get(&pinned);
+    assert_eq!(questioned.status, "pinned");
+    assert_eq!(questioned.content, OLD);
+    assert_eq!(questioned.corrections.len(), 1);
+    // Every project sees the pin, so every project's Briefing carries the question.
+    let briefing = || {
+        env.db
+            .build_session_briefing(Some("proj_b"), 900)
+            .unwrap()
+            .0
+    };
+    assert!(
+        briefing().contains("Ask the user whether it still applies"),
+        "{}",
+        briefing()
+    );
+
+    // "Yes, still valid": the agent can record the answer, and the question is gone.
+    ox1_memory::mcp::handle_rpc(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "memory_update",
+                            "arguments": { "id": pinned, "dismiss_correction_by": new } } }),
+        &env.db,
+        &env.embedder,
+        &env.events,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.get(&pinned).status, "pinned");
+    assert!(briefing().contains("Pinned global"));
+    assert!(!briefing().contains("Possibly outdated"), "{}", briefing());
+}
+
+#[tokio::test]
+async fn a_memory_unpinned_during_its_check_is_left_alone() {
+    let env = Env::new().await;
+    let pinned = save(&env.db, "proj_a", "pinned", "Pinned rule", OLD);
+    env.settle().await;
+    save(&env.db, "proj_a", "active", "Limit removed", NEW);
+    env.verdicts(vec![verdict("Pinned rule", "all", "project")]);
+    let (db, id) = (env.db.clone(), pinned.clone());
+    env.provider.lock().unwrap().meanwhile = Some(Box::new(move || {
+        let patch = UpdateMemoryInput {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        db.update_memory(&id, patch).unwrap();
+    }));
+    env.check(&Clock::system()).await;
+    assert_eq!(env.get(&pinned).status, "active");
+    assert!(env.get(&pinned).corrections.is_empty());
 }
 
 #[tokio::test]
@@ -411,6 +499,7 @@ fn correct(db: &MemoryDb, new: &str, old: &str) -> Vec<Memory> {
         full: false,
         quote: "limit is 90k".into(),
         now: "Gone.".into(),
+        pinned: false,
     };
     db.apply_replacements(&load(db, new), &[part], Utc::now())
         .unwrap()
@@ -496,6 +585,7 @@ async fn two_memories_replacing_the_same_one_leave_one_valid_link() {
                     full: true,
                     quote: "limit is 90k".into(),
                     now: "Gone.".into(),
+                    pinned: false,
                 };
                 db.apply_replacements(&load(&db, &new), &[full], Utc::now())
                     .unwrap()
@@ -688,6 +778,7 @@ async fn the_newest_fact_wins_whatever_order_checks_finish_in() {
         full: false,
         quote: "Restart after editing".into(),
         now: "No restart.".into(),
+        pinned: false,
     };
     env.db
         .apply_replacements(&env.get(&first), &[other_phrase], Utc::now())
@@ -718,6 +809,7 @@ async fn the_newest_fact_wins_whatever_order_checks_finish_in() {
         full: true,
         quote: "limit is 90k".into(),
         now: "Gone.".into(),
+        pinned: false,
     };
     assert!(
         env.db
@@ -800,6 +892,7 @@ async fn a_long_corrected_phrase_survives_an_import() {
         full: false,
         quote: phrase.trim().into(),
         now: "Gone.".into(),
+        pinned: false,
     };
     env.db
         .apply_replacements(&env.get(&new), &[part], Utc::now())
