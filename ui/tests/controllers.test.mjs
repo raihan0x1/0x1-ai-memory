@@ -18,6 +18,13 @@ import {
   validateEngineDraft,
 } from '../src/controllers/engineModel.ts';
 import {
+  draftFromFeedbackItem,
+  draftFromPromptPattern,
+  hasAnyReviewItems,
+  reviewBadgeCount,
+  validatePromoteDraft,
+} from '../src/controllers/reviewModel.ts';
+import {
   aggregateTail,
   computeBudgetMeter,
   deferredReasonLabel,
@@ -25,6 +32,68 @@ import {
   mergeOlderTail,
   pickDefaultTargetProject,
 } from '../src/controllers/streamModel.ts';
+
+test('reviewModel counts high-signal badge items and builds valid memory drafts', () => {
+  const emptyReport = {
+    project_id: null,
+    scanned_memories: 10,
+    scanned_prompts: 20,
+    more_prompts: false,
+    counts: {
+      corrections: 0,
+      duplicates: 0,
+      recurring_prompts: 0,
+      feedback: 0,
+      total_attention: 0,
+      total_all: 0,
+      dismissed_count: 0,
+    },
+    corrections: [],
+    duplicates: [],
+    recurring_prompts: [],
+    feedback: [],
+  };
+  assert.equal(reviewBadgeCount(null), 0);
+  assert.equal(reviewBadgeCount(emptyReport), 0);
+  assert.equal(hasAnyReviewItems(emptyReport), false);
+
+  const pattern = {
+    fingerprint: 'pat_abc123',
+    project_id: 'proj_1',
+    project_name: 'hanster',
+    session_count: 3,
+    suggested_title: 'Always run check-suite before pushing',
+    examples: [
+      {
+        session_id: 's1',
+        event_id: 'e1',
+        at: '2026-12-31T10:00:00Z',
+        client: 'codex',
+        excerpt: 'Always run check-suite before pushing',
+      },
+    ],
+    related: [],
+  };
+  const draft = draftFromPromptPattern(pattern);
+  assert.equal(draft.project_id, 'proj_1');
+  assert.equal(draft.memory_type, 'preference');
+  assert.equal(validatePromoteDraft(draft), null);
+  assert.ok(draft.content.includes('3 sessions'));
+
+  const fbDraft = draftFromFeedbackItem({
+    fingerprint: 'fb_999',
+    project_id: 'proj_1',
+    project_name: 'hanster',
+    session_id: 's2',
+    event_id: 'e2',
+    at: '2026-12-31T11:00:00Z',
+    client: 'antigravity',
+    excerpt: 'Jangan push langsung ke main',
+    suggested_title: 'Jangan push langsung ke main',
+  });
+  assert.equal(validatePromoteDraft(fbDraft), null);
+  assert.ok(validatePromoteDraft({ ...fbDraft, title: '   ' }) !== null);
+});
 
 test('deferred reasons use the lifecycle vocabulary', () => {
   assert.equal(deferredReasonLabel('no_provider'), 'No provider configured');

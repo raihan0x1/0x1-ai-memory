@@ -16,6 +16,7 @@ import type {
   Project,
   ProviderBalanceView,
   RawEventView,
+  ReviewReport,
   SessionSummary,
   SettingsView,
   SyncRunReport,
@@ -139,6 +140,25 @@ export const api = {
     req<MemoryContextResponse>(`/api/memories/${encodeURIComponent(id)}/context`),
   graph: (params: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) =>
     req<MemoryGraphResponse>(`/api/graph${buildQuery(params)}`, { signal }),
+  review: (projectId?: string, signal?: AbortSignal) =>
+    req<ReviewReport>(`/api/review${buildQuery(projectId ? { project_id: projectId } : {})}`, {
+      signal,
+    }),
+  dismissReviewItem: (fingerprint: string, projectId: string) =>
+    req<{ dismissed: boolean; fingerprint: string }>('/api/review/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ fingerprint, project_id: projectId }),
+    }),
+  restoreReviewItem: (fingerprint: string) =>
+    req<{ restored: boolean; fingerprint: string }>(
+      `/api/review/dismiss/${encodeURIComponent(fingerprint)}`,
+      { method: 'DELETE' },
+    ),
+  clearReviewDismissals: (projectId?: string) =>
+    req<{ cleared: number }>(
+      `/api/review/dismiss${buildQuery(projectId ? { project_id: projectId } : {})}`,
+      { method: 'DELETE' },
+    ),
   createMemory: (body: {
     scope: string;
     project_id?: string | null;

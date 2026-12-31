@@ -18,7 +18,10 @@ pub(crate) use memories::{
 };
 pub use replacements::{Replacement, ReplacementCheck};
 pub(crate) use replacements::{contains_normalized, correction_note};
-pub use retrospective::Retrospective;
+pub use retrospective::{
+    ReviewCorrectionItem, ReviewCounts, ReviewDuplicateItem, ReviewFeedbackItem,
+    ReviewMemorySummary, ReviewPromptExample, ReviewPromptPattern, ReviewReport,
+};
 pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
     BatchFailureOutcome, display_client_name, display_host_name, raw_event_stream_event,
@@ -274,6 +277,16 @@ impl MemoryDb {
                 next_attempt_at TEXT,
                 created_at TEXT NOT NULL
             );
+
+            -- Dismissed recurring-prompt suggestions in the local Review tab. Local to this machine.
+            CREATE TABLE IF NOT EXISTS review_dismissals (
+                fingerprint TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                dismissed_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_review_dismissals_project
+                ON review_dismissals(project_id);
 
             CREATE INDEX IF NOT EXISTS idx_mem_emb_meta_sig
                 ON memory_embeddings_meta(model_sig);

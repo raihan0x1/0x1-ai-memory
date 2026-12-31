@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useId, useMemo, useRef, useState } from 'rea
 import { api, formatLocalTime, formatUtcTime } from '../api';
 import { BriefingPreviewModal } from '../components/BriefingPreviewModal';
 import {
+  IconCheck,
   IconChevronDown,
   IconClose,
   IconFile,
@@ -12,9 +13,11 @@ import {
   IconTag,
 } from '../components/Icons';
 import { MemoryInspectorDrawer } from '../components/MemoryInspectorDrawer';
+import { MemoryReviewPanel } from '../components/MemoryReviewPanel';
 import { PaginationBar } from '../components/PaginationBar';
 import { RimSelect } from '../components/RimSelect';
-import type { MemoryGraphResponse, MemoryHit, Project } from '../types';
+import { reviewBadgeCount } from '../controllers/reviewModel';
+import type { MemoryGraphResponse, MemoryHit, Project, ReviewReport } from '../types';
 
 const MemoryGraphCanvas = lazy(() =>
   import('../components/MemoryGraphCanvas').then((m) => ({ default: m.MemoryGraphCanvas })),
@@ -25,7 +28,7 @@ interface MemoriesPageProps {
   onChanged: () => Promise<void>;
 }
 
-type ViewMode = 'list' | 'graph';
+type ViewMode = 'list' | 'graph' | 'review';
 type GroupBy = 'project' | 'flat' | 'type' | 'session' | 'file' | 'tag';
 
 const SCOPE_OPTIONS = [
@@ -74,7 +77,9 @@ function readParam(name: string): string {
 }
 
 function readViewMode(): ViewMode {
-  return readParam('view') === 'graph' ? 'graph' : 'list';
+  const v = readParam('view');
+  if (v === 'graph' || v === 'review') return v;
+  return 'list';
 }
 
 function readGroupBy(): GroupBy {
@@ -140,6 +145,11 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   const error = settledRequest?.key === requestKey ? settledRequest.error : null;
 
   const [graphData, setGraphData] = useState<MemoryGraphResponse | null>(null);
+  const [reviewReport, setReviewReport] = useState<ReviewReport | null>(null);
+  const reviewRequestKey = `${projectId}:${requestVersion}`;
+  const [settledReview, setSettledReview] = useState<{ key: string; error: string | null }>();
+  const reviewLoading = settledReview?.key !== reviewRequestKey;
+  const reviewError = settledReview?.key === reviewRequestKey ? settledReview.error : null;
 
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [selectedMemoryId, setSelectedMemoryId] = useState<string | null>(null);
@@ -162,7 +172,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   useEffect(() => {
     const url = new URL(window.location.href);
     const entries: [string, string][] = [
-      ['view', viewMode === 'graph' ? 'graph' : ''],
+      ['view', viewMode === 'list' ? '' : viewMode],
       ['group', groupBy !== 'project' ? groupBy : ''],
       ['q', trimmedQuery],
       ['project', projectId],
@@ -194,6 +204,7 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
   ]);
 
   useEffect(() => {
+    if (viewMode === 'review') return;
     const controller = new AbortController();
     const { signal } = controller;
     const timer = window.setTimeout(async () => {
@@ -225,6 +236,24 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
       controller.abort();
     };
   }, [viewMode, filters, page, pageSize, filterKey, requestKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let loadError: string | null = null;
+    api
+      .review(projectId || undefined, signal)
+      .then((res) => {
+        if (!signal.aborted) setReviewReport(res);
+      })
+      .catch((e) => {
+        loadError = e instanceof Error ? e.message : 'Could not load memory review';
+      })
+      .finally(() => {
+        if (!signal.aborted) setSettledReview({ key: reviewRequestKey, error: loadError });
+      });
+    return () => controller.abort();
+  }, [projectId, reviewRequestKey]);
 
   function reloadResults() {
     setRequestVersion((version) => version + 1);
@@ -369,6 +398,17 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
             >
               <IconGraph size={14} /> Graph map
             </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={viewMode === 'review'}
+              onClick={() => setViewMode('review')}
+            >
+              <IconCheck size={14} /> Review
+              {reviewBadgeCount(reviewReport) > 0 ? (
+                <span className="seg-badge measure">{reviewBadgeCount(reviewReport)}</span>
+              ) : null}
+            </button>
           </fieldset>
 
           <button type="button" className="btn btn-primary" onClick={() => setPreviewOpen(true)}>
@@ -377,6 +417,20 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
         </div>
       </div>
 
+      {viewMode === 'review' ? (
+        <MemoryReviewPanel
+          report={reviewReport}
+          loading={reviewLoading}
+          error={reviewError}
+          projects={projects}
+          projectId={projectId}
+          onProjectChange={setProjectId}
+          onSelectMemory={(id) => setSelectedMemoryId(id)}
+          onRefresh={reloadResults}
+          onMutated={refreshAll}
+        />
+      ) : (
+        <>
       <div className="toolbar memories-toolbar">
         <div
           className="search-field search-field--clearable"
@@ -858,6 +912,8 @@ export function MemoriesPage({ projects, onChanged }: MemoriesPageProps) {
               }}
             />
           </section>
+        </>
+      )}
         </>
       )}
 

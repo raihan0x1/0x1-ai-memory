@@ -501,3 +501,85 @@ export interface GeneratedAgeKey {
   public_key: string;
   secret_key: string;
 }
+
+export interface ReviewMemorySummary {
+  id: string;
+  scope: 'project' | 'global';
+  project_id: string | null;
+  project_name: string | null;
+  source_client: string;
+  memory_type: string;
+  status: 'active' | 'pinned' | 'superseded' | 'archived';
+  title: string;
+  summary: string;
+  recall_count: number;
+  updated_at: string;
+}
+
+export interface ReviewCorrectionItem {
+  memory: ReviewMemorySummary;
+  other: ReviewMemorySummary;
+  quote: string;
+  now: string;
+  corrected_at: string;
+}
+
+export interface ReviewDuplicateItem {
+  reason: 'matching_text' | 'same_title';
+  project_id: string | null;
+  project_name: string | null;
+  memory: ReviewMemorySummary;
+  other: ReviewMemorySummary;
+}
+
+export interface ReviewPromptExample {
+  session_id: string;
+  event_id: string;
+  at: string;
+  client: string;
+  excerpt: string;
+}
+
+export interface ReviewPromptPattern {
+  fingerprint: string;
+  project_id: string;
+  project_name: string | null;
+  session_count: number;
+  suggested_title: string;
+  examples: ReviewPromptExample[];
+  related: ReviewMemorySummary[];
+}
+
+export interface ReviewFeedbackItem {
+  fingerprint: string;
+  project_id: string;
+  project_name: string | null;
+  session_id: string;
+  event_id: string;
+  at: string;
+  client: string;
+  excerpt: string;
+  suggested_title: string;
+}
+
+export interface ReviewCounts {
+  corrections: number;
+  duplicates: number;
+  recurring_prompts: number;
+  feedback: number;
+  total_attention: number;
+  total_all: number;
+  dismissed_count: number;
+}
+
+export interface ReviewReport {
+  project_id: string | null;
+  scanned_memories: number;
+  scanned_prompts: number;
+  more_prompts: boolean;
+  counts: ReviewCounts;
+  corrections: ReviewCorrectionItem[];
+  duplicates: ReviewDuplicateItem[];
+  recurring_prompts: ReviewPromptPattern[];
+  feedback: ReviewFeedbackItem[];
+}
