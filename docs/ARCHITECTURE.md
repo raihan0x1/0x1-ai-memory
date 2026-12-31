@@ -157,6 +157,15 @@ Total tool definition footprint kept under ~550 tokens:
 - `0x1-memory sync [--pull] [--push] [--dry-run]` — Pull, LWW-merge, materialize dirty records (enforcing `privacy_mode == 'full'` and content-hash dirty tracking), and push.
 - `0x1-memory sync keygen [--import <path>] [--force]` / `sync verify` / `sync encrypt <--enable|--disable>` — Manage `age` X25519 keys outside the vault and audit vault integrity, decryption, secret redaction, and privacy gates.
 
+### Project retrospectives
+
+`0x1-memory ruminate` and `0x1-memory meditate` run on demand from the current project. Both read one SQLite snapshot through the read-only profile opener. They require a known project ID with `full` privacy because the output can enter an agent's context. They exclude global and other projects' memories. Neither command starts the Daemon, reads transcript directories, makes provider calls, records Recall, or changes event state. The `memory_search` description advertises the CLI commands without adding MCP access to Raw Events.
+
+- **Ruminate** samples the latest 500 retained, non-discarded prompts. It filters host messages and skips exact matches in uncorrected active or pinned notes. Topics need at least two shared substantive words covering two thirds of the larger vocabulary and two distinct sessions. Each includes up to three examples and two related memories. `feedback` separately samples up to five single-session prompts with English or Indonesian preference cues. Shared words can hide opposite directions or changed values. Verify before acting.
+- **Meditate** compares active and pinned notes. It links Corrections to live in-project sources, groups equal summary and body text, and flags matching titles. One representative per group anchors comparisons, preferring pins then recent notes. The `review` sample adds up to five unpaired notes, prioritizing pins and frequently recalled ones. Only the user settles a questioned pin.
+
+Each report shows at most ten groups or pairs. Check `omitted` and, for Ruminate, `more_prompts` before drawing conclusions. The concepts come from [poteto/brainmaxxing](https://github.com/poteto/brainmaxxing) (MIT, © 2026 Lauren Tan). The local queries and review heuristics are implemented independently.
+
 ---
 
 ## 8. Backup, Portable Export & Encrypted Cross-Device Sync

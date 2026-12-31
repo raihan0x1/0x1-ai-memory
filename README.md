@@ -145,6 +145,12 @@ cargo build --release
 | `0x1-memory hook <claude\|codex\|antigravity> [event]` | Ultra-fast (&lt;10ms) lifecycle hook shim (fails open if Daemon is stopped) |
 | `0x1-memory mcp-stdio` | Optional stdio JSON-RPC MCP fallback for clients without Streamable HTTP |
 | `0x1-memory search <query>` | Terminal hybrid search |
+| `0x1-memory ruminate` | Find repeated requests across sessions and compare them with existing project memories |
+| `0x1-memory meditate` | Review Corrections, possible duplicates and notes with a shared title against the current repo |
+
+Run either report from the project directory. Both print read-only JSON for a registered **Full** project. They use the local database without calling a provider, launching a Client, or changing memories. Reports can contain scrubbed excerpts, so keep them private.
+
+With [Hanster](https://github.com/raihan0x1/hanster), use `$evolve ruminate` or `$evolve meditate` in Codex (use `/evolve` in Claude Code and Antigravity). The agent checks the evidence against current rules and proposes changes for approval. You can also inspect the JSON yourself. See [report limits](docs/ARCHITECTURE.md#project-retrospectives).
 
 </details>
 

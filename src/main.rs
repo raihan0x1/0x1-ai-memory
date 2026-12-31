@@ -220,6 +220,10 @@ enum Commands {
         #[arg(long, env = "OX1_MEMORY_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
     },
+    /// Find recurring requests across this project's retained sessions (read-only JSON)
+    Ruminate,
+    /// Compare active project memories and surface unresolved corrections (read-only JSON)
+    Meditate,
     /// Print the global profile block (strictly read-only) or apply profile & stale rules
     Profile {
         #[command(subcommand)]
@@ -325,6 +329,17 @@ fn main() -> Result<()> {
     if let Commands::Profile { action, db } = command {
         return run_profile_cmd(action, db);
     }
+    if let Commands::Ruminate | Commands::Meditate = command {
+        let mut conn = ox1_memory::profile::open_sqlite_readonly(&AppPaths::resolve()?.db_path)?;
+        let review = ox1_memory::db::Retrospective::current(&mut conn)?;
+        let report = if matches!(command, Commands::Ruminate) {
+            review.ruminate()?
+        } else {
+            review.meditate()?
+        };
+        println!("{report}");
+        return Ok(());
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -415,7 +430,7 @@ async fn async_main(cmd: Commands) -> Result<u8> {
             include_stale,
             port,
         } => run_search(paths, &query, limit, explain, include_stale, port).await?,
-        Commands::Profile { .. } => unreachable!(),
+        Commands::Profile { .. } | Commands::Ruminate | Commands::Meditate => unreachable!(),
         Commands::Backup { output, keep, list } => run_backup(paths, output, keep, list)?,
         Commands::Export {
             output,
