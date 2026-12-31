@@ -256,11 +256,6 @@ pub async fn handle_hook(
             let input = payload
                 .get("tool_input")
                 .or_else(|| payload.get("toolCall").and_then(|c| c.get("args")));
-            // Report excerpts are already in memory. Feeding them back into Distillation
-            // would turn old or disputed evidence into a new observation.
-            if input.is_some_and(is_retrospective_command) {
-                return json!({});
-            }
             // Skip our own MCP memory tools and trivial read-only noise to keep signal pure
             if tool_name.starts_with("mcp__0x1")
                 || tool_name.contains("0x1-memory")
@@ -554,23 +549,6 @@ fn json_error_is_present(val: Option<&Value>) -> bool {
         Some(Value::Object(o)) => !o.is_empty(),
         Some(Value::Number(_)) => true,
     }
-}
-
-fn is_retrospective_command(input: &Value) -> bool {
-    let Some((path, mode)) = ["command", "cmd", "CommandLine"]
-        .iter()
-        .find_map(|k| input.get(*k)?.as_str())
-        .and_then(|s| s.trim().rsplit_once(char::is_whitespace))
-    else {
-        return false;
-    };
-    let binary = path
-        .trim()
-        .trim_matches(['"', '\''])
-        .rsplit(['/', '\\'])
-        .next();
-    matches!(mode, "ruminate" | "meditate")
-        && matches!(binary, Some("0x1-memory" | "0x1-memory.exe"))
 }
 
 fn is_legacy_unknown_project_record(project: &Project) -> bool {
@@ -1053,27 +1031,6 @@ mod tests {
             &state,
         )
         .await;
-        for input in [
-            json!({"command": "0x1-memory ruminate"}),
-            json!({"cmd": "/usr/local/bin/0x1-memory meditate"}),
-            json!({"CommandLine": r#""C:\Program Files\0x1-memory.exe" meditate"#}),
-        ] {
-            handle_hook(
-                "opencode",
-                None,
-                json!({
-                    "hook_event_name": "PostToolUse", "directory": tmp.path(),
-                    "sessionID": "oc-1", "tool_name": "bash", "tool_input": input,
-                    "tool_output": "private retrospective excerpts",
-                }),
-                &db,
-                &embedder,
-                &distill,
-                &tx,
-                &state,
-            )
-            .await;
-        }
         handle_hook(
             "opencode",
             None,

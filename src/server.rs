@@ -26,7 +26,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
 use chrono::Utc;
 use futures_util::Stream;
@@ -121,6 +121,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/memories/{id}/timeline", get(api_memory_timeline))
         .route("/api/memories/{id}/context", get(api_memory_context))
         .route("/api/graph", get(api_memory_graph))
+        .route("/api/review", get(api_get_review))
+        .route(
+            "/api/review/dismiss",
+            post(api_dismiss_review).delete(api_clear_review_dismissals),
+        )
+        .route(
+            "/api/review/dismiss/{fingerprint}",
+            delete(api_restore_review_dismissal),
+        )
         .route("/api/context-preview", get(api_context_preview))
         .route("/api/usage", get(api_usage_history))
         .route("/api/usage/provider-balance", get(api_provider_balance))
@@ -537,6 +546,64 @@ async fn api_memory_graph(
         .build_memory_graph_with_vector(&filter, limit, q_vec.as_ref())
         .map_err(internal_err)?;
     Ok(Json(serde_json::to_value(graph).unwrap_or_default()))
+}
+
+#[derive(Deserialize, Default)]
+struct ReviewQuery {
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DismissReviewBody {
+    fingerprint: String,
+    project_id: String,
+}
+
+async fn api_get_review(
+    State(st): State<AppState>,
+    Query(q): Query<ReviewQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let report = st
+        .db
+        .review_report(q.project_id.as_deref())
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+async fn api_dismiss_review(
+    State(st): State<AppState>,
+    Json(body): Json<DismissReviewBody>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let fp = body.fingerprint.trim();
+    let pid = body.project_id.trim();
+    if fp.is_empty() || pid.is_empty() || fp.len() > 128 || pid.len() > 128 {
+        return Err(bad_request("Valid fingerprint and project_id are required"));
+    }
+    st.db.dismiss_review_item(fp, pid).map_err(internal_err)?;
+    Ok(Json(json!({ "dismissed": true, "fingerprint": fp })))
+}
+
+async fn api_restore_review_dismissal(
+    State(st): State<AppState>,
+    AxumPath(fingerprint): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let fp = fingerprint.trim();
+    if fp.is_empty() || fp.len() > 128 {
+        return Err(bad_request("Valid fingerprint is required"));
+    }
+    let restored = st.db.restore_review_item(fp).map_err(internal_err)?;
+    Ok(Json(json!({ "restored": restored, "fingerprint": fp })))
+}
+
+async fn api_clear_review_dismissals(
+    State(st): State<AppState>,
+    Query(q): Query<ReviewQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cleared = st
+        .db
+        .clear_review_dismissals(q.project_id.as_deref())
+        .map_err(internal_err)?;
+    Ok(Json(json!({ "cleared": cleared })))
 }
 
 #[derive(Deserialize)]

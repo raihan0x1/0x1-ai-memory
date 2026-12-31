@@ -157,14 +157,14 @@ Total tool definition footprint kept under ~550 tokens:
 - `0x1-memory sync [--pull] [--push] [--dry-run]` — Pull, LWW-merge, materialize dirty records (enforcing `privacy_mode == 'full'` and content-hash dirty tracking), and push.
 - `0x1-memory sync keygen [--import <path>] [--force]` / `sync verify` / `sync encrypt <--enable|--disable>` — Manage `age` X25519 keys outside the vault and audit vault integrity, decryption, secret redaction, and privacy gates.
 
-### Project retrospectives
+### Memory Review (Web UI & Local API)
 
-`0x1-memory ruminate` and `0x1-memory meditate` run on demand from the current project. Both read one SQLite snapshot through the read-only profile opener. They require a known project ID with `full` privacy because the output can enter an agent's context. They exclude global and other projects' memories. Neither command starts the Daemon, reads transcript directories, makes provider calls, records Recall, or changes event state. The `memory_search` description advertises the CLI commands without adding MCP access to Raw Events.
+The embedded console (`Memories → Review`) queries `GET /api/review` (with optional `project_id`) directly from the local SQLite database without making provider calls, recording Recall, or exposing raw events through MCP. Because the endpoint is strictly localhost-only, it can inspect all local projects including `local_only` and `paused` ones.
 
-- **Ruminate** samples the latest 500 retained, non-discarded prompts. It filters host messages and skips exact matches in uncorrected active or pinned notes. Topics need at least two shared substantive words covering two thirds of the larger vocabulary and two distinct sessions. Each includes up to three examples and two related memories. `feedback` separately samples up to five single-session prompts with English or Indonesian preference cues. Shared words can hide opposite directions or changed values. Verify before acting.
-- **Meditate** compares active and pinned notes. It links Corrections to live in-project sources, groups equal summary and body text, and flags matching titles. One representative per group anchors comparisons, preferring pins then recent notes. The `review` sample adds up to five unpaired notes, prioritizing pins and frequently recalled ones. Only the user settles a questioned pin.
+- **Needs attention:** Surfaces active and pinned memories with unresolved Corrections (`still valid?` pinned questions first, then `possibly outdated` items) paired with their live source memory, plus same-project duplicate candidates (`matching_text` and `same_title`). Users resolve items in place (`Keep as valid`, `Archive`, or full inspection in the drawer).
+- **Recurring prompts & one-off feedback:** Samples up to 500 recent retained prompts per scope, filters automated host messages, skips exact matches against uncorrected active/pinned memories, and clusters prompts sharing at least two substantive words covering two-thirds of the larger vocabulary across two or more distinct sessions within the same project. Single-session prompts with English or Indonesian preference cues appear separately as one-off feedback. Users can promote a pattern into a memory via `POST /api/memories` or hide it locally via `POST /api/review/dismiss` (with undo via `DELETE /api/review/dismiss/{fingerprint}`).
 
-Each report shows at most ten groups or pairs. Check `omitted` and, for Ruminate, `more_prompts` before drawing conclusions. The concepts come from [poteto/brainmaxxing](https://github.com/poteto/brainmaxxing) (MIT, © 2026 Lauren Tan). The local queries and review heuristics are implemented independently.
+The recurring-prompt and memory-audit concepts were adapted from [poteto/brainmaxxing](https://github.com/poteto/brainmaxxing) (MIT, © 2026 Lauren Tan); all local SQLite queries, heuristics, and UI flows are implemented independently.
 
 ---
 
