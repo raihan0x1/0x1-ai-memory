@@ -253,6 +253,14 @@ pub async fn handle_hook(
                 })
                 .unwrap_or("unknown");
 
+            let input = payload
+                .get("tool_input")
+                .or_else(|| payload.get("toolCall").and_then(|c| c.get("args")));
+            // Report excerpts are already in memory. Feeding them back into Distillation
+            // would turn old or disputed evidence into a new observation.
+            if input.is_some_and(is_retrospective_command) {
+                return json!({});
+            }
             // Skip our own MCP memory tools and trivial read-only noise to keep signal pure
             if tool_name.starts_with("mcp__0x1")
                 || tool_name.contains("0x1-memory")
@@ -291,7 +299,7 @@ pub async fn handle_hook(
             let compact_payload = scrub_json_value(
                 &json!({
                     "tool": tool_name,
-                    "input": payload.get("tool_input").or_else(|| payload.get("toolCall").and_then(|c| c.get("args"))),
+                    "input": input,
                     "output": payload.get("tool_response").or_else(|| payload.get("tool_output")).or_else(|| payload.get("error")),
                 }),
                 1_200,
@@ -548,6 +556,23 @@ fn json_error_is_present(val: Option<&Value>) -> bool {
     }
 }
 
+fn is_retrospective_command(input: &Value) -> bool {
+    let Some((path, mode)) = ["command", "cmd", "CommandLine"]
+        .iter()
+        .find_map(|k| input.get(*k)?.as_str())
+        .and_then(|s| s.trim().rsplit_once(char::is_whitespace))
+    else {
+        return false;
+    };
+    let binary = path
+        .trim()
+        .trim_matches(['"', '\''])
+        .rsplit(['/', '\\'])
+        .next();
+    matches!(mode, "ruminate" | "meditate")
+        && matches!(binary, Some("0x1-memory" | "0x1-memory.exe"))
+}
+
 fn is_legacy_unknown_project_record(project: &Project) -> bool {
     project.name == "unknown-project"
         && project.root_paths.len() == 1
@@ -555,7 +580,7 @@ fn is_legacy_unknown_project_record(project: &Project) -> bool {
 }
 
 /// Drops `<system-reminder>` blocks hosts prepend to prompts, so recall searches the user's own words.
-fn strip_system_reminders(prompt: &str) -> String {
+pub(crate) fn strip_system_reminders(prompt: &str) -> String {
     const OPEN: &str = "<system-reminder>";
     const CLOSE: &str = "</system-reminder>";
     let mut out = String::new();
@@ -1028,6 +1053,27 @@ mod tests {
             &state,
         )
         .await;
+        for input in [
+            json!({"command": "0x1-memory ruminate"}),
+            json!({"cmd": "/usr/local/bin/0x1-memory meditate"}),
+            json!({"CommandLine": r#""C:\Program Files\0x1-memory.exe" meditate"#}),
+        ] {
+            handle_hook(
+                "opencode",
+                None,
+                json!({
+                    "hook_event_name": "PostToolUse", "directory": tmp.path(),
+                    "sessionID": "oc-1", "tool_name": "bash", "tool_input": input,
+                    "tool_output": "private retrospective excerpts",
+                }),
+                &db,
+                &embedder,
+                &distill,
+                &tx,
+                &state,
+            )
+            .await;
+        }
         handle_hook(
             "opencode",
             None,

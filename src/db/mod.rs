@@ -3,6 +3,7 @@ mod graph;
 mod memories;
 mod portable;
 mod replacements;
+mod retrospective;
 mod search;
 mod sessions;
 mod usage;
@@ -17,6 +18,7 @@ pub(crate) use memories::{
 };
 pub use replacements::{Replacement, ReplacementCheck};
 pub(crate) use replacements::{contains_normalized, correction_note};
+pub use retrospective::Retrospective;
 pub(crate) use search::has_meaningful_fts_tokens;
 pub use sessions::{
     BatchFailureOutcome, display_client_name, display_host_name, raw_event_stream_event,

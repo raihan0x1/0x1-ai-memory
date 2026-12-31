@@ -15,7 +15,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "memory_search",
-            "description": "Hybrid search (FTS5 + vector) across cross-agent memories. Returns compact index rows (id, title, summary, client, type). Call memory_get for full content.",
+            "description": "Search cross-agent memories (FTS5 + vector). Use memory_get for details. Local project reports via 0x1-memory ruminate and 0x1-memory meditate.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,

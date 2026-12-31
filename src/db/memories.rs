@@ -891,7 +891,7 @@ const FILLER_WORDS: &[&str] = &[
 
 /// The prompt without image placeholders, or `None` when nothing in it tells another session
 /// what this one was about.
-fn meaningful_prompt(prompt: &str) -> Option<String> {
+pub(super) fn meaningful_prompt(prompt: &str) -> Option<String> {
     let mut text = String::new();
     let mut rest = prompt;
     while let Some((before, after)) = rest.split_once("[Image") {
